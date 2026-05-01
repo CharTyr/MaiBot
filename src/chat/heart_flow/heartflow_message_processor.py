@@ -3,10 +3,11 @@ from typing import TYPE_CHECKING
 import traceback
 
 from src.chat.heart_flow.heartflow_manager import heartflow_manager
+from src.chat.utils.utils import is_mentioned_bot_in_message
 
 # from src.chat.utils.chat_message_builder import replace_user_references
-from src.common.utils.utils_message import MessageUtils
 from src.common.logger import get_logger
+from src.common.utils.utils_message import MessageUtils
 from src.person_info.person_info import Person
 
 if TYPE_CHECKING:
@@ -50,11 +51,10 @@ class HeartFCMessageReceiver:
             user_id = userinfo.user_id
             nickname = userinfo.user_nickname
 
-            # 2. 计算at信息 （现在转移给Adapter完成）
-            # is_mentioned, is_at, reply_probability_boost = is_mentioned_bot_in_message(message)
-            # # print(f"is_mentioned: {is_mentioned}, is_at: {is_at}, reply_probability_boost: {reply_probability_boost}")
-            # message.is_mentioned = is_mentioned
-            # message.is_at = is_at
+            # 2. 计算 @/提及 信息
+            is_mentioned, is_at, _reply_probability_boost = is_mentioned_bot_in_message(message)
+            message.is_mentioned = is_mentioned
+            message.is_at = is_at
 
             await MessageUtils.store_message_to_db_async(message)  # 存储消息到数据库
             try:

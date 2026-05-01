@@ -7,6 +7,7 @@ import contextlib
 import json
 import os
 import sys
+import tempfile
 
 from src.common.logger import get_logger
 from src.config.config import global_config
@@ -18,6 +19,8 @@ from src.platform_io.route_key_factory import RouteKeyFactory
 from src.plugin_runtime import (
     ENV_BLOCKED_PLUGIN_REASONS,
     ENV_EXTERNAL_PLUGIN_IDS,
+    ENV_GLOBAL_CONFIG_SNAPSHOT,
+    ENV_GLOBAL_CONFIG_SNAPSHOT_PATH,
     ENV_HOST_VERSION,
     ENV_IPC_ADDRESS,
     ENV_PLUGIN_DIRS,
@@ -133,6 +136,7 @@ class PluginRunnerSupervisor:
         self._runner_process: Optional[asyncio.subprocess.Process] = None
         self._registered_plugins: Dict[str, RegisterPluginPayload] = {}
         self._message_gateway_states: Dict[str, Dict[str, _MessageGatewayRuntimeState]] = {}
+        self._global_config_snapshot_file_path: Optional[Path] = None
         self._external_available_plugins: Dict[str, str] = {}
         self._blocked_plugin_reasons: Dict[str, str] = {}
         self._runner_ready_events: asyncio.Event = asyncio.Event()
@@ -376,6 +380,7 @@ class PluginRunnerSupervisor:
         await self._shutdown_runner(reason="host_stop")
         await self._rpc_server.stop()
         self._clear_runner_state()
+        self._cleanup_global_config_snapshot_file()
 
         logger.info("PluginRunnerSupervisor 已停止")
 
@@ -1408,14 +1413,49 @@ class PluginRunnerSupervisor:
         Returns:
             Dict[str, str]: 传递给 Runner 进程的环境变量映射。
         """
+<<<<<<< HEAD
         return {
             ENV_BLOCKED_PLUGIN_REASONS: json.dumps(self._blocked_plugin_reasons, ensure_ascii=False),
             ENV_EXTERNAL_PLUGIN_IDS: json.dumps(self._external_available_plugins, ensure_ascii=False),
+=======
+        global_config_snapshot = config_manager.get_global_config().model_dump(mode="json")
+        global_config_snapshot["model"] = config_manager.get_model_config().model_dump(mode="json")
+        snapshot_path = self._write_global_config_snapshot_file(global_config_snapshot)
+        return {
+            ENV_BLOCKED_PLUGIN_REASONS: json.dumps(self._blocked_plugin_reasons, ensure_ascii=False),
+            ENV_EXTERNAL_PLUGIN_IDS: json.dumps(self._external_available_plugins, ensure_ascii=False),
+            ENV_GLOBAL_CONFIG_SNAPSHOT_PATH: str(snapshot_path),
+>>>>>>> 95fccc30 (feat: sync seren customizations)
             ENV_HOST_VERSION: PROTOCOL_VERSION,
             ENV_IPC_ADDRESS: self._transport.get_address(),
             ENV_PLUGIN_DIRS: os.pathsep.join(str(path) for path in self._plugin_dirs),
             ENV_SESSION_TOKEN: self._rpc_server.session_token,
         }
+
+    def _write_global_config_snapshot_file(self, snapshot: Dict[str, Any]) -> Path:
+        """将全局配置快照写入临时文件并返回路径。"""
+        self._cleanup_global_config_snapshot_file()
+        temp_file = tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            suffix=".json",
+            prefix="maibot_plugin_global_config_",
+            delete=False,
+        )
+        with temp_file:
+            json.dump(snapshot, temp_file, ensure_ascii=False)
+        snapshot_path = Path(temp_file.name)
+        self._global_config_snapshot_file_path = snapshot_path
+        return snapshot_path
+
+    def _cleanup_global_config_snapshot_file(self) -> None:
+        """清理旧的全局配置快照临时文件。"""
+        snapshot_path = self._global_config_snapshot_file_path
+        self._global_config_snapshot_file_path = None
+        if snapshot_path is None:
+            return
+        with contextlib.suppress(FileNotFoundError):
+            snapshot_path.unlink()
 
     async def _spawn_runner(self) -> None:
         """拉起 Runner 子进程。"""

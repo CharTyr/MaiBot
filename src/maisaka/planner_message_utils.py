@@ -57,13 +57,19 @@ def build_planner_user_prefix_from_session_message(message: SessionMessage) -> s
 
     user_info = message.message_info.user_info
     user_name = user_info.user_nickname or user_info.user_id
-    return build_planner_prefix(
+    prefix = build_planner_prefix(
         timestamp=message.timestamp,
         user_name=user_name,
         group_card=user_info.user_cardname or "",
         message_id=message.message_id,
         include_message_id=not message.is_notify and bool(message.message_id),
     )
+    # 在前缀末尾追加 @/提及 标记，让规划器明确感知
+    if getattr(message, "is_at", False):
+        prefix += "(@了你)"
+    elif getattr(message, "is_mentioned", False):
+        prefix += "(提及了你)"
+    return prefix
 
 
 def build_session_backed_text_message(

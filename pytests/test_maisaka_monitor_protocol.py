@@ -171,6 +171,30 @@ def test_legacy_replyer_builds_message_sequence_like_multimodal() -> None:
     assert "请自然地回复。" in request_messages[3].get_text_content()
 
 
+def test_replyer_fallback_personality_uses_seren_when_config_build_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    from src.chat.replyer.maisaka_generator_base import BaseMaisakaReplyGenerator
+    import src.chat.replyer.maisaka_generator_base as base_module
+
+    original_global_config = base_module.global_config
+    base_module.global_config = SimpleNamespace(
+        bot=SimpleNamespace(nickname=None, alias_names=[]),
+        personality=SimpleNamespace(personality=None),
+    )
+    try:
+        generator = BaseMaisakaReplyGenerator(
+            chat_stream=None,
+            request_type="test_fallback_personality",
+            llm_client_cls=_FakeLegacyLLMServiceClient,
+            load_prompt_func=lambda *args, **kwargs: "prompt",
+            enable_visual_message=False,
+            replyer_mode="text",
+        )
+    finally:
+        base_module.global_config = original_global_config
+
+    assert generator._personality_prompt == "你是东雪莲。"
+
+
 @pytest.mark.asyncio
 async def test_reply_tool_puts_monitor_detail_into_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
     fake_monitor_detail = {

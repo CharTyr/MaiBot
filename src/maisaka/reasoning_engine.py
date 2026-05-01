@@ -15,6 +15,7 @@ import traceback
 from src.chat.heart_flow.heartFC_utils import CycleDetail
 from src.chat.message_receive.message import SessionMessage
 from src.common.data_models.message_component_data_model import EmojiComponent, ImageComponent, MessageSequence, TextComponent
+from src.config.config import global_config
 from src.common.logger import get_logger
 from src.common.prompt_i18n import load_prompt
 from src.config.config import global_config
@@ -570,7 +571,25 @@ class MaisakaReasoningEngine:
                                     f"{self._runtime.log_prefix} 本轮思考前已刷新 {refreshed_message_count} 条视觉占位历史消息"
                                 )
 
-                            if timing_gate_required:
+                            # 检查本批消息是否包含 @/提及，满足条件时跳过 Timing Gate 直接进入规划器
+                            skip_timing_gate = False
+                            if cached_messages:
+                                has_at = any(getattr(message, "is_at", False) for message in cached_messages)
+                                has_mentioned = any(
+                                    getattr(message, "is_mentioned", False) for message in cached_messages
+                                )
+                                if has_at and global_config.chat.inevitable_at_reply:
+                                    skip_timing_gate = True
+                                    logger.info(
+                                        f"{self._runtime.log_prefix} 检测到@消息且已启用 at 必回，跳过 Timing Gate 直接进入规划器"
+                                    )
+                                elif has_mentioned and global_config.chat.mentioned_bot_reply:
+                                    skip_timing_gate = True
+                                    logger.info(
+                                        f"{self._runtime.log_prefix} 检测到提及消息且已启用提及必回，跳过 Timing Gate 直接进入规划器"
+                                    )
+
+                            if timing_gate_required and not skip_timing_gate:
                                 self._runtime._update_stage_status("Timing Gate", "等待门控决策", round_text=round_text)
                                 current_stage_started_at = time.time()
                                 timing_started_at = time.time()

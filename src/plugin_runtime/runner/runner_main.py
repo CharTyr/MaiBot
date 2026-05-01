@@ -33,6 +33,8 @@ from src.config.config_utils import compare_versions
 from src.plugin_runtime import (
     ENV_BLOCKED_PLUGIN_REASONS,
     ENV_EXTERNAL_PLUGIN_IDS,
+    ENV_GLOBAL_CONFIG_SNAPSHOT,
+    ENV_GLOBAL_CONFIG_SNAPSHOT_PATH,
     ENV_HOST_VERSION,
     ENV_IPC_ADDRESS,
     ENV_PLUGIN_DIRS,
@@ -74,6 +76,29 @@ _PLUGIN_ALLOWED_RAW_HOST_METHODS = frozenset(
         "host.update_message_gateway_state",
     }
 )
+
+
+def _load_global_config_snapshot_from_environment() -> Dict[str, Any]:
+    """从环境变量或快照文件中读取全局配置快照。"""
+    snapshot_path = os.environ.pop(ENV_GLOBAL_CONFIG_SNAPSHOT_PATH, "")
+    if snapshot_path:
+        path = Path(snapshot_path)
+        try:
+            snapshot_data = json.loads(path.read_text(encoding="utf-8"))
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                path.unlink()
+        return snapshot_data if isinstance(snapshot_data, dict) else {}
+
+    snapshot_raw = os.environ.get(ENV_GLOBAL_CONFIG_SNAPSHOT, "")
+    if not snapshot_raw:
+        return {}
+    try:
+        snapshot_data = json.loads(snapshot_raw)
+    except json.JSONDecodeError:
+        logger.warning("解析全局配置快照失败，已回退为空配置")
+        return {}
+    return snapshot_data if isinstance(snapshot_data, dict) else {}
 
 
 class _ContextAwarePlugin(Protocol):
@@ -2065,6 +2090,7 @@ async def _async_main() -> None:
     external_plugin_ids_raw = os.environ.get(ENV_EXTERNAL_PLUGIN_IDS, "")
     session_token = os.environ.pop(ENV_SESSION_TOKEN, "")
     plugin_dirs_str = os.environ.get(ENV_PLUGIN_DIRS, "")
+    _ = _load_global_config_snapshot_from_environment()
 
     if not host_address or not session_token:
         logger.error(f"缺少必要的环境变量: {ENV_IPC_ADDRESS}, {ENV_SESSION_TOKEN}")
