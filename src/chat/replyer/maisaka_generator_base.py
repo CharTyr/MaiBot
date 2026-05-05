@@ -368,7 +368,8 @@ class BaseMaisakaReplyGenerator:
                 bot_name=global_config.bot.nickname,
                 group_chat_attention_block=self._build_group_chat_attention_block(session_id),
                 replyer_at_block=self._build_replyer_at_block(),
-                identity=self._build_personality_prompt(),
+                identity=self._personality_prompt,
+                time_block="当前时间会在每次请求末尾以用户消息形式提供。",
                 reply_style=self._select_reply_style(),
             )
         except Exception:
