@@ -5,7 +5,11 @@
 从 2026-05-04 开始，`seren` 已做过一次“瘦身”整理：
 - `dashboard/` 相关改动不再作为本地定制保留，默认直接跟随上游
 - `src/config/*`、`src/webui/*`、`src/emoji_system/emoji_manager.py`、`uv.lock` 也默认优先跟随上游
-- `seren` 只保留与回复策略、prompt 风格、@必回逻辑、plugin runtime 传参等直接相关的核心差异
+- `seren` 只保留与回复策略、prompt 风格、plugin runtime 传参等直接相关的核心差异
+
+从 2026-05-06 起，`@/提及必回` 不再作为 seren 本地定制保留，相关实现默认跟随 `origin/dev`。
+
+当前检查结论：seren 已撤掉自己额外加在心流入口、planner 前缀和 reasoning engine Timing Gate 前置判断里的 @/提及必回链路；但 `origin/dev` 本身在 `src/maisaka/runtime.py` 仍保留一套 @/提及触发 `_force_next_timing_continue` 的逻辑。也就是说：这部分行为目前不是 seren 本地差异，而是跟随上游的现状。如果以后要“彻底取消 @ 必回/提及必回”，需要单独评估并处理 `src/maisaka/runtime.py` 里的上游逻辑，而不是在 rebase 时把旧 seren 三处定制恢复回来。
 
 这份文档的目标不是列出所有 diff，而是说明：
 - 为什么这些本地定制存在
@@ -14,65 +18,7 @@
 
 ---
 
-## 1. @/提及必回功能（核心新增）
-
-### 目标
-
-确保群聊里对机器人的明确召唤不会被错误吞掉，尤其是：
-- 直接 `@机器人`
-- 明确提及机器人
-- 这些消息在进入 Maisaka 流程后，不会又被 Timing Gate 拦掉
-
-### 改动文件
-
-- `src/chat/heart_flow/heartflow_message_processor.py`
-- `src/maisaka/reasoning_engine.py`
-- `src/maisaka/planner_message_utils.py`
-
-### 具体改动
-
-- **`src/chat/heart_flow/heartflow_message_processor.py`**
-  - 恢复 `is_mentioned_bot_in_message()` 调用
-  - 在消息进入心流前，显式补上 `is_at` / `is_mentioned` 标志
-  - seren 的判断是：这类标记应该由本体统一完成，而不是把责任完全推给 Adapter
-
-- **`src/maisaka/reasoning_engine.py`**
-  - 在 Timing Gate 调用前检查本批 `cached_messages` 是否含 `is_at` / `is_mentioned`
-  - 若命中且配置允许：
-    - `inevitable_at_reply = True` 时，@消息直接跳过 Timing Gate
-    - `mentioned_bot_reply = True` 时，提及消息直接跳过 Timing Gate
-  - 这样可以减少一次无意义的 LLM 门控调用，并降低响应延迟
-
-- **`src/maisaka/planner_message_utils.py`**
-  - 在 planner 看到的消息前缀中追加：
-    - `(@了你)`
-    - `(提及了你)`
-  - 作用不是改变消息内容，而是强化规划器对“这条消息是在叫你”的感知
-
-### 行为影响
-
-这组改动共同确保：
-- @消息优先级更稳定
-- 机器人不会表现得像“明明被叫到了却装没看见”
-- planner 在做回复决策时上下文更明确
-
-### 冲突处理原则
-
-如果以后和上游冲突：
-- **优先保留 seren 的“@/提及标记设置 + Timing Gate 跳过逻辑”**
-- 如果上游也新增了相似逻辑，不要机械覆盖，先确认是否已经完整覆盖 seren 的行为目标
-- 判断标准不是“代码长得像不像”，而是：
-  - @ 是否能稳定触发
-  - 提及是否能按配置触发
-  - planner 是否能看到明确的标记
-
-**配置项**（已有，无需新增）：
-- `global_config.chat.inevitable_at_reply`（默认 `True`）—— @必回
-- `global_config.chat.mentioned_bot_reply`（默认 `False`）—— 提及必回
-
----
-
-## 2. Prompt 群友化改写
+## 1. Prompt 群友化改写
 
 ### 目标
 
@@ -114,7 +60,7 @@ prompt 文件是高冲突区。
 
 ---
 
-## 3. Replyer 调整
+## 2. Replyer 调整
 
 ### 目标
 
@@ -152,7 +98,7 @@ prompt 文件是高冲突区。
 
 ---
 
-## 4. Plugin Runtime：配置快照文件传输
+## 3. Plugin Runtime：配置快照文件传输
 
 ### 目标
 
@@ -194,9 +140,9 @@ prompt 文件是高冲突区。
 
 ---
 
-## 5. 当前建议保留的本地定制范围
+## 4. 当前建议保留的本地定制范围
 
-截至 2026-05-04，`seren` 相对 `origin/dev` 建议长期保留的差异主要为：
+截至 2026-05-06，`seren` 相对 `origin/dev` 建议长期保留的差异主要为：
 
 - `AGENTS.md`
 - `SEREN.md`
@@ -205,10 +151,7 @@ prompt 文件是高冲突区。
 - `prompts/zh-CN/maisaka_replyer.prompt`
 - `prompts/zh-CN/maisaka_timing_gate.prompt`
 - `pytests/test_maisaka_monitor_protocol.py`
-- `src/chat/heart_flow/heartflow_message_processor.py`
 - `src/chat/replyer/maisaka_generator_base.py`
-- `src/maisaka/planner_message_utils.py`
-- `src/maisaka/reasoning_engine.py`
 - `src/plugin_runtime/__init__.py`
 - `src/plugin_runtime/host/supervisor.py`
 - `src/plugin_runtime/runner/runner_main.py`
@@ -217,7 +160,7 @@ prompt 文件是高冲突区。
 
 ---
 
-## 6. 明确不再作为本地定制保留的范围
+## 5. 明确不再作为本地定制保留的范围
 
 从 2026-05-04 起，下列内容默认视为“跟上游走”，除非以后有非常明确的本地需求：
 
@@ -225,6 +168,10 @@ prompt 文件是高冲突区。
 - `src/config/*`
 - `src/webui/*`
 - `src/emoji_system/emoji_manager.py`
+- `src/chat/heart_flow/heartflow_message_processor.py` 中的 @/提及必回本体检测逻辑
+- `src/maisaka/planner_message_utils.py` 中的 @/提及前缀标记逻辑
+- `src/maisaka/reasoning_engine.py` 中的 @/提及跳过 Timing Gate 逻辑
+- `src/maisaka/runtime.py` 中的 @/提及强制 Timing Gate continue 逻辑当前跟随 `origin/dev`，不作为 seren 本地定制维护
 - `uv.lock`
 
 ### 原因
@@ -272,8 +219,6 @@ git rebase --abort
 
 - `prompts/zh-CN/` 下的 prompt 文件
 - `src/chat/replyer/maisaka_generator_base.py`
-- `src/maisaka/reasoning_engine.py`
-- `src/maisaka/planner_message_utils.py`
 - `src/plugin_runtime/host/supervisor.py`
 - `src/plugin_runtime/runner/runner_main.py`
 
