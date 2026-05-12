@@ -95,19 +95,10 @@ def _build_dashboard_data_with_time_series() -> DashboardData:
 def test_shared_fetch_queries_disable_auto_commit(monkeypatch: pytest.MonkeyPatch) -> None:
     now = datetime(2026, 5, 6, 12, 0, 0)
     online_record = SimpleNamespace(start_timestamp=now - timedelta(minutes=5), end_timestamp=now)
-    usage_record = SimpleNamespace(
-        timestamp=now,
-        request_type="chat.reply",
-        model_api_provider_name="provider",
-        model_assign_name="chat-main",
-        model_name="gpt-a",
-        prompt_tokens=10,
-        completion_tokens=5,
-        cost=0.01,
-        time_cost=1.2,
-    )
-    message_record = SimpleNamespace(timestamp=now, message_id="msg-1")
-    tool_record = SimpleNamespace(timestamp=now, tool_name="reply")
+    # 使用元组模拟 column-based select 的返回值
+    usage_record = (now, "chat.reply", "provider", "chat-main", "gpt-a", 10, 5, 0.01, 1.2)
+    message_record = (1, now, "qq", "user-1", "nickname", "group-1", "群名")
+    tool_record = ("reply", now)
     auto_commit_calls = _patch_session_results(
         monkeypatch,
         [
@@ -137,8 +128,18 @@ def test_shared_fetch_queries_disable_auto_commit(monkeypatch: pytest.MonkeyPatc
             "time_cost": 1.2,
         }
     ]
-    assert messages == [message_record]
-    assert tool_records == [tool_record]
+    assert messages == [
+        {
+            "id": 1,
+            "timestamp": now,
+            "platform": "qq",
+            "user_id": "user-1",
+            "user_nickname": "nickname",
+            "group_id": "group-1",
+            "group_name": "群名",
+        }
+    ]
+    assert tool_records == [{"tool_name": "reply", "timestamp": now}]
     assert auto_commit_calls == [False, False, False, False]
 
 

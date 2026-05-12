@@ -19,15 +19,12 @@ from src.manager.async_task_manager import AsyncTask
 from src.manager.local_store_manager import local_storage
 from src.services.statistics_service import (
     fetch_messages_since,
+    fetch_model_usage_duration_aggregates,
     fetch_model_usage_since,
     fetch_online_time_since,
+    fetch_tool_records_since,
     get_earliest_statistics_time,
     refresh_dashboard_statistics_cache,
-)
-from src.services.statistics_aggregation_service import (
-    count_tool_records_since,
-    fetch_message_count_by_chat_since,
-    refresh_statistics_aggregates,
 )
 
 logger = get_logger("maibot_statistic")
@@ -326,8 +323,6 @@ class StatisticOutputTask(AsyncTask):
             # 在线程池中并行执行数据收集和之前的HTML生成（如果存在）
             with concurrent.futures.ThreadPoolExecutor() as executor:
                 logger.info("正在收集统计数据...")
-
-                await loop.run_in_executor(executor, refresh_statistics_aggregates)
 
                 # 数据收集任务
                 collect_task = loop.run_in_executor(executor, self._collect_all_statistics, now)
@@ -678,32 +673,63 @@ class StatisticOutputTask(AsyncTask):
             for period_key, _ in collect_period
         }
 
-        for period_key, period_start_dt in collect_period:
-            for message_row in fetch_message_count_by_chat_since(period_start_dt):
-                chat_id = cast(str, message_row["chat_id"])
-                chat_name = cast(str, message_row["chat_name"])
-                message_count = cast(int, message_row["message_count"])
-                latest_timestamp = cast(datetime, message_row["latest_timestamp"])
-                latest_time_ts = latest_timestamp.timestamp()
+        query_start_timestamp = collect_period[-1][1]
+        messages = fetch_messages_since(query_start_timestamp)
+        for message in messages:
+            message_time_ts = message["timestamp"].timestamp()
 
-                try:
-                    if chat_id in self.name_mapping:
-                        if chat_name != self.name_mapping[chat_id][0] and latest_time_ts > self.name_mapping[chat_id][1]:
-                            self.name_mapping[chat_id] = (chat_name, latest_time_ts)
-                    else:
-                        self.name_mapping[chat_id] = (chat_name, latest_time_ts)
-                except (IndexError, TypeError) as e:
-                    logger.warning(f"更新 name_mapping 时发生错误，chat_id: {chat_id}, 错误: {e}")
-                    self.name_mapping[chat_id] = (chat_name, latest_time_ts)
+            chat_id = None
+            chat_name = None
 
-                StatisticOutputTask._add_int_stat(stats[period_key], TOTAL_MSG_CNT, message_count)
-                StatisticOutputTask._add_defaultdict_int(stats[period_key], MSG_CNT_BY_CHAT, chat_id, message_count)
+            # 根据 group_id 或 user_id 确定聊天标识
+            if message["group_id"]:
+                chat_id = f"g{message['group_id']}"
+                chat_name = message["group_name"] or f"群{message['group_id']}"
+            elif message["user_id"]:
+                chat_id = f"u{message['user_id']}"
+                chat_name = message["user_nickname"]
+            else:
+                logger.warning(
+                    f"Message (PK: {message['id']}) lacks group_id and user_id for chat stats."
+                )
+                continue
+
+            if not chat_id:  # Should not happen if above logic is correct
+                continue
+
+            # Update name_mapping（仅用于展示聊天名称）
+            try:
+                if chat_id in self.name_mapping:
+                    if chat_name != self.name_mapping[chat_id][0] and message_time_ts > self.name_mapping[chat_id][1]:
+                        self.name_mapping[chat_id] = (chat_name, message_time_ts)
+                else:
+                    self.name_mapping[chat_id] = (chat_name, message_time_ts)
+            except (IndexError, TypeError) as e:
+                logger.warning(f"更新 name_mapping 时发生错误，chat_id: {chat_id}, 错误: {e}")
+                # 重置为正确的格式
+                self.name_mapping[chat_id] = (chat_name, message_time_ts)
+
+            for idx, (_, period_start_dt) in enumerate(collect_period):
+                if message_time_ts >= period_start_dt.timestamp():
+                    for period_key, _ in collect_period[idx:]:
+                        StatisticOutputTask._add_int_stat(stats[period_key], TOTAL_MSG_CNT, 1)
+                        StatisticOutputTask._add_defaultdict_int(stats[period_key], MSG_CNT_BY_CHAT, chat_id, 1)
+                    break
 
         # 使用 ToolRecord 中的 reply 工具次数作为回复数基准
         try:
-            for period_key, period_start_dt in collect_period:
-                reply_count = count_tool_records_since(period_start_dt, "reply")
-                StatisticOutputTask._add_int_stat(stats[period_key], TOTAL_REPLY_CNT, reply_count)
+            tool_query_start_timestamp = collect_period[-1][1]
+            tool_records = fetch_tool_records_since(tool_query_start_timestamp)
+            for tool_record in tool_records:
+                if tool_record["tool_name"] != "reply":
+                    continue
+
+                action_time_ts = tool_record["timestamp"].timestamp()
+                for idx, (_, period_start_dt) in enumerate(collect_period):
+                    if action_time_ts >= period_start_dt.timestamp():
+                        for period_key, _ in collect_period[idx:]:
+                            StatisticOutputTask._add_int_stat(stats[period_key], TOTAL_REPLY_CNT, 1)
+                        break
         except Exception as e:
             logger.warning(f"统计 reply 工具次数失败，将回复数视为 0，错误信息：{e}")
 
@@ -811,7 +837,7 @@ class StatisticOutputTask(AsyncTask):
         return cast(StatPeriodMapping, stat)
 
     def _refresh_all_time_duration_stats(self, stat_data: StatPeriodData) -> None:
-        """全量耗时均值/标准差从数据库现算，不依赖 local_store 中的原始耗时列表。"""
+        """全量耗时均值/标准差从数据库现算（SQL 端聚合），不加载原始行到内存。"""
         duration_stats: dict[str, defaultdict[str, dict[str, float]]] = {
             "type": defaultdict(lambda: {"count": 0.0, "sum": 0.0, "sum_sq": 0.0}),
             "user": defaultdict(lambda: {"count": 0.0, "sum": 0.0, "sum_sq": 0.0}),
@@ -819,16 +845,17 @@ class StatisticOutputTask(AsyncTask):
             "module": defaultdict(lambda: {"count": 0.0, "sum": 0.0, "sum_sq": 0.0}),
         }
 
-        records = fetch_model_usage_since(self.all_time_start_time)
-        for record in records:
-            time_cost = cast(float | None, record["time_cost"]) or 0.0
-            if time_cost <= 0:
-                continue
+        # 使用 SQL 端聚合，避免加载全部原始行到内存
+        aggregates = fetch_model_usage_duration_aggregates(self.all_time_start_time)
+        for agg in aggregates:
+            count = float(agg["count"])
+            sum_time = float(agg["sum_time_cost"])
+            sum_sq = float(agg["sum_sq_time_cost"])
 
-            request_type = cast(str | None, record["request_type"]) or "unknown"
-            user_id = cast(str | None, record["model_api_provider_name"]) or "unknown"
-            model_assign_name = cast(str | None, record["model_assign_name"])
-            model_name = model_assign_name or cast(str | None, record["model_name"]) or "unknown"
+            request_type = cast(str | None, agg["request_type"]) or "unknown"
+            user_id = cast(str | None, agg["model_api_provider_name"]) or "unknown"
+            model_assign_name = cast(str | None, agg["model_assign_name"])
+            model_name = model_assign_name or cast(str | None, agg["model_name"]) or "unknown"
             module_name = request_type.split(".")[0] if "." in request_type else request_type
 
             for category, item_name in [
@@ -838,9 +865,9 @@ class StatisticOutputTask(AsyncTask):
                 ("module", module_name),
             ]:
                 item_stats = duration_stats[category][item_name]
-                item_stats["count"] += 1
-                item_stats["sum"] += time_cost
-                item_stats["sum_sq"] += time_cost * time_cost
+                item_stats["count"] += count
+                item_stats["sum"] += sum_time
+                item_stats["sum_sq"] += sum_sq
 
         for category, avg_key, std_key in [
             ("type", AVG_TIME_COST_BY_TYPE, STD_TIME_COST_BY_TYPE),
@@ -1795,7 +1822,7 @@ class StatisticOutputTask(AsyncTask):
         query_start_timestamp = start_time.timestamp()
         messages = fetch_messages_since(start_time)
         for message in messages:
-            message_time_ts = message.timestamp.timestamp()
+            message_time_ts = message["timestamp"].timestamp()
 
             # 找到对应的时间间隔索引
             time_diff = message_time_ts - query_start_timestamp
@@ -1804,10 +1831,10 @@ class StatisticOutputTask(AsyncTask):
             if 0 <= interval_index < len(time_points):
                 # 确定聊天流名称
                 chat_name = None
-                if message.group_id:
-                    chat_name = message.group_name or f"群{message.group_id}"
-                elif message.user_id:
-                    chat_name = message.user_nickname or f"用户{message.user_id}"
+                if message["group_id"]:
+                    chat_name = message["group_name"] or f"群{message['group_id']}"
+                elif message["user_id"]:
+                    chat_name = message["user_nickname"] or f"用户{message['user_id']}"
                 else:
                     continue
 
@@ -2174,7 +2201,7 @@ class StatisticOutputTask(AsyncTask):
         query_start_timestamp = start_time.timestamp()
         messages = fetch_messages_since(start_time)
         for message in messages:
-            message_time_ts = message.timestamp.timestamp()
+            message_time_ts = message["timestamp"].timestamp()
 
             time_diff = message_time_ts - query_start_timestamp
             interval_index = int(time_diff // interval_seconds)
@@ -2182,7 +2209,7 @@ class StatisticOutputTask(AsyncTask):
             if 0 <= interval_index < len(time_points):
                 total_messages[interval_index] += 1
                 # 检查是否是bot发送的消息（回复）
-                if is_bot_self(message.platform or "", message.user_id or ""):
+                if is_bot_self(message["platform"] or "", message["user_id"] or ""):
                     total_replies[interval_index] += 1
 
         # 查询在线时间记录

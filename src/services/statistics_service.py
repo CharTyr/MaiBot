@@ -437,38 +437,122 @@ def fetch_online_time_since(query_start_time: datetime) -> list[tuple[datetime, 
 
 
 def fetch_model_usage_since(query_start_time: datetime) -> list[dict[str, object]]:
-    """获取指定时间之后的 LLM 使用记录。"""
+    """获取指定时间之后的 LLM 使用记录（仅统计所需字段，不加载完整 ORM 对象）。"""
     with get_db_session(auto_commit=False) as session:
-        statement = select(ModelUsage).where(col(ModelUsage.timestamp) >= query_start_time)
-        records = session.exec(statement).all()
+        statement = select(
+            col(ModelUsage.timestamp),
+            col(ModelUsage.request_type),
+            col(ModelUsage.model_api_provider_name),
+            col(ModelUsage.model_assign_name),
+            col(ModelUsage.model_name),
+            col(ModelUsage.prompt_tokens),
+            col(ModelUsage.completion_tokens),
+            col(ModelUsage.cost),
+            col(ModelUsage.time_cost),
+        ).where(col(ModelUsage.timestamp) >= query_start_time)
+        rows = session.exec(statement).all()
         return [
             {
-                "timestamp": record.timestamp,
-                "request_type": record.request_type,
-                "model_api_provider_name": record.model_api_provider_name,
-                "model_assign_name": record.model_assign_name,
-                "model_name": record.model_name,
-                "prompt_tokens": record.prompt_tokens,
-                "completion_tokens": record.completion_tokens,
-                "cost": record.cost,
-                "time_cost": record.time_cost,
+                "timestamp": row[0],
+                "request_type": row[1],
+                "model_api_provider_name": row[2],
+                "model_assign_name": row[3],
+                "model_name": row[4],
+                "prompt_tokens": row[5],
+                "completion_tokens": row[6],
+                "cost": row[7],
+                "time_cost": row[8],
             }
-            for record in records
+            for row in rows
         ]
 
 
-def fetch_messages_since(query_start_time: datetime) -> list[Messages]:
-    """获取指定时间之后的消息记录。"""
+def fetch_model_usage_duration_aggregates(
+    query_start_time: datetime,
+) -> list[dict[str, object]]:
+    """获取指定时间之后的 LLM 使用记录的耗时聚合数据（SQL 端聚合，不加载原始行）。
+
+    返回按 (request_type, model_api_provider_name, model_assign_name, model_name) 分组的聚合结果。
+    """
     with get_db_session(auto_commit=False) as session:
-        statement = select(Messages).where(col(Messages.timestamp) >= query_start_time)
-        return list(session.exec(statement).all())
+        statement = (
+            select(
+                col(ModelUsage.request_type),
+                col(ModelUsage.model_api_provider_name),
+                col(ModelUsage.model_assign_name),
+                col(ModelUsage.model_name),
+                func.count().label("count"),
+                func.sum(col(ModelUsage.time_cost)).label("sum_time_cost"),
+                func.sum(col(ModelUsage.time_cost) * col(ModelUsage.time_cost)).label("sum_sq_time_cost"),
+            )
+            .where(
+                col(ModelUsage.timestamp) >= query_start_time,
+                col(ModelUsage.time_cost) > 0,
+            )
+            .group_by(
+                col(ModelUsage.request_type),
+                col(ModelUsage.model_api_provider_name),
+                col(ModelUsage.model_assign_name),
+                col(ModelUsage.model_name),
+            )
+        )
+        rows = session.exec(statement).all()
+        return [
+            {
+                "request_type": row[0],
+                "model_api_provider_name": row[1],
+                "model_assign_name": row[2],
+                "model_name": row[3],
+                "count": row[4],
+                "sum_time_cost": float(row[5] or 0.0),
+                "sum_sq_time_cost": float(row[6] or 0.0),
+            }
+            for row in rows
+        ]
 
 
-def fetch_tool_records_since(query_start_time: datetime) -> list[ToolRecord]:
-    """获取指定时间之后的工具调用记录。"""
+def fetch_messages_since(query_start_time: datetime) -> list[dict[str, object]]:
+    """获取指定时间之后的消息记录（仅统计所需字段，不加载 raw_content）。"""
     with get_db_session(auto_commit=False) as session:
-        statement = select(ToolRecord).where(col(ToolRecord.timestamp) >= query_start_time)
-        return list(session.exec(statement).all())
+        statement = select(
+            col(Messages.id),
+            col(Messages.timestamp),
+            col(Messages.platform),
+            col(Messages.user_id),
+            col(Messages.user_nickname),
+            col(Messages.group_id),
+            col(Messages.group_name),
+        ).where(col(Messages.timestamp) >= query_start_time)
+        rows = session.exec(statement).all()
+        return [
+            {
+                "id": row[0],
+                "timestamp": row[1],
+                "platform": row[2],
+                "user_id": row[3],
+                "user_nickname": row[4],
+                "group_id": row[5],
+                "group_name": row[6],
+            }
+            for row in rows
+        ]
+
+
+def fetch_tool_records_since(query_start_time: datetime) -> list[dict[str, object]]:
+    """获取指定时间之后的工具调用记录（仅统计所需字段）。"""
+    with get_db_session(auto_commit=False) as session:
+        statement = select(
+            col(ToolRecord.tool_name),
+            col(ToolRecord.timestamp),
+        ).where(col(ToolRecord.timestamp) >= query_start_time)
+        rows = session.exec(statement).all()
+        return [
+            {
+                "tool_name": row[0],
+                "timestamp": row[1],
+            }
+            for row in rows
+        ]
 
 
 def get_earliest_statistics_time(fallback_time: datetime) -> datetime:
