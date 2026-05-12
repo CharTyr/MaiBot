@@ -1,6 +1,6 @@
 # Seren 分支改动备忘录
 
-本分支基于上游 `origin/dev` 维护，用于保存 **seren 真正需要长期保留的本地定制**。原则上通过定期 `git rebase origin/dev` 与上游保持同步。
+本分支基于上游 `origin/dev` 维护，用于保存 **seren 真正需要长期保留的本地定制**。原则上通过定期 `git merge origin/dev` 与上游保持同步。
 
 从 2026-05-04 开始，`seren` 已做过一次“瘦身”整理：
 - `dashboard/` 相关改动不再作为本地定制保留，默认直接跟随上游
@@ -190,11 +190,11 @@ prompt 文件是高冲突区。
 
 ## 同步上游的方法
 
-使用 rebase 保持历史干净：
+使用 merge 保持与上游同步：
 
 ```bash
-git fetch origin
-git rebase origin/dev
+git fetch origin dev
+git merge origin/dev --no-edit
 ```
 
 如遇冲突，解决后继续：
@@ -202,14 +202,12 @@ git rebase origin/dev
 ```bash
 # 编辑冲突文件，解决冲突标记
 git add <冲突文件>
-git rebase --continue
+git commit --no-edit
 ```
 
-如果冲突太多想放弃本次 rebase：
-
-```bash
-git rebase --abort
-```
+冲突处理原则：
+- prompt 文件：采用上游格式，再把 seren 群友化风格嵌回去
+- 其他文件：默认采用上游版本，除非涉及第 1-3 节列出的核心定制
 
 ---
 
@@ -230,11 +228,46 @@ git rebase --abort
 
 如果以后继续维护 seren，建议遵循这条顺序：
 
-1. 先 `git fetch origin`
-2. 再 `git rebase origin/dev`
+1. 先 `git fetch origin dev`
+2. 再 `git merge origin/dev --no-edit`
 3. 冲突时优先处理本文档列出的高风险文件
-4. rebase 完成后，检查 diff 是否仍只集中在“当前建议保留的本地定制范围”
+4. merge 完成后，检查 diff 是否仍只集中在“当前建议保留的本地定制范围”
 5. 如果 diff 又扩散到 `dashboard/config/webui/uv.lock` 这类区域，优先判断是不是无意带回了不想保留的本地分叉
 
 一句话概括：
 **seren 应该是一个小而明确的本地定制分支，而不是一个长期背离上游的大杂烩分支。**
+
+---
+
+## 6. 已知运维问题：内存与数据库
+
+### 内存 OOM 问题（已修复）
+
+**问题描述：** `StatisticOutputTask` 原先会把全部 `llm_usage` 和 `mai_messages` 的完整 ORM 对象加载到 Python 内存做聚合。当数据量增长后（10 万+ 行），加上 Messages 表的 `raw_content` 二进制字段和 `_refresh_all_time_duration_stats` 的重复全量加载，峰值内存可达数 GB，最终触发 OOM Kill。
+
+**已实施修复（2026-05-12）：**
+- `fetch_model_usage_since`：改为 column-based select，只返回统计所需的 9 个字段，不加载完整 ORM 对象
+- `fetch_messages_since`：只查询 id/timestamp/platform/user_id/user_nickname/group_id/group_name，不加载 raw_content
+- `fetch_tool_records_since`：只查询 tool_name 和 timestamp，不加载 tool_reasoning/tool_data
+- 新增 `fetch_model_usage_duration_aggregates`：用 SQL GROUP BY + SUM 在数据库端完成耗时聚合
+- `_refresh_all_time_duration_stats`：从重复加载全部原始行改为使用 SQL 端聚合
+
+**效果：** 峰值内存从 ~4.3GB（OOM Kill）降至 ~222MB。
+
+**日常维护建议：** 如果 legacy 表（`__legacy_v1_llm_usage` 等）数据量过大导致数据库文件膨胀，可定期清理：
+
+```bash
+cd /root/seren/rdev-Maibot && .venv/bin/python3 -c "
+import sqlite3
+from datetime import datetime, timedelta
+conn = sqlite3.connect('data/MaiBot.db')
+cutoff = (datetime.now() - timedelta(days=30)).strftime('%Y-%m-%d %H:%M:%S')
+for table in ['llm_usage', 'mai_messages', 'tool_records']:
+    conn.execute(f'DELETE FROM {table} WHERE timestamp < ?', (cutoff,))
+conn.commit()
+conn.execute('VACUUM')
+conn.close()
+"
+```
+
+**冲突处理原则：** 此修复改动了 `src/services/statistics_service.py` 和 `src/chat/utils/statistic.py`。如果上游也修改了这些文件的 fetch 函数签名或统计收集逻辑，合并时需确保保留 column-based select 和 SQL 聚合的优化，不要回退到加载完整 ORM 对象的方式。
