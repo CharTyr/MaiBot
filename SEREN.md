@@ -245,12 +245,14 @@ git commit --no-edit
 
 **问题描述：** `StatisticOutputTask` 原先会把全部 `llm_usage` 和 `mai_messages` 的完整 ORM 对象加载到 Python 内存做聚合。当数据量增长后（10 万+ 行），加上 Messages 表的 `raw_content` 二进制字段和 `_refresh_all_time_duration_stats` 的重复全量加载，峰值内存可达数 GB，最终触发 OOM Kill。
 
-**已实施修复（2026-05-12）：**
-- `fetch_model_usage_since`：改为 column-based select，只返回统计所需的 9 个字段，不加载完整 ORM 对象
-- `fetch_messages_since`：只查询 id/timestamp/platform/user_id/user_nickname/group_id/group_name，不加载 raw_content
-- `fetch_tool_records_since`：只查询 tool_name 和 timestamp，不加载 tool_reasoning/tool_data
-- 新增 `fetch_model_usage_duration_aggregates`：用 SQL GROUP BY + SUM 在数据库端完成耗时聚合
-- `_refresh_all_time_duration_stats`：从重复加载全部原始行改为使用 SQL 端聚合
+**修复状态（2026-05-15）：** 上游 `cb5ed151` 和 seren 本地 `cf809b45` 分别修复了此问题的不同部分，当前两者共存互补：
+
+- **上游修复（已合并）：** 新建 `statistics_aggregation_service.py`，用预聚合表 + 数据库迁移 v8→v9 解决了消息计数（`fetch_message_count_by_chat_since`）和工具记录计数（`count_tool_records_since`）的内存问题
+- **seren 本地修复（仍保留）：** 上游未改动 `fetch_model_usage_since` 的加载方式，seren 的 column-based select 和 `fetch_model_usage_duration_aggregates` SQL 聚合仍然有效避免了 model usage 路径的重复全量加载
+
+**seren 本地保留的改动：**
+- `src/services/statistics_service.py`：`fetch_model_usage_since` 改为 column-based select（不加载完整 ORM）；`fetch_messages_since` 不加载 raw_content；新增 `fetch_model_usage_duration_aggregates`
+- `src/chat/utils/statistic.py`：`_refresh_all_time_duration_stats` 使用 SQL 端聚合
 
 **效果：** 峰值内存从 ~4.3GB（OOM Kill）降至 ~222MB。
 
@@ -270,4 +272,4 @@ conn.close()
 "
 ```
 
-**冲突处理原则：** 此修复改动了 `src/services/statistics_service.py` 和 `src/chat/utils/statistic.py`。如果上游也修改了这些文件的 fetch 函数签名或统计收集逻辑，合并时需确保保留 column-based select 和 SQL 聚合的优化，不要回退到加载完整 ORM 对象的方式。
+**冲突处理原则：** 如果上游以后也把 `fetch_model_usage_since` 改为从聚合表读取或改为 column-based select，则 seren 本地的对应改动可以退役，直接跟上游走。在此之前保留 seren 的轻量查询优化。
