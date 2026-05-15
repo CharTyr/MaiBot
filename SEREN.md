@@ -273,3 +273,29 @@ conn.close()
 ```
 
 **冲突处理原则：** 如果上游以后也把 `fetch_model_usage_since` 改为从聚合表读取或改为 column-based select，则 seren 本地的对应改动可以退役，直接跟上游走。在此之前保留 seren 的轻量查询优化。
+
+---
+
+## 7. 消息角色序列规范化（tool -> user 修复）
+
+### 问题描述
+
+部分模型（Mistral、MiniMax 等）要求 `tool` 角色消息之后必须紧跟 `assistant` 角色消息，不允许直接跟 `user` 消息。但 Maisaka 的上下文历史在 Timing Gate 执行 `no_action` 后，新用户消息会直接追加在 `tool result` 之后，形成 `tool -> user` 的非法序列，导致这些模型返回 400 错误。
+
+### 修复方式
+
+在 `src/llm_models/model_client/openai_client.py` 中新增 `_normalize_message_role_sequence` 函数，在 `_convert_messages` 返回前对消息序列做规范化：当检测到 `tool -> user` 的非法序列时，中间插入一条 `{"role": "assistant", "content": "..."}` 过渡消息。
+
+### 改动文件
+
+- `src/llm_models/model_client/openai_client.py`
+
+### 行为影响
+
+- 对所有模型统一生效，不区分模型类型
+- 经验证，插入的 `"..."` 过渡消息不会影响 planner/timing gate 的推理判断（LLM 完全忽略该消息）
+- 修复后 Mistral 从 0% 成功率恢复到正常工作，决策分布与其他模型一致
+
+### 冲突处理原则
+
+这是一个通用的兼容性修复，建议向上游提交。如果上游采纳则 seren 本地改动可退役。

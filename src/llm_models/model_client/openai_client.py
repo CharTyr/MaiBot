@@ -457,6 +457,28 @@ def _sanitize_messages_for_toolless_request(messages: List[Message]) -> List[Mes
     return sanitized_messages
 
 
+def _normalize_message_role_sequence(
+    messages: List[ChatCompletionMessageParam],
+) -> List[ChatCompletionMessageParam]:
+    """规范化消息角色序列，确保 tool 消息之后不直接跟 user 消息。
+
+    部分模型（如 Mistral）要求 tool 角色消息之后必须紧跟 assistant 角色消息。
+    当检测到 tool -> user 的非法序列时，在中间插入一条过渡 assistant 消息。
+    """
+    if not messages:
+        return messages
+
+    normalized: List[ChatCompletionMessageParam] = [messages[0]]
+    for current in messages[1:]:
+        prev_role = normalized[-1].get("role") if normalized else None
+        current_role = current.get("role")
+        if prev_role == "tool" and current_role == "user":
+            normalized.append({"role": "assistant", "content": "..."})
+        normalized.append(current)
+
+    return normalized
+
+
 def _convert_messages(messages: List[Message]) -> List[ChatCompletionMessageParam]:
     """将内部消息列表转换为 OpenAI 兼容消息列表。
 
@@ -507,7 +529,7 @@ def _convert_messages(messages: List[Message]) -> List[ChatCompletionMessagePara
 
         raise ValueError(f"不支持的消息角色：{message.role}")
 
-    return converted_messages
+    return _normalize_message_role_sequence(converted_messages)
 
 
 def _convert_tool_options(tool_options: List[ToolOption]) -> List[ChatCompletionToolParam]:
