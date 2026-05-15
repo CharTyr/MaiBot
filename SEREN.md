@@ -299,3 +299,29 @@ conn.close()
 ### 冲突处理原则
 
 这是一个通用的兼容性修复，建议向上游提交。如果上游采纳则 seren 本地改动可退役。
+
+---
+
+## 8. 兼容 tool_call 响应缺少 type 字段
+
+### 问题描述
+
+Mistral 等模型返回的 `tool_calls` 结构中可能省略 `type` 字段（OpenAI 标准格式要求 `"type": "function"`）。SDK 解析后该字段为 `None`，原代码 `if tool_call.type != "function"` 会将其视为不支持的类型并抛出 `RespParseException`，导致请求被标记为解析失败并触发重试耗尽。
+
+### 修复方式
+
+将判断条件改为 `if tool_call.type not in (None, "function")`，仅在 `type` 明确为非 `function` 值时才拒绝，缺失字段视为默认 `function`。
+
+### 改动文件
+
+- `src/llm_models/model_client/openai_client.py`
+
+### 行为影响
+
+- 仅影响非流式响应解析路径（流式路径不检查 type）
+- 对返回标准 `"type": "function"` 的模型无任何变化
+- 修复后 Mistral 的 `no_action` 等工具调用能正常解析
+
+### 冲突处理原则
+
+同第 7 节，建议向上游提交。
