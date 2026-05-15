@@ -1077,7 +1077,7 @@ def _default_normal_response_parser(
     if tool_calls:
         api_response.tool_calls = []
         for tool_call in tool_calls:
-            if tool_call.type != "function":
+            if tool_call.type not in (None, "function"):
                 raise RespParseException(resp, f"响应解析失败，暂不支持工具调用类型 {tool_call.type}。")
             raw_arguments = tool_call.function.arguments or ""
             arguments = _parse_tool_arguments(raw_arguments, tool_argument_parse_mode, resp)
