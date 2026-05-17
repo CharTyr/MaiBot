@@ -152,6 +152,9 @@ prompt 文件是高冲突区。
 - `prompts/zh-CN/maisaka_timing_gate.prompt`
 - `pytests/test_maisaka_monitor_protocol.py`
 - `src/chat/replyer/maisaka_generator_base.py`
+- `src/maisaka/planner_message_utils.py`
+- `src/maisaka/runtime.py`
+- `src/maisaka/builtin_tool/context.py`
 - `src/plugin_runtime/__init__.py`
 - `src/plugin_runtime/host/supervisor.py`
 - `src/plugin_runtime/runner/runner_main.py`
@@ -325,3 +328,38 @@ Mistral 等模型返回的 `tool_calls` 结构中可能省略 `type` 字段（Op
 ### 冲突处理原则
 
 同第 7 节，建议向上游提交。
+
+---
+
+## 9. Planner 消息前缀：Bot 自身发言标记
+
+### 问题描述
+
+Bot 自己的消息和其他群友的消息在 LLM 看来格式完全一样（都是 `role=user`，前缀格式 `<message msg_id="xxx" time="xx:xx:xx" user="东雪莲">`），LLM 只能通过 `user` 字段的名字来区分。在激烈对话场景中（如回怼模式），LLM 容易混淆自己和他人的消息边界，选择自己的消息作为 reply 目标，导致"复读"问题（bot 回复自己的消息）。
+
+### 修复方式
+
+在 `build_planner_prefix` 中新增 `is_bot_message` 参数，当消息来自 bot 自身时，在前缀后追加 `(你的发言)\n` 标记（与已有的 `(@了你)` / `(提及了你)` 标记风格一致）。所有 bot 消息进入 planner 历史的路径均已覆盖。
+
+修复后 bot 自己的消息在 LLM 看来变为：
+```
+<message msg_id="360929066" time="23:52:56" user="东雪莲">
+(你的发言)
+别在这发罕见
+```
+
+### 改动文件
+
+- `src/maisaka/planner_message_utils.py`：`build_planner_prefix` 新增 `is_bot_message` 参数；`build_planner_user_prefix_from_session_message` 通过 `is_bot_self` 自动检测；`build_session_backed_text_message` 透传参数
+- `src/maisaka/runtime.py`：`append_sent_message_to_chat_history` 传入 `is_bot_message=True`
+- `src/maisaka/builtin_tool/context.py`：`append_guided_reply_to_chat_history`、`append_sent_message_to_chat_history`、`append_sent_emoji_to_chat_history` 均传入 `is_bot_message=True`
+
+### 行为影响
+
+- 不阻止 bot 回复自己的消息（设计上仍允许自我补充），只是让 LLM 更容易区分哪些是自己说的
+- 对所有平台统一生效
+- 不影响 replyer 生成内容，只影响 planner/analyser 的上下文感知
+
+### 冲突处理原则
+
+这是一个通用的改进，建议向上游提交。如果上游采纳则 seren 本地改动可退役。

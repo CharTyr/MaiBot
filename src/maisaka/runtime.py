@@ -287,6 +287,7 @@ class MaisakaHeartFlowChatting:
                 group_card=user_info.user_cardname or "",
                 message_id=message.message_id,
                 include_message_id=not message.is_notify and bool(message.message_id),
+                is_bot_message=True,
             )
             history_message = SessionBackedMessage.from_session_message(
                 message,

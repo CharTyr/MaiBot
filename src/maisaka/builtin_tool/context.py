@@ -218,6 +218,7 @@ class BuiltinToolRuntimeContext:
             text=reply_text,
             timestamp=reply_timestamp,
             source_kind="guided_reply",
+            is_bot_message=True,
         )
         self.runtime._chat_history.append(history_message)
 
@@ -240,6 +241,7 @@ class BuiltinToolRuntimeContext:
             group_card=user_info.user_cardname or "",
             message_id=message.message_id,
             include_message_id=not message.is_notify and bool(message.message_id),
+            is_bot_message=True,
         )
         history_message = SessionBackedMessage.from_session_message(
             message,
@@ -266,6 +268,7 @@ class BuiltinToolRuntimeContext:
         planner_prefix = build_planner_prefix(
             timestamp=reply_timestamp,
             user_name=bot_name,
+            is_bot_message=True,
         )
         history_message = SessionBackedMessage(
             raw_message=MessageSequence(
