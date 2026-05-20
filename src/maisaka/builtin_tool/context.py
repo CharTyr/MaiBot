@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from ..reasoning_engine import MaisakaReasoningEngine
     from ..runtime import MaisakaHeartFlowChatting
 
-AT_MARKER_PATTERN = re.compile(r"at\[([^\]\s]+)\]")
+AT_MARKER_PATTERN = re.compile(r"at\[(?:msg_id:)?([^\]\s]+)\]")
 
 
 class BuiltinToolRuntimeContext:

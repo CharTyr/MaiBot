@@ -482,6 +482,10 @@ def process_llm_response(text: str, enable_splitter: bool = True, enable_chinese
     else:
         protected_text = text
         kaomoji_mapping = {}
+    # 去除模型幻觉产生的媒体占位标记（如 [Image]、[图片] 等）
+    media_placeholder_pattern = re.compile(r"\[(?:Image|image|图片|语音|视频|Video|Audio)\]")
+    protected_text = media_placeholder_pattern.sub("", protected_text)
+
     # 提取被 () 或 [] 或 （）包裹且包含中文的内容
     pattern = re.compile(r"[(\[（](?=.*[一-鿿]).*?[)\]）]")
     _extracted_contents = pattern.findall(protected_text)  # 在保护后的文本上查找
