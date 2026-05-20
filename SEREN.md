@@ -98,46 +98,13 @@ prompt 文件是高冲突区。
 
 ---
 
-## 3. Plugin Runtime：配置快照文件传输
+## 3. Plugin Runtime：配置快照文件传输（已退役）
 
-### 目标
-
-解决插件 Runner 启动时通过环境变量传递大配置快照，可能遇到的长度限制问题。
-
-### 改动文件
-
-- `src/plugin_runtime/__init__.py`
-- `src/plugin_runtime/host/supervisor.py`
-- `src/plugin_runtime/runner/runner_main.py`
-
-### 具体改动
-
-- 在 `src/plugin_runtime/__init__.py` 中新增：
-  - `ENV_GLOBAL_CONFIG_SNAPSHOT_PATH`
-
-- 在 `src/plugin_runtime/host/supervisor.py` 中：
-  - Host 端把全局配置快照写入临时 JSON 文件
-  - 启动 Runner 时不再只传大段 JSON 字符串，而是传文件路径
-  - Host 停止时负责清理临时文件
-
-- 在 `src/plugin_runtime/runner/runner_main.py` 中：
-  - Runner 优先从快照文件读取配置
-  - 若文件方式不可用，仍兼容旧的环境变量 JSON 方式
-
-### 行为影响
-
-这组改动主要影响插件运行稳定性，而不是聊天行为：
-- 降低大配置下 Runner 启动失败的概率
-- 避免环境变量过长
-- 保留向后兼容
-
-### 冲突处理原则
-
-以后如果上游继续演进 plugin runtime：
-- **优先保留“文件路径传递快照”这条思路**
-- 如果上游提供了更好的等价方案，可以替换实现，但不能回退到只靠大环境变量传输
-- 核心目标是：稳定传配置、兼容旧方式、进程退出时清理临时文件
-
+> **状态：已退役（2026-05-21，commit `a7d73b0b`）**
+>
+> 原问题：Host 通过环境变量传递大 JSON 配置快照给 Runner，可能超出 OS 环境变量长度限制。
+> seren 修复：改为写临时文件 + 传文件路径。
+> 退役原因：上游 `371eb5c0` 发现 Runner 根本不需要配置快照（通过 RPC 按需获取），直接移除了传递机制。seren 的 Runner 侧也确认读取后丢弃数据（`_ = ...`），属于无效代码。已移除相关逻辑，与上游对齐。
 ---
 
 ## 4. 当前建议保留的本地定制范围（已迁移至第 13 节）
@@ -203,8 +170,6 @@ git commit --no-edit
 
 - `prompts/zh-CN/` 下的 prompt 文件
 - `src/chat/replyer/maisaka_generator_base.py`
-- `src/plugin_runtime/host/supervisor.py`
-- `src/plugin_runtime/runner/runner_main.py`
 
 这些文件既是 seren 核心定制所在，也是上游有概率继续演进的区域。
 
