@@ -140,26 +140,9 @@ prompt 文件是高冲突区。
 
 ---
 
-## 4. 当前建议保留的本地定制范围
+## 4. 当前建议保留的本地定制范围（已迁移至第 13 节）
 
-截至 2026-05-06，`seren` 相对 `origin/dev` 建议长期保留的差异主要为：
-
-- `AGENTS.md`
-- `SEREN.md`
-- `prompts/en-US/maisaka_chat.prompt`
-- `prompts/zh-CN/maisaka_chat.prompt`
-- `prompts/zh-CN/maisaka_replyer.prompt`
-- `prompts/zh-CN/maisaka_timing_gate.prompt`
-- `pytests/test_maisaka_monitor_protocol.py`
-- `src/chat/replyer/maisaka_generator_base.py`
-- `src/maisaka/planner_message_utils.py`
-- `src/maisaka/runtime.py`
-- `src/maisaka/builtin_tool/context.py`
-- `src/plugin_runtime/__init__.py`
-- `src/plugin_runtime/host/supervisor.py`
-- `src/plugin_runtime/runner/runner_main.py`
-
-如果以后新增本地改动，建议优先判断是否属于上述核心范围；不属于则尽量直接跟上游，避免再次把 `seren` 扩张成大而杂的长期冲突分支。
+> 此节内容已过时，最新版本见第 13 节。
 
 ---
 
@@ -363,3 +346,101 @@ Bot 自己的消息和其他群友的消息在 LLM 看来格式完全一样（�
 ### 冲突处理原则
 
 这是一个通用的改进，建议向上游提交。如果上游采纳则 seren 本地改动可退役。
+
+---
+
+## 10. Replyer 后处理修复（2026-05-21）
+
+### 改动文件
+
+- `src/maisaka/builtin_tool/context.py`
+- `src/chat/utils/utils.py`
+
+### 具体改动
+
+1. **at 标记正则兼容**：`AT_MARKER_PATTERN` 从 `at\[([^\]\s]+)\]` 改为 `at\[(?:msg_id:)?([^\]\s]+)\]`，兼容部分模型（nemotron、deepseek-v4-flash）生成的 `at[msg_id:1820730963]` 格式
+2. **媒体占位符过滤**：在 `process_llm_response` 中新增对 `[Image]`、`[图片]`、`[语音]`、`[视频]` 等模型幻觉标记的过滤，避免原样发送给用户
+
+### 行为影响
+
+- 修复了 replyer 模型生成 `at[msg_id:xxx]` 格式时 at 解析失败、标记被原样发出的问题
+- 修复了 replyer 模型幻觉生成 `[Image]` 等文本被当作普通消息发出的问题
+
+---
+
+## 11. 自制插件清单
+
+以下插件为本地开发/维护，不来自第三方仓库：
+
+| 插件目录 | 名称 | 说明 |
+|---------|------|------|
+| `plugins/hltv_plugin/` | CS2 HLTV 电竞信息插件 | 开箱即用的 CS2 数据查询，支持比赛/战队/选手/实时比分，8 个 Tool 组件 |
+| `plugins/simple-wiki/` | Simple Wiki | 通用 wiki 查询工具，支持多数据源条目检索 |
+| `plugins/file_crud_plugin/` | 文件 CRUD 工具插件 | 为 data 与 plugins/data 内的文档提供受限的列出/读取/写入/删除工具 |
+| `plugins/MaiAgent/` | MaiAgent | Agent Skills 插件，基于 ReAct 多轮执行的动态 Tool 扩展 |
+| `plugins/tts_voice_plugin/` | 统一 TTS 语音合成插件 | 整合多种后端引擎的语音合成 |
+| `plugins/hello_world_plugin/` | Hello World 示例插件 | SDK 示例 |
+
+以下插件来自第三方仓库（有独立 .git）：
+
+| 插件目录 | 来源 |
+|---------|------|
+| `plugins/CharTyr_MaiBot_LLM2pic/` | github.com/CharTyr/MaiBot_LLM2pic |
+| `plugins/better_expression/` | github.com/CharTyr/MaiBot-Better-Expression |
+| `plugins/skill_loader/` | github.com/CharTyr/Mai-Skill-Loader |
+| `plugins/MaiBot-Napcat-Adapter/` | github.com/Mai-with-u/MaiBot-Napcat-Adapter |
+| `plugins/XXXxx7258_google_search_plugin/` | github.com/XXXxx7258/google_search_plugin |
+| `plugins/internetsb_maizone/` | github.com/internetsb/Maizone |
+| `plugins/sengokucola_self-identity-plugin/` | github.com/SengokuCola/self_identity_plugin |
+
+---
+
+## 12. 近期上游合并的重要功能（2026-05-06 ~ 2026-05-21）
+
+以下为通过 `git merge origin/dev` 合入的上游改动中值得关注的部分：
+
+- **Timing Gate 平滑 + no_reply/wait 合并**：timing gate 不再区分 no_reply 和 wait，统一为 no_action
+- **用户自定义 prompt 支持**：`data/custom_prompts/` 目录可覆盖内置 prompt 模板
+- **表情包系统优化**：自动审核结果持久化、注册/维护流程修复、过大图片压缩或丢弃
+- **人物画像修复**：修复画像混入聊天摘要与机器人输出事实的问题
+- **MCP SSE 支持**：新增 SSE 传输方式
+- **WebUI 改进**：配置名中文翻译、交互优化、统计逻辑优化、启动时自动检查更新
+- **图片处理链路修复**：非多模态模式下图片正确识别、待识别图片内容保持为空、折叠工具历史中保留媒体消息
+- **全局配置快照改为文件传输**：上游也采纳了类似方案（`371eb5c0`），seren 第 3 节的本地定制可能已与上游等价
+
+---
+
+## 13. 当前建议保留的本地定制范围（更新至 2026-05-21）
+
+截至 2026-05-21，`seren` 相对 `origin/dev` 建议长期保留的差异：
+
+**核心定制（prompt/人格/风格）：**
+- `prompts/zh-CN/maisaka_chat.prompt`
+- `prompts/en-US/maisaka_chat.prompt`
+- `prompts/ja-JP/maisaka_chat.prompt`
+- `prompts/zh-CN/maisaka_chat_merged_timing.prompt`
+- `prompts/zh-CN/maisaka_replyer.prompt`
+- `prompts/zh-CN/maisaka_timing_gate.prompt`
+- `src/chat/replyer/maisaka_generator_base.py`（fallback 人格）
+
+**兼容性修复（建议向上游提交）：**
+- `src/llm_models/model_client/openai_client.py`（消息角色序列规范化 + tool_call type 兼容）
+- `src/maisaka/planner_message_utils.py`（bot 自身发言标记）
+- `src/maisaka/runtime.py`（bot 发言标记透传）
+- `src/maisaka/builtin_tool/context.py`（at 标记正则兼容 + bot 发言标记）
+- `src/chat/utils/utils.py`（媒体占位符过滤）
+
+**性能优化（与上游互补）：**
+- `src/services/statistics_service.py`（轻量查询）
+- `src/chat/utils/statistic.py`（SQL 端聚合）
+
+**自制插件：**
+- `plugins/hltv_plugin/`
+- `plugins/simple-wiki/`
+- `plugins/file_crud_plugin/`
+- `plugins/MaiAgent/`
+- `plugins/tts_voice_plugin/`
+
+**文档/配置：**
+- `SEREN.md`
+- `AGENTS.md`
