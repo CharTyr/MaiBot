@@ -637,6 +637,20 @@ class ChatConfig(ConfigBase):
     )
     """是否启用回复时附带引用回复"""
 
+    enable_planner_reasoning_to_replyer: bool = Field(
+        default=True,
+        json_schema_extra={
+            "label": {
+                "zh_CN": "Planner推理传递给Replyer",
+                "en_US": "Pass planner reasoning to replyer",
+            },
+            "x-widget": "switch",
+            "x-icon": "brain",
+            "advanced": True,
+        },
+    )
+    """是否将planner的推理结果传递给replyer作为回复参考"""
+
     typing_speed: float = Field(
         default=1.0,
         ge=0,
