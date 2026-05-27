@@ -107,9 +107,9 @@ prompt 文件是高冲突区。
 > 退役原因：上游 `371eb5c0` 发现 Runner 根本不需要配置快照（通过 RPC 按需获取），直接移除了传递机制。seren 的 Runner 侧也确认读取后丢弃数据（`_ = ...`），属于无效代码。已移除相关逻辑，与上游对齐。
 ---
 
-## 4. 当前建议保留的本地定制范围（已迁移至第 13 节）
+## 4. 当前建议保留的本地定制范围（已迁移至第 15 节）
 
-> 此节内容已过时，最新版本见第 13 节。
+> 此节内容已过时，最新版本见第 15 节。
 
 ---
 
@@ -314,7 +314,69 @@ Bot 自己的消息和其他群友的消息在 LLM 看来格式完全一样（�
 
 ---
 
-## 10. Replyer 后处理修复（2026-05-21）
+## 10. Planner 身份锚定修复（2026-05-27）
+
+### 问题描述
+
+Planner 在特定条件下（上下文窗口中没有 bot 自身消息、活跃群成员被 @ 等）会将自己误认为某个真实群成员（如"低运动藻类"），而不是配置的 bot 人格（"东雪莲"）。根本原因是 prompt 中身份描述不够强、消息前缀缺少 bot_name 标识、且无动态身份提醒机制。
+
+### 修复方式（三层加固）
+
+1. **Prompt 身份锚定**：在所有 6 个 planner prompt 模板（zh-CN/en-US/ja-JP × chat/merged_timing）中新增【身份锚定】/[Identity Anchor]/【身分固定】段落，明确声明"你是 {bot_name}"并列出禁止行为
+2. **消息前缀增强**：`build_planner_prefix` 新增 `bot_name` 参数，bot 自身消息添加 `role="bot_self"` XML 属性和 `(你的发言 - {bot_name})` 标签
+3. **动态身份提醒**：在 `reasoning_engine.py` 中新增 `_context_has_bot_self_message()` 检测，当上下文窗口中完全没有 bot 消息时，在 injected user messages 中注入身份提醒
+
+### 改动文件
+
+- `prompts/zh-CN/maisaka_chat.prompt`
+- `prompts/zh-CN/maisaka_chat_merged_timing.prompt`
+- `prompts/en-US/maisaka_chat.prompt`
+- `prompts/en-US/maisaka_chat_merged_timing.prompt`
+- `prompts/ja-JP/maisaka_chat.prompt`
+- `prompts/ja-JP/maisaka_chat_merged_timing.prompt`
+- `src/maisaka/planner_message_utils.py`
+- `src/maisaka/builtin_tool/context.py`
+- `src/maisaka/runtime.py`
+- `src/maisaka/reasoning_engine.py`
+
+### 行为影响
+
+- 正常情况下 LLM 已经能正确识别身份，此修复主要防止边缘场景下的身份混淆
+- 不影响 replyer 行为，仅影响 planner/analyser 的自我认知
+- 动态身份提醒仅在上下文无 bot 消息时触发，不会增加正常场景的 token 消耗
+
+### 冲突处理原则
+
+- prompt 文件中的【身份锚定】段落应始终保留
+- `planner_message_utils.py` 的 `bot_name` 参数和 `role="bot_self"` 属性是通用改进，建议向上游提交
+- `reasoning_engine.py` 的动态身份提醒是 seren 特有的防护层，上游可能不需要
+
+---
+
+## 11. Planner Reasoning 传递开关（2026-05-27）
+
+### 目标
+
+允许用户控制是否将 planner 的推理结果（`latest_thought`）传递给 replyer 作为回复参考。某些场景下 planner 的推理可能过于冗长或包含不适合直接影响回复风格的内容。
+
+### 改动文件
+
+- `src/config/official_configs.py`：新增 `enable_planner_reasoning_to_replyer` 配置项（默认 True）
+- `src/maisaka/builtin_tool/reply.py`：根据配置开关决定是否传递 `latest_thought`
+
+### 行为影响
+
+- 默认行为不变（开关默认 True，与上游一致）
+- 关闭后 replyer 不再收到 planner 的推理文本，回复更多依赖自身对上下文的理解
+- WebUI 中可通过高级设置切换
+
+### 冲突处理原则
+
+这是一个功能增强，如果上游不采纳则作为 seren 本地定制保留。配置项和 reply.py 的改动应一起维护。
+
+---
+
+## 12. Replyer 后处理修复（2026-05-21）
 
 ### 改动文件
 
@@ -333,7 +395,7 @@ Bot 自己的消息和其他群友的消息在 LLM 看来格式完全一样（�
 
 ---
 
-## 11. 自制插件清单
+## 13. 自制插件清单
 
 以下插件为本地开发/维护，不来自第三方仓库：
 
@@ -360,7 +422,7 @@ Bot 自己的消息和其他群友的消息在 LLM 看来格式完全一样（�
 
 ---
 
-## 12. 近期上游合并的重要功能（2026-05-06 ~ 2026-05-21）
+## 14. 近期上游合并的重要功能（2026-05-06 ~ 2026-05-27）
 
 以下为通过 `git merge origin/dev` 合入的上游改动中值得关注的部分：
 
@@ -372,28 +434,43 @@ Bot 自己的消息和其他群友的消息在 LLM 看来格式完全一样（�
 - **WebUI 改进**：配置名中文翻译、交互优化、统计逻辑优化、启动时自动检查更新
 - **图片处理链路修复**：非多模态模式下图片正确识别、待识别图片内容保持为空、折叠工具历史中保留媒体消息
 - **全局配置快照改为文件传输**：上游也采纳了类似方案（`371eb5c0`），seren 第 3 节的本地定制可能已与上游等价
+- **Runtime 属性 property 化（2026-05-27 合并）**：`_max_context_size`、`_enable_expression_learning`、`_enable_jargon_learning` 等从实例属性改为 `@property`，实时从配置读取；移除了 `_enable_expression_use`、`_enable_jargon_use`
+- **Replyer 基类重构**：`_personality_prompt` 从实例属性改为 `_build_personality_prompt()` 方法；`MaisakaReplyGenerator` 构造新增 `replyer_mode` 参数
+- **ReplyEffectTracker 引入**：回复效果追踪器，用于评估回复质量
+- **消息组件模型化**：`SessionBackedMessage.raw_message` 从任意对象改为 `MessageSequence` 类型
 
 ---
 
-## 13. 当前建议保留的本地定制范围（更新至 2026-05-21）
+## 15. 当前建议保留的本地定制范围（更新至 2026-05-27）
 
-截至 2026-05-21，`seren` 相对 `origin/dev` 建议长期保留的差异：
+截至 2026-05-27，`seren` 相对 `origin/dev` 建议长期保留的差异：
 
 **核心定制（prompt/人格/风格）：**
 - `prompts/zh-CN/maisaka_chat.prompt`
 - `prompts/en-US/maisaka_chat.prompt`
 - `prompts/ja-JP/maisaka_chat.prompt`
 - `prompts/zh-CN/maisaka_chat_merged_timing.prompt`
+- `prompts/en-US/maisaka_chat_merged_timing.prompt`
+- `prompts/ja-JP/maisaka_chat_merged_timing.prompt`
 - `prompts/zh-CN/maisaka_replyer.prompt`
 - `prompts/zh-CN/maisaka_timing_gate.prompt`
 - `src/chat/replyer/maisaka_generator_base.py`（fallback 人格）
 
+**身份锚定修复（防止 planner 身份混淆）：**
+- `prompts/*/maisaka_chat.prompt`（【身份锚定】段落）
+- `prompts/*/maisaka_chat_merged_timing.prompt`（【身份锚定】段落）
+- `src/maisaka/planner_message_utils.py`（bot_name 参数 + role="bot_self" 属性 + bot 发言标记）
+- `src/maisaka/reasoning_engine.py`（动态身份提醒注入）
+- `src/maisaka/runtime.py`（bot_name 透传）
+- `src/maisaka/builtin_tool/context.py`（bot_name 透传）
+
+**功能增强：**
+- `src/config/official_configs.py`（`enable_planner_reasoning_to_replyer` 配置项）
+- `src/maisaka/builtin_tool/reply.py`（planner reasoning 传递开关）
+
 **兼容性修复（建议向上游提交）：**
 - `src/llm_models/model_client/openai_client.py`（消息角色序列规范化 + tool_call type 兼容）
-- `src/maisaka/planner_message_utils.py`（bot 自身发言标记）
-- `src/maisaka/runtime.py`（bot 发言标记透传）
-- `src/maisaka/builtin_tool/context.py`（at 标记正则兼容 + bot 发言标记）
-- `src/chat/utils/utils.py`（媒体占位符过滤）
+- `src/chat/utils/utils.py`（媒体占位符过滤 + at 标记正则兼容）
 
 **性能优化（与上游互补）：**
 - `src/services/statistics_service.py`（轻量查询）
@@ -405,6 +482,10 @@ Bot 自己的消息和其他群友的消息在 LLM 看来格式完全一样（�
 - `plugins/file_crud_plugin/`
 - `plugins/MaiAgent/`
 - `plugins/tts_voice_plugin/`
+
+**测试：**
+- `pytests/test_maisaka_monitor_protocol.py`（seren 本地定制行为的测试覆盖）
+- `pytests/test_llm2pic_runtime_bridge.py`（LLM2PIC 插件集成测试）
 
 **文档/配置：**
 - `SEREN.md`
