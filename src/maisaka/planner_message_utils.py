@@ -24,6 +24,7 @@ def build_planner_prefix(
     quote_ids: Optional[Sequence[str]] = None,
     include_message_id: bool = True,
     is_bot_message: bool = False,
+    bot_name: str = "",
 ) -> str:
     """构造 Maisaka 规划器使用的统一消息前缀。
 
@@ -35,6 +36,7 @@ def build_planner_prefix(
         quote_ids: 被引用消息 ID 列表。
         include_message_id: 是否输出 `msg_id` 段。
         is_bot_message: 是否为机器人自己发送的消息。
+        bot_name: 机器人昵称，用于在前缀中明确标识 bot 身份。
 
     Returns:
         str: 拼接完成的规划器前缀。
@@ -58,9 +60,16 @@ def build_planner_prefix(
     normalized_group_card = group_card.strip()
     if normalized_group_card:
         message_attrs.append(f'group_card="{escape(normalized_group_card, quote=True)}"')
+    # bot 自身消息添加显式身份标记，防止 planner 混淆身份
+    if is_bot_message:
+        message_attrs.append('role="bot_self"')
     prefix = f"<message {' '.join(message_attrs)}>\n"
     if is_bot_message:
-        prefix += "(你的发言)\n"
+        bot_label = bot_name.strip() if bot_name else ""
+        if bot_label:
+            prefix += f"(你的发言 - {bot_label})\n"
+        else:
+            prefix += "(你的发言)\n"
     return prefix
 
 
@@ -108,6 +117,7 @@ def build_planner_user_prefix_from_session_message(message: SessionMessage) -> s
         str: 规划器前缀字符串。
     """
     from src.chat.utils.utils import is_bot_self as _is_bot_self
+    from src.config.config import global_config
 
     user_info = message.message_info.user_info
     user_name = user_info.user_nickname or user_info.user_id
@@ -121,6 +131,7 @@ def build_planner_user_prefix_from_session_message(message: SessionMessage) -> s
         quote_ids=extract_quote_ids_from_message_sequence(message.raw_message),
         include_message_id=not message.is_notify and bool(message.message_id),
         is_bot_message=is_self,
+        bot_name=global_config.bot.nickname if is_self else "",
     )
     # 在前缀末尾追加 @/提及 标记，让规划器明确感知
     if getattr(message, "is_at", False):
@@ -141,6 +152,7 @@ def build_session_backed_text_message(
     quote_ids: Optional[Sequence[str]] = None,
     include_message_id: bool = True,
     is_bot_message: bool = False,
+    bot_name: str = "",
 ) -> SessionBackedMessage:
     """构造带规划器前缀的纯文本历史消息。
 
@@ -154,6 +166,7 @@ def build_session_backed_text_message(
         quote_ids: 被引用消息 ID 列表。
         include_message_id: 是否输出 `msg_id` 段。
         is_bot_message: 是否为机器人自己发送的消息。
+        bot_name: 机器人昵称，传递给前缀构造。
 
     Returns:
         SessionBackedMessage: 可直接写入历史的上下文消息。
@@ -167,6 +180,7 @@ def build_session_backed_text_message(
         quote_ids=quote_ids,
         include_message_id=include_message_id,
         is_bot_message=is_bot_message,
+        bot_name=bot_name,
     )
     return SessionBackedMessage(
         raw_message=MessageSequence([TextComponent(f"{planner_prefix}{text}")]),

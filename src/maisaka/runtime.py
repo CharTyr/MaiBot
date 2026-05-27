@@ -289,6 +289,7 @@ class MaisakaHeartFlowChatting:
                 quote_ids=extract_quote_ids_from_message_sequence(message.raw_message),
                 include_message_id=not message.is_notify and bool(message.message_id),
                 is_bot_message=True,
+                bot_name=global_config.bot.nickname,
             )
             history_message = SessionBackedMessage.from_session_message(
                 message,
