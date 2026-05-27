@@ -242,7 +242,33 @@ class MaisakaReasoningEngine:
             logger.debug(f"{self._runtime.log_prefix} 人物画像自动注入失败，已跳过: {exc}")
             profile_messages = []
         injected_messages.extend(profile_messages)
+
+        # 当上下文窗口中没有 bot 自身的发言时，注入额外身份提醒，防止 planner 误认群成员为自己
+        if not self._context_has_bot_self_message():
+            bot_name = global_config.bot.nickname
+            injected_messages.append(
+                f"【身份提醒】当前上下文中没有你（{bot_name}）的发言记录。"
+                f"你是 {bot_name}，不要把任何群成员的身份、昵称或群名片当作你自己的身份。"
+            )
+
         return injected_messages
+
+    def _context_has_bot_self_message(self) -> bool:
+        """检查当前上下文窗口中是否存在 bot 自身的消息。"""
+
+        for message in self._runtime._chat_history:
+            if isinstance(message, SessionBackedMessage) and message.source_kind == "guided_reply":
+                return True
+            # 检查消息前缀中是否包含 bot 身份标记
+            if isinstance(message, SessionBackedMessage):
+                raw_text = ""
+                for component in message.raw_message.components:
+                    if hasattr(component, "text"):
+                        raw_text = component.text
+                        break
+                if 'role="bot_self"' in raw_text:
+                    return True
+        return False
 
     async def _invoke_tool_call(
         self,
