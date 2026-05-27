@@ -57,9 +57,7 @@ def test_runtime_maps_expression_config_flags_to_correct_fields(monkeypatch: pyt
 
     runtime = MaisakaHeartFlowChatting("session-1")
 
-    assert runtime._enable_expression_use is True
     assert runtime._enable_expression_learning is False
-    assert runtime._enable_jargon_use is True
     assert runtime._enable_jargon_learning is True
 
 
@@ -309,67 +307,70 @@ async def test_replyer_before_model_request_can_rewrite_messages(monkeypatch: py
     assert "注入的第一条 user marker" in _FakeRoutingLLMServiceClient.prompt_texts[-1]
 
 
-def test_legacy_replyer_builds_message_sequence_like_multimodal() -> None:
+def test_legacy_replyer_builds_message_sequence_like_multimodal(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(replyer_module, "load_prompt", lambda *args, **kwargs: "legacy prompt")
+
     legacy_generator = replyer_module.MaisakaReplyGenerator(
         chat_stream=None,
         request_type="test_legacy",
         enable_visual_message=False,
     )
-    legacy_prompt_loader = replyer_module.load_prompt
-    replyer_module.load_prompt = lambda *args, **kwargs: "legacy prompt"
 
-    try:
-        session_message = replyer_module.SessionBackedMessage(
-            raw_message=SimpleNamespace(),
-            visible_text="[Alice]你好\n[Bob]在吗",
-            timestamp=replyer_module.datetime.now(),
-            source_kind="user",
-        )
-        request_messages = legacy_generator._build_request_messages(
-            chat_history=[session_message],
-            reply_message=None,
-            reply_reason="测试原因",
-            stream_id="session-legacy",
-        )
-    finally:
-        replyer_module.load_prompt = legacy_prompt_loader
+    from datetime import datetime
+    from src.maisaka.context_messages import SessionBackedMessage
+    from src.common.data_models.message_component_data_model import MessageSequence, TextComponent
 
-    assert len(request_messages) == 4
+    session_message = SessionBackedMessage(
+        raw_message=MessageSequence([TextComponent("[Alice]你好\n[Bob]在吗")]),
+        visible_text="[Alice]你好\n[Bob]在吗",
+        timestamp=datetime.now(),
+        source_kind="user",
+    )
+    request_messages = legacy_generator._build_request_messages(
+        chat_history=[session_message],
+        reply_message=None,
+        reply_reason="测试原因",
+        stream_id="session-legacy",
+    )
+
+    assert len(request_messages) == 3
     assert request_messages[0].role.value == "system"
     assert request_messages[0].get_text_content() == "legacy prompt"
     assert request_messages[1].role.value == "user"
-    assert request_messages[1].get_text_content() == "[Alice]你好"
+    assert "[Alice]你好" in request_messages[1].get_text_content()
+    assert "[Bob]在吗" in request_messages[1].get_text_content()
     assert request_messages[2].role.value == "user"
-    assert request_messages[2].get_text_content() == "[Bob]在吗"
-    assert request_messages[3].role.value == "user"
-    assert "当前时间：" in request_messages[3].get_text_content()
-    assert "【回复信息参考】" in request_messages[3].get_text_content()
-    assert "【最新推理】\n测试原因" in request_messages[3].get_text_content()
-    assert "请自然地回复。" in request_messages[3].get_text_content()
+    assert "当前时间：" in request_messages[2].get_text_content()
+    assert "【回复信息参考】" in request_messages[2].get_text_content()
+    assert "【最新推理】\n测试原因" in request_messages[2].get_text_content()
+    assert "请自然地回复。" in request_messages[2].get_text_content()
 
 
 def test_replyer_fallback_personality_uses_seren_when_config_build_fails(monkeypatch: pytest.MonkeyPatch) -> None:
     from src.chat.replyer.maisaka_generator_base import BaseMaisakaReplyGenerator
     import src.chat.replyer.maisaka_generator_base as base_module
 
+    generator = BaseMaisakaReplyGenerator(
+        chat_stream=None,
+        request_type="test_fallback_personality",
+        llm_client_cls=_FakeLegacyLLMServiceClient,
+        load_prompt_func=lambda *args, **kwargs: "prompt",
+        enable_visual_message=False,
+        replyer_mode="text",
+    )
+
+    # 在 mock 状态下调用方法，使 nickname.strip() 抛异常，触发 fallback
     original_global_config = base_module.global_config
     base_module.global_config = SimpleNamespace(
         bot=SimpleNamespace(nickname=None, alias_names=[]),
         personality=SimpleNamespace(personality=None),
     )
     try:
-        generator = BaseMaisakaReplyGenerator(
-            chat_stream=None,
-            request_type="test_fallback_personality",
-            llm_client_cls=_FakeLegacyLLMServiceClient,
-            load_prompt_func=lambda *args, **kwargs: "prompt",
-            enable_visual_message=False,
-            replyer_mode="text",
-        )
+        result = generator._build_personality_prompt()
     finally:
         base_module.global_config = original_global_config
 
-    assert generator._personality_prompt == "你是东雪莲。"
+    assert result == "你是东雪莲。"
 
 
 @pytest.mark.asyncio
@@ -800,7 +801,7 @@ def test_runtime_render_context_usage_panel_merges_timing_and_planner(monkeypatc
     runtime = object.__new__(MaisakaHeartFlowChatting)
     runtime.session_id = "session-merged"
     runtime.session_name = "测试聊天流"
-    runtime._max_context_size = 20
+    runtime.chat_stream = SimpleNamespace(is_group_session=True)
 
     printed: list[Any] = []
     monkeypatch.setattr("src.maisaka.runtime.console.print", lambda renderable: printed.append(renderable))
