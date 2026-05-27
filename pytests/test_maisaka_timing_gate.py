@@ -67,8 +67,8 @@ def test_timing_gate_tools_expose_wait_only_in_private_chat() -> None:
         for tool_definition in get_timing_tools(ToolAvailabilityContext(is_group_chat=True))
     }
 
-    assert private_tool_names == {"continue", "no_reply", "wait"}
-    assert group_tool_names == {"continue", "no_reply"}
+    assert private_tool_names == {"continue", "no_action", "wait"}
+    assert group_tool_names == {"continue", "no_action"}
 
 
 @pytest.mark.asyncio
@@ -100,7 +100,7 @@ async def test_timing_gate_invalid_tool_defaults_to_no_reply(monkeypatch: pytest
 
     action, response, tool_results, tool_monitor_results = await engine._run_timing_gate(object())  # type: ignore[arg-type]
 
-    assert action == "no_reply"
+    assert action == "no_action"
     assert call_count == 3
     assert response.tool_calls[0].func_name == "finish"
     assert runtime.stopped is True
@@ -111,7 +111,7 @@ async def test_timing_gate_invalid_tool_defaults_to_no_reply(monkeypatch: pytest
     assert tool_results == [
         "- retry [非法 Timing 工具]: 返回了 finish，将重试 (1/3)",
         "- retry [非法 Timing 工具]: 返回了 finish，将重试 (2/3)",
-        "- no_reply [非法 Timing 工具]: 返回了 finish，已停止本轮并等待新消息",
+        "- no_action [非法 Timing 工具]: 返回了 finish，已停止本轮并等待新消息",
     ]
 
 
@@ -182,7 +182,7 @@ async def test_timing_gate_group_chat_treats_wait_as_invalid(monkeypatch: pytest
 
     async def _fake_timing_gate_sub_agent(**kwargs: object) -> ChatResponse:
         tool_definitions = kwargs["tool_definitions"]
-        assert {tool_definition["name"] for tool_definition in tool_definitions} == {"continue", "no_reply"}
+        assert {tool_definition["name"] for tool_definition in tool_definitions} == {"continue", "no_action"}
         return _build_chat_response([
             ToolCall(call_id="disabled-wait", func_name="wait", args={"seconds": 3}),
         ])
@@ -196,9 +196,9 @@ async def test_timing_gate_group_chat_treats_wait_as_invalid(monkeypatch: pytest
 
     action, _, tool_results, _ = await engine._run_timing_gate(object())  # type: ignore[arg-type]
 
-    assert action == "no_reply"
+    assert action == "no_action"
     assert runtime.stopped is True
-    assert tool_results[-1] == "- no_reply [非法 Timing 工具]: 返回了 wait，已停止本轮并等待新消息"
+    assert tool_results[-1] == "- no_action [非法 Timing 工具]: 返回了 wait，已停止本轮并等待新消息"
 
 
 def test_timing_gate_invalid_tool_hint_keeps_only_latest() -> None:
