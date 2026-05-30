@@ -202,7 +202,7 @@ git commit --no-edit
 - **seren 本地修复（仍保留）：** 上游未改动 `fetch_model_usage_since` 的加载方式，seren 的 column-based select 和 `fetch_model_usage_duration_aggregates` SQL 聚合仍然有效避免了 model usage 路径的重复全量加载
 
 **seren 本地保留的改动：**
-- `src/services/statistics_service.py`：`fetch_model_usage_since` 改为 column-based select（不加载完整 ORM）；`fetch_messages_since` 不加载 raw_content；新增 `fetch_model_usage_duration_aggregates`
+- `src/services/statistics_service.py`：`fetch_model_usage_since` 保留 column-based select（不加载完整 ORM）；`fetch_messages_since` 和 `fetch_tool_records_since` 也保留 column-based select 字典返回（上游 2026-05-30 改为返回完整 ORM 对象，但 seren 的 `statistic.py` 依赖字典格式）；新增 `fetch_model_usage_duration_aggregates` SQL 端聚合
 - `src/chat/utils/statistic.py`：`_refresh_all_time_duration_stats` 使用 SQL 端聚合
 
 **效果：** 峰值内存从 ~4.3GB（OOM Kill）降至 ~222MB。
@@ -432,7 +432,7 @@ Planner 在特定条件下（上下文窗口中没有 bot 自身消息、活跃�
 
 ---
 
-## 14. 近期上游合并的重要功能（2026-05-06 ~ 2026-05-27）
+## 14. 近期上游合并的重要功能（2026-05-06 ~ 2026-05-30）
 
 以下为通过 `git merge origin/dev` 合入的上游改动中值得关注的部分：
 
@@ -448,12 +448,21 @@ Planner 在特定条件下（上下文窗口中没有 bot 自身消息、活跃�
 - **Replyer 基类重构**：`_personality_prompt` 从实例属性改为 `_build_personality_prompt()` 方法；`MaisakaReplyGenerator` 构造新增 `replyer_mode` 参数
 - **ReplyEffectTracker 引入**：回复效果追踪器，用于评估回复质量
 - **消息组件模型化**：`SessionBackedMessage.raw_message` 从任意对象改为 `MessageSequence` 类型
+- **统计遥测系统（2026-05-30 合并）**：新增 `telemetry_stats_service.py`，统计 prompt cache 命中用量；`fetch_model_usage_since` 新增 `prompt_cache_enabled/hit/miss_tokens` 字段
+- **Replyer 格式化输出（2026-05-30 合并）**：支持 `<text>`/`<at>`/`<emoji>`/`<image>` XML 标签格式化输出片段；`context.py` 新增格式化回复解析正则
+- **Dashboard / WebUI 大幅优化（2026-05-30 合并）**：加载指示组件、首页快捷入口与统计视图、日志查看器重构、推理过程工作区整合、动态发言频率可视化编辑
+- **插件管理增强（2026-05-30 合并）**：无 Git 插件重装式更新、仅评论插件评价、Pm 命令功能丰富、插件统计汇总代理接口
+- **Timing Gate prompt 模板化（2026-05-30 合并）**：wait 规则改用 `{timing_gate_wait_rule}` 模板变量注入，不再硬编码
+- **Maisaka 重启上下文优化（2026-05-30 合并）**：降低重启上下文回灌量、恢复短期上下文、保留 voice messages
+- **LLM 请求快照回放脚本**：新增开发调试用脚本
+- **max token 默认值提升到 4096**
+- **rc3 版本配置更新**
 
 ---
 
-## 15. 当前建议保留的本地定制范围（更新至 2026-05-27）
+## 15. 当前建议保留的本地定制范围（更新至 2026-05-30）
 
-截至 2026-05-27，`seren` 相对 `origin/dev` 建议长期保留的差异：
+截至 2026-05-30，`seren` 相对 `origin/dev` 建议长期保留的差异：
 
 **核心定制（prompt/人格/风格）：**
 - `prompts/zh-CN/maisaka_chat.prompt`
@@ -463,8 +472,9 @@ Planner 在特定条件下（上下文窗口中没有 bot 自身消息、活跃�
 - `prompts/en-US/maisaka_chat_merged_timing.prompt`
 - `prompts/ja-JP/maisaka_chat_merged_timing.prompt`
 - `prompts/zh-CN/maisaka_replyer.prompt`
-- `prompts/zh-CN/maisaka_timing_gate.prompt`
 - `src/chat/replyer/maisaka_generator_base.py`（fallback 人格）
+
+> 注：`prompts/zh-CN/maisaka_timing_gate.prompt` 已于 2026-05-30 合并时完全跟随上游，不再作为 seren 本地定制。
 
 **身份锚定修复（防止 planner 身份混淆）：**
 - `prompts/*/maisaka_chat.prompt`（【身份锚定】段落）
@@ -472,7 +482,7 @@ Planner 在特定条件下（上下文窗口中没有 bot 自身消息、活跃�
 - `src/maisaka/planner_message_utils.py`（bot_name 参数 + role="bot_self" 属性 + bot 发言标记）
 - `src/maisaka/reasoning_engine.py`（动态身份提醒注入）
 - `src/maisaka/runtime.py`（bot_name 透传）
-- `src/maisaka/builtin_tool/context.py`（bot_name 透传）
+- `src/maisaka/builtin_tool/context.py`（bot_name 透传 + AT_MARKER_PATTERN 正则兼容）
 
 **功能增强：**
 - `src/config/official_configs.py`（`enable_planner_reasoning_to_replyer` 配置项）
@@ -483,7 +493,7 @@ Planner 在特定条件下（上下文窗口中没有 bot 自身消息、活跃�
 - `src/chat/utils/utils.py`（媒体占位符过滤 + at 标记正则兼容）
 
 **性能优化（与上游互补）：**
-- `src/services/statistics_service.py`（轻量查询）
+- `src/services/statistics_service.py`（`fetch_messages_since` 和 `fetch_tool_records_since` 保留 column-based select 字典返回；`fetch_model_usage_duration_aggregates` SQL 端聚合；上游改为返回完整 ORM 对象，seren 保留轻量字典格式以配合 `statistic.py` 调用方）
 - `src/chat/utils/statistic.py`（SQL 端聚合）
 
 **自制插件：**
