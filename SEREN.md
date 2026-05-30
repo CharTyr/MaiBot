@@ -353,22 +353,32 @@ Planner 在特定条件下（上下文窗口中没有 bot 自身消息、活跃�
 
 ---
 
-## 11. Planner Reasoning 传递开关（2026-05-27）
+## 11. Planner Reasoning 传递开关 & 事实性信息自动提取（2026-05-27）
 
 ### 目标
 
-允许用户控制是否将 planner 的推理结果（`latest_thought`）传递给 replyer 作为回复参考。某些场景下 planner 的推理可能过于冗长或包含不适合直接影响回复风格的内容。
+解决 planner 无法可靠区分策略引导与事实信息的问题。当开关关闭时，replyer 仍能收到工具查询的事实性信息，但不会收到 planner 的策略性引导文本。
 
 ### 改动文件
 
-- `src/config/official_configs.py`：新增 `enable_planner_reasoning_to_replyer` 配置项（默认 True）
-- `src/maisaka/builtin_tool/reply.py`：根据配置开关决定是否传递 `latest_thought`
+- `src/config/official_configs.py`：`enable_planner_reasoning_to_replyer` 配置项（默认 False）
+- `src/maisaka/builtin_tool/reply.py`：
+  - 新增 `_FACTUAL_TOOL_NAMES` 信息类工具白名单（query_memory、query_jargon、query_person_profile、web_search、search_web）
+  - 新增 `_extract_factual_tool_results()` 函数，从聊天历史尾部自动提取信息类工具的原始返回结果
+  - `handle_tool()` 根据开关决定传递给 replyer 的内容
 
 ### 行为影响
 
-- 默认行为不变（开关默认 True，与上游一致）
-- 关闭后 replyer 不再收到 planner 的推理文本，回复更多依赖自身对上下文的理解
+- 开关关闭（默认）：
+  - `reply_reason` 清空，不传 planner 推理文本给 replyer
+  - `reference_info` 替换为从历史中自动提取的事实性工具结果（不依赖 planner 的 `reference_info` 参数）
+  - 监控日志仍记录原始 planner reasoning，不影响调试
+- 开关开启：保持上游原始行为（planner 的推理和 reference_info 原样传递）
 - WebUI 中可通过高级设置切换
+
+### 设计决策
+
+不依赖 planner 自觉区分事实与策略，而是在代码层面从 Maisaka 聊天历史中提取信息类工具的原始返回结果，彻底过滤策略引导。
 
 ### 冲突处理原则
 

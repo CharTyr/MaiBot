@@ -1,6 +1,6 @@
 """reply 内置工具。"""
 
-from typing import Any, Optional
+from typing import Any, List, Optional
 
 import traceback
 
@@ -10,6 +10,7 @@ from src.common.data_models.reply_generation_data_models import ReplyGenerationR
 from src.common.logger import get_logger
 from src.config import config as config_module
 from src.core.tooling import ToolExecutionContext, ToolExecutionResult, ToolInvocation, ToolSpec
+from src.maisaka.context_messages import ToolResultMessage
 from src.maisaka.message_adapter import build_visible_text_from_sequence
 from src.services import send_service
 
@@ -26,6 +27,44 @@ async def _run_expression_selector(tool_ctx: BuiltinToolRuntimeContext, system_p
         request_kind="expression_selector",
     )
     return (response.content or "").strip()
+
+
+# 信息类工具白名单：这些工具的返回结果包含事实性信息，应传递给 replyer
+_FACTUAL_TOOL_NAMES = frozenset({
+    "query_memory",
+    "query_jargon",
+    "query_person_profile",
+    "web_search",
+    "search_web",
+})
+
+
+def _extract_factual_tool_results(chat_history: List[Any]) -> str:
+    """从聊天历史尾部提取本轮信息类工具的原始返回结果。
+
+    从历史末尾向前扫描，收集信息类工具的成功结果。
+    允许跨越 AssistantMessage 和非信息类工具的 ToolResultMessage 继续扫描，
+    直到遇到用户消息或其他非内部消息（表示进入了上一个 cycle）。
+    """
+    from src.maisaka.context_messages import AssistantMessage
+
+    factual_results: List[str] = []
+    for message in reversed(chat_history):
+        if isinstance(message, ToolResultMessage):
+            if message.tool_name in _FACTUAL_TOOL_NAMES and message.success:
+                content = message.content.strip()
+                if content:
+                    factual_results.append(content)
+        elif isinstance(message, AssistantMessage):
+            # 跨越 planner 的 AssistantMessage 继续扫描同一 cycle 的工具结果
+            continue
+        else:
+            # 遇到用户消息或其他类型，说明已超出当前 cycle 范围
+            break
+
+    # 恢复原始顺序
+    factual_results.reverse()
+    return "\n\n".join(factual_results)
 
 
 def get_tool_spec() -> ToolSpec:
@@ -103,8 +142,8 @@ async def handle_tool(
 ) -> ToolExecutionResult:
     """执行 reply 内置工具。"""
 
-    latest_thought = context.reasoning if context is not None else invocation.reasoning
-    reference_info = str(invocation.arguments.get("reference_info") or "").strip()
+    raw_latest_thought = context.reasoning if context is not None else invocation.reasoning
+    raw_reference_info = str(invocation.arguments.get("reference_info") or "").strip()
     target_message_id = str(invocation.arguments.get("msg_id") or "").strip()
     set_quote = bool(invocation.arguments.get("set_quote", True))
     reply_tool_args = {
@@ -112,6 +151,17 @@ async def handle_tool(
         for key, value in dict(invocation.arguments or {}).items()
         if key not in {"msg_id", "set_quote", "reference_info"}
     }
+
+    # 根据开关决定传递给 replyer 的内容
+    enable_reasoning = bool(config_module.global_config.chat.enable_planner_reasoning_to_replyer)
+    if enable_reasoning:
+        # 默认行为：原样传递 planner 的推理和 reference_info
+        latest_thought = raw_latest_thought
+        reference_info = raw_reference_info
+    else:
+        # 过滤策略引导：不传推理文本，从历史中自动提取事实性工具结果
+        latest_thought = ""
+        reference_info = _extract_factual_tool_results(tool_ctx.runtime._chat_history)
     enable_reply_quote = bool(config_module.global_config.chat.enable_reply_quote)
     effective_set_quote = set_quote and enable_reply_quote
 
@@ -291,13 +341,13 @@ async def handle_tool(
             set_quote=effective_set_quote,
             reply_text=combined_reply_text,
             reply_segments=reply_segments,
-            planner_reasoning=latest_thought,
+            planner_reasoning=raw_latest_thought,
             reference_info=reference_info,
             tool_context={
                 "tool_name": invocation.tool_name,
                 "call_id": invocation.call_id,
                 "arguments": dict(invocation.arguments or {}),
-                "reasoning": latest_thought,
+                "reasoning": raw_latest_thought,
             },
             send_results=send_results,
             reply_metadata=reply_metadata,

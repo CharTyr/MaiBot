@@ -638,7 +638,7 @@ class ChatConfig(ConfigBase):
     """是否启用回复时附带引用回复"""
 
     enable_planner_reasoning_to_replyer: bool = Field(
-        default=True,
+        default=False,
         json_schema_extra={
             "label": {
                 "zh_CN": "Planner推理传递给Replyer",
