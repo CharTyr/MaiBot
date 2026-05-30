@@ -95,9 +95,23 @@ def _build_dashboard_data_with_time_series() -> DashboardData:
 def test_shared_fetch_queries_disable_auto_commit(monkeypatch: pytest.MonkeyPatch) -> None:
     now = datetime(2026, 5, 6, 12, 0, 0)
     online_record = SimpleNamespace(start_timestamp=now - timedelta(minutes=5), end_timestamp=now)
-    # 使用元组模拟 column-based select 的返回值
-    usage_record = (now, "chat.reply", "provider", "chat-main", "gpt-a", 10, 5, 0.01, 1.2)
+    usage_record = SimpleNamespace(
+        timestamp=now,
+        request_type="chat.reply",
+        model_api_provider_name="provider",
+        model_assign_name="chat-main",
+        model_name="gpt-a",
+        prompt_tokens=10,
+        completion_tokens=5,
+        prompt_cache_enabled=True,
+        prompt_cache_hit_tokens=4,
+        prompt_cache_miss_tokens=6,
+        cost=0.01,
+        time_cost=1.2,
+    )
+    # fetch_messages_since 使用 column-based select，返回 tuple
     message_record = (1, now, "qq", "user-1", "nickname", "group-1", "群名")
+    # fetch_tool_records_since 使用 column-based select，返回 tuple
     tool_record = ("reply", now)
     auto_commit_calls = _patch_session_results(
         monkeypatch,
@@ -124,6 +138,9 @@ def test_shared_fetch_queries_disable_auto_commit(monkeypatch: pytest.MonkeyPatc
             "model_name": "gpt-a",
             "prompt_tokens": 10,
             "completion_tokens": 5,
+            "prompt_cache_enabled": True,
+            "prompt_cache_hit_tokens": 4,
+            "prompt_cache_miss_tokens": 6,
             "cost": 0.01,
             "time_cost": 1.2,
         }
@@ -139,7 +156,12 @@ def test_shared_fetch_queries_disable_auto_commit(monkeypatch: pytest.MonkeyPatc
             "group_name": "群名",
         }
     ]
-    assert tool_records == [{"tool_name": "reply", "timestamp": now}]
+    assert tool_records == [
+        {
+            "tool_name": "reply",
+            "timestamp": now,
+        }
+    ]
     assert auto_commit_calls == [False, False, False, False]
 
 
@@ -299,27 +321,8 @@ async def test_get_summary_statistics_aggregates_database_and_message_counts(mon
 async def test_get_model_statistics_groups_by_display_model_name(monkeypatch: pytest.MonkeyPatch) -> None:
     now = datetime(2026, 5, 6, 12, 0, 0)
     records = [
-        SimpleNamespace(
-            model_assign_name="chat-main",
-            model_name="gpt-a",
-            cost=0.4,
-            total_tokens=100,
-            time_cost=2.0,
-        ),
-        SimpleNamespace(
-            model_assign_name="chat-main",
-            model_name="gpt-a",
-            cost=0.6,
-            total_tokens=200,
-            time_cost=4.0,
-        ),
-        SimpleNamespace(
-            model_assign_name=None,
-            model_name="gpt-b",
-            cost=0.2,
-            total_tokens=50,
-            time_cost=0.0,
-        ),
+        ("chat-main", 2, 1.0, 300, 3.0),
+        ("gpt-b", 1, 0.2, 50, 0.0),
     ]
     _patch_session_results(monkeypatch, [_Result(all_values=records)])
 

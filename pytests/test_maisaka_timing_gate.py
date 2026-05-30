@@ -12,7 +12,7 @@ from src.llm_models.payload_content.tool_option import ToolCall
 from src.maisaka import reasoning_engine as reasoning_engine_module
 from src.maisaka.builtin_tool import get_timing_tools
 from src.maisaka.chat_loop_service import ChatResponse, MaisakaChatLoopService
-from src.maisaka.context_messages import AssistantMessage, TIMING_GATE_INVALID_TOOL_HINT_SOURCE
+from src.maisaka.context_messages import AssistantMessage, TIMING_GATE_INVALID_TOOL_HINT_SOURCE, ToolResultMessage
 from src.maisaka.history_post_processor import HistoryPostProcessResult
 from src.maisaka.reasoning_engine import MaisakaReasoningEngine
 from src.maisaka.runtime import MaisakaHeartFlowChatting
@@ -72,7 +72,7 @@ def test_timing_gate_tools_expose_wait_only_in_private_chat() -> None:
 
 
 @pytest.mark.asyncio
-async def test_timing_gate_invalid_tool_defaults_to_no_reply(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_timing_gate_invalid_tool_defaults_to_no_action(monkeypatch: pytest.MonkeyPatch) -> None:
     runtime = _build_runtime_stub(is_group_chat=True)
 
     def _enter_stop_state() -> None:
@@ -233,6 +233,71 @@ def test_timing_gate_invalid_tool_hint_only_visible_to_timing_gate() -> None:
 
     assert timing_history == [hint_message]
     assert planner_history == []
+
+
+def test_timing_gate_context_filters_non_timing_actions() -> None:
+    reply_call = ToolCall(call_id="reply-call", func_name="reply", args={})
+    query_call = ToolCall(call_id="query-call", func_name="query_memory", args={})
+    continue_call = ToolCall(call_id="continue-call", func_name="continue", args={})
+    wait_call = ToolCall(call_id="wait-call", func_name="wait", args={"seconds": 3})
+
+    action_only_message = AssistantMessage(
+        content="",
+        timestamp=datetime.now(),
+        tool_calls=[reply_call],
+    )
+    mixed_message = AssistantMessage(
+        content="mixed message",
+        timestamp=datetime.now(),
+        tool_calls=[query_call, continue_call, wait_call],
+    )
+    selected_history = [
+        action_only_message,
+        ToolResultMessage(
+            content="reply result",
+            timestamp=datetime.now(),
+            tool_call_id="reply-call",
+            tool_name="reply",
+        ),
+        mixed_message,
+        ToolResultMessage(
+            content="query result",
+            timestamp=datetime.now(),
+            tool_call_id="query-call",
+            tool_name="query_memory",
+        ),
+        ToolResultMessage(
+            content="continue result",
+            timestamp=datetime.now(),
+            tool_call_id="continue-call",
+            tool_name="continue",
+        ),
+        ToolResultMessage(
+            content="wait result",
+            timestamp=datetime.now(),
+            tool_call_id="wait-call",
+            tool_name="wait",
+        ),
+    ]
+
+    timing_history = MaisakaChatLoopService._filter_history_for_request_kind(
+        selected_history,
+        request_kind="timing_gate",
+    )
+
+    assert action_only_message not in timing_history
+    assert all(
+        not (isinstance(message, ToolResultMessage) and message.tool_name in {"reply", "query_memory"})
+        for message in timing_history
+    )
+    filtered_mixed_message = next(message for message in timing_history if isinstance(message, AssistantMessage))
+    assert filtered_mixed_message.content == "mixed message"
+    assert [tool_call.func_name for tool_call in filtered_mixed_message.tool_calls] == ["continue", "wait"]
+    assert [
+        message.tool_name
+        for message in timing_history
+        if isinstance(message, ToolResultMessage)
+    ] == ["continue", "wait"]
 
 
 def test_forced_timing_trigger_bypasses_message_frequency_threshold() -> None:
