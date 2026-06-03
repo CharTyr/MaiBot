@@ -11,6 +11,7 @@ from src.common.logger import get_logger
 from src.config import config as config_module
 from src.core.tooling import ToolExecutionContext, ToolExecutionResult, ToolInvocation, ToolSpec
 from src.maisaka.context_messages import ToolResultMessage
+from src.maisaka.heuristic_memory_injector import merge_heuristic_memory_reference_for_replyer
 from src.maisaka.message_adapter import build_visible_text_from_sequence
 from src.services import send_service
 
@@ -162,6 +163,10 @@ async def handle_tool(
         # 过滤策略引导：不传推理文本，从历史中自动提取事实性工具结果
         latest_thought = ""
         reference_info = _extract_factual_tool_results(tool_ctx.runtime._chat_history)
+    reference_info = merge_heuristic_memory_reference_for_replyer(
+        session_id=str(tool_ctx.runtime.session_id or ""),
+        reference_info=reference_info,
+    )
     enable_reply_quote = bool(config_module.global_config.chat.enable_reply_quote)
     effective_set_quote = set_quote and enable_reply_quote
 
@@ -330,7 +335,6 @@ async def handle_tool(
         selected_expression_ids=reply_result.selected_expression_ids,
         expression_habits=_get_selected_expression_habits(reply_result),
     )
-    tool_ctx.runtime._record_reply_sent()
     reply_metadata["sent_message_ids"] = sent_message_ids
     reply_metadata["send_results"] = send_results
     track_reply_effect = getattr(tool_ctx.runtime, "track_reply_effect", None)

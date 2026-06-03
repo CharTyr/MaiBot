@@ -10,7 +10,6 @@ import asyncio
 import difflib
 import json
 import time
-import traceback
 
 from src.chat.heart_flow.heartFC_utils import CycleDetail
 from src.chat.message_receive.message import SessionMessage
@@ -20,7 +19,7 @@ from src.common.logger import get_logger
 from src.common.prompt_i18n import load_prompt
 from src.config.config import global_config
 from src.core.tooling import ToolAvailabilityContext, ToolExecutionContext, ToolExecutionResult, ToolInvocation, ToolSpec
-from src.llm_models.exceptions import ReqAbortException
+from src.llm_models.exceptions import ReqAbortException, RespNotOkException
 from src.llm_models.payload_content.tool_option import ToolCall
 from src.services import database_service as database_api
 from src.services.memory_service import memory_service
@@ -47,6 +46,7 @@ from .context_messages import (
 )
 from .history_post_processor import process_chat_history_after_cycle
 from .history_utils import build_prefixed_message_sequence, build_session_message_visible_text
+from .heuristic_memory_injector import heuristic_memory_injector
 from .mid_term_memory import build_mid_term_memory_message, insert_mid_term_memory_message
 from .monitor_events import (
     emit_cycle_end,
@@ -232,6 +232,17 @@ class MaisakaReasoningEngine:
         injected_messages: list[str] = []
         if deferred_tools_reminder:
             injected_messages.append(deferred_tools_reminder)
+
+        try:
+            heuristic_memory_message = await heuristic_memory_injector.build_injection_message(
+                session_id=str(self._runtime.session_id or ""),
+                anchor_message=anchor_message,
+            )
+        except Exception as exc:
+            logger.debug(f"{self._runtime.log_prefix} 启发式记忆自然拉起失败，已跳过: {exc}")
+            heuristic_memory_message = ""
+        if heuristic_memory_message:
+            injected_messages.append(heuristic_memory_message)
 
         try:
             profile_messages = await build_person_profile_injection_messages(
@@ -925,9 +936,14 @@ class MaisakaReasoningEngine:
         except asyncio.CancelledError:
             self._runtime._log_internal_loop_cancelled()
             raise
+        except RespNotOkException as exc:
+            logger.error(
+                f"{self._runtime.log_prefix} Maisaka 内部循环发生异常: "
+                f"模型响应异常 HTTP {exc.status_code} - {exc}"
+            )
+            raise
         except Exception:
             logger.exception(f"{self._runtime.log_prefix} Maisaka 内部循环发生异常")
-            logger.error(traceback.format_exc())
             raise
 
     async def _handle_silent_turn(
