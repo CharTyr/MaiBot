@@ -20,7 +20,6 @@ from src.services.memory_service import MemoryHit, memory_service
 logger = get_logger("maisaka_heuristic_memory")
 
 HEURISTIC_MEMORY_REFERENCE_MARKER = "【启发式记忆-内部参考】"
-_REPLYER_REFERENCE_MARKER = HEURISTIC_MEMORY_REFERENCE_MARKER
 _SOURCE_CHAT_SUMMARY_PREFIX = "chat_summary:"
 _SOURCE_PERSON_FACT_PREFIX = "person_fact:"
 
@@ -175,7 +174,7 @@ class HeuristicMemoryInjector:
         """把同一份启发式记忆参考合并给 Replyer。"""
 
         existing = str(reference_info or "").strip()
-        if _REPLYER_REFERENCE_MARKER in existing:
+        if HEURISTIC_MEMORY_REFERENCE_MARKER in existing:
             return existing
 
         heuristic_reference = self.get_session_reference(session_id).strip()

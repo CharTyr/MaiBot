@@ -1,4 +1,4 @@
-"""reply 内置工具。"""
+﻿"""reply 内置工具。"""
 
 from typing import Any, List, Optional
 
@@ -10,14 +10,15 @@ from src.common.data_models.reply_generation_data_models import ReplyGenerationR
 from src.common.logger import get_logger
 from src.config import config as config_module
 from src.core.tooling import ToolExecutionContext, ToolExecutionResult, ToolInvocation, ToolSpec
-from src.maisaka.context_messages import ToolResultMessage
-from src.maisaka.heuristic_memory_injector import merge_heuristic_memory_reference_for_replyer
-from src.maisaka.message_adapter import build_visible_text_from_sequence
+from src.maisaka.context.message_adapter import build_visible_text_from_sequence
+from src.maisaka.context.messages import AssistantMessage, ToolResultMessage
+from src.maisaka.memory.heuristic_injector import merge_heuristic_memory_reference_for_replyer
 from src.services import send_service
 
 from .context import BuiltinToolRuntimeContext
 
 logger = get_logger("maisaka_builtin_reply")
+_REPLY_TOOL_INTERNAL_ARGUMENTS = {"msg_id", "set_quote", "reference_info"}
 
 
 async def _run_expression_selector(tool_ctx: BuiltinToolRuntimeContext, system_prompt: str) -> str:
@@ -47,8 +48,6 @@ def _extract_factual_tool_results(chat_history: List[Any]) -> str:
     允许跨越 AssistantMessage 和非信息类工具的 ToolResultMessage 继续扫描，
     直到遇到用户消息或其他非内部消息（表示进入了上一个 cycle）。
     """
-    from src.maisaka.context_messages import AssistantMessage
-
     factual_results: List[str] = []
     for message in reversed(chat_history):
         if isinstance(message, ToolResultMessage):
@@ -84,11 +83,6 @@ def get_tool_spec() -> ToolSpec:
                 "set_quote": {
                     "type": "boolean",
                     "description": "以引用回复的方式发送这条回复，不用每句都引用。",
-                    "default": True,
-                },
-                "reference_info": {
-                    "type": "string",
-                    "description": "有助于回复的信息，之前搜集得到的事实性信息，记忆等，使用平文本格式。",
                     "default": True,
                 },
             },
@@ -144,23 +138,20 @@ async def handle_tool(
     """执行 reply 内置工具。"""
 
     raw_latest_thought = context.reasoning if context is not None else invocation.reasoning
-    raw_reference_info = str(invocation.arguments.get("reference_info") or "").strip()
     target_message_id = str(invocation.arguments.get("msg_id") or "").strip()
     set_quote = bool(invocation.arguments.get("set_quote", True))
     reply_tool_args = {
         key: value
         for key, value in dict(invocation.arguments or {}).items()
-        if key not in {"msg_id", "set_quote", "reference_info"}
+        if key not in _REPLY_TOOL_INTERNAL_ARGUMENTS
     }
 
     # 根据开关决定传递给 replyer 的内容
     enable_reasoning = bool(config_module.global_config.chat.enable_planner_reasoning_to_replyer)
     if enable_reasoning:
-        # 默认行为：原样传递 planner 的推理和 reference_info
         latest_thought = raw_latest_thought
-        reference_info = raw_reference_info
+        reference_info = ""
     else:
-        # 过滤策略引导：不传推理文本，从历史中自动提取事实性工具结果
         latest_thought = ""
         reference_info = _extract_factual_tool_results(tool_ctx.runtime._chat_history)
     reference_info = merge_heuristic_memory_reference_for_replyer(
@@ -346,7 +337,6 @@ async def handle_tool(
             reply_text=combined_reply_text,
             reply_segments=reply_segments,
             planner_reasoning=raw_latest_thought,
-            reference_info=reference_info,
             tool_context={
                 "tool_name": invocation.tool_name,
                 "call_id": invocation.call_id,

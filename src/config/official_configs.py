@@ -593,39 +593,6 @@ class ChatConfig(ConfigBase):
     )
     """最多保留多少条中期聊天摘要消息，超出后移除最早的摘要"""
 
-    enable_independent_timing_gate: bool = Field(
-        default=True,
-        json_schema_extra={
-            "label": {
-                "zh_CN": "独立时间感知",
-                "en_US": "Independent timing gate",
-                "ja_JP": "独立タイミング判断",
-            },
-            "x-widget": "switch",
-            "x-icon": "clock-3",
-            "x-description-display": "icon",
-        },
-    )
-    """开启后对回复时机判定更精确，可能消耗更多token"""
-
-    enable_replyer_format_output: bool = Field(
-        default=False,
-        json_schema_extra={
-            "label": {
-                "zh_CN": "Replyer 格式化输出",
-                "en_US": "Replyer formatted output",
-                "ja_JP": "Replyer フォーマット出力",
-            },
-            "x-widget": "switch",
-            "x-icon": "braces",
-            "advanced": True,
-        },
-    )
-    """
-    是否允许 replyer 输出 <text>、<at>、<emoji>、<image> 等格式化片段，
-    并在发送前解析为真实消息组件，可能会影响回复表现
-    """
-
     enable_reply_quote: bool = Field(
         default=True,
         json_schema_extra={
@@ -690,14 +657,14 @@ class ChatConfig(ConfigBase):
     )
     """planner如果遇到新消息，重新开始思考的次数"""
 
-    timing_gate_non_continue_cooldown_seconds: float = Field(
-        default=8,
+    no_action_backoff_base_seconds: float = Field(
+        default=15,
         ge=0,
         json_schema_extra={
             "label": {
-                "zh_CN": "Timing Gate 平滑",
-                "en_US": "Timing Gate non-continue cooldown",
-                "ja_JP": "Timing Gate 非 continue クールダウン",
+                "zh_CN": "no_action 退避基准",
+                "en_US": "no_action backoff base",
+                "ja_JP": "no_action バックオフ基準",
             },
             "x-widget": "input",
             "x-icon": "timer",
@@ -705,7 +672,58 @@ class ChatConfig(ConfigBase):
             "advanced": False,
         },
     )
-    """这个值决定了Timing Gate判断的最低时间间隔"""
+    """连续 no_action 后的退避基准秒数，0 表示不启用退避"""
+
+    no_action_backoff_cap_seconds: float = Field(
+        default=300,
+        ge=0,
+        json_schema_extra={
+            "label": {
+                "zh_CN": "no_action 退避上限",
+                "en_US": "no_action backoff cap",
+                "ja_JP": "no_action バックオフ上限",
+            },
+            "x-widget": "input",
+            "x-icon": "timer-reset",
+            "x-description-display": "icon",
+            "advanced": True,
+        },
+    )
+    """连续 no_action 退避秒数上限"""
+
+    no_action_backoff_start_count: int = Field(
+        default=2,
+        ge=1,
+        json_schema_extra={
+            "label": {
+                "zh_CN": "no_action 退避起点",
+                "en_US": "no_action backoff start",
+                "ja_JP": "no_action バックオフ開始",
+            },
+            "x-widget": "input",
+            "x-icon": "list-start",
+            "x-description-display": "icon",
+            "advanced": True,
+        },
+    )
+    """连续第几次 no_action 后开始退避"""
+
+    no_action_backoff_bypass_pending_count: int = Field(
+        default=6,
+        ge=0,
+        json_schema_extra={
+            "label": {
+                "zh_CN": "no_action 退避绕过消息数",
+                "en_US": "no_action backoff bypass messages",
+                "ja_JP": "no_action バックオフ迂回メッセージ数",
+            },
+            "x-widget": "input",
+            "x-icon": "message-square-more",
+            "x-description-display": "icon",
+            "advanced": True,
+        },
+    )
+    """退避期间待处理消息达到该数量时直接绕过退避，0 表示不按消息数绕过"""
 
     group_chat_prompt: str = Field(
         default=(
@@ -789,6 +807,116 @@ class ChatConfig(ConfigBase):
     """
     _wrap_思考频率规则列表，支持按聊天流/按日内时段配置。
     """
+
+
+class ExperimentalConfig(ConfigBase):
+    """实验性功能配置类"""
+
+    __ui_label__ = "实验性功能"
+    __ui_icon__ = "flask-conical"
+
+    enable_replyer_format_output: bool = Field(
+        default=False,
+        json_schema_extra={
+            "label": {
+                "zh_CN": "Replyer 格式化输出",
+                "en_US": "Replyer formatted output",
+                "ja_JP": "Replyer フォーマット出力",
+            },
+            "x-widget": "switch",
+            "x-icon": "braces",
+            "advanced": True,
+        },
+    )
+    """
+    是否允许 replyer 输出 <text>、<at>、<emoji>、<image> 等格式化片段，
+    并在发送前解析为真实消息组件，可能会影响回复表现
+    """
+
+    focus_mode: bool = Field(
+        default=False,
+        json_schema_extra={
+            "label": {
+                "zh_CN": "Focus 模式",
+                "en_US": "Focus mode",
+                "ja_JP": "Focus モード",
+            },
+            "x-widget": "switch",
+            "x-icon": "target",
+            "advanced": True,
+        },
+    )
+    """开启后仍正常创建聊天流，但同一时间只有一个 Maisaka 处于活跃关注状态，且忽略聊天频率控制"""
+
+    focus_on_private: bool = Field(
+        default=False,
+        json_schema_extra={
+            "label": {
+                "zh_CN": "私聊启用 Focus",
+                "en_US": "Focus private chats",
+                "ja_JP": "私聊で Focus を有効化",
+            },
+            "x-widget": "switch",
+            "x-icon": "message-circle",
+            "advanced": True,
+        },
+    )
+    """关闭时，Focus 模式只作用于群聊；开启后，群聊和私聊都会进入 Focus。"""
+
+    focus_groups: list["ChatStreamGroup"] = Field(
+        default_factory=list,
+        json_schema_extra={
+            "label": {
+                "zh_CN": "Focus 互通组",
+                "en_US": "Focus sharing groups",
+                "ja_JP": "Focus 共有グループ",
+            },
+            "x-widget": "custom",
+            "x-icon": "users",
+            "advanced": True,
+        },
+    )
+    """_wrap_Focus 互通组；不配置时所有启用 Focus 的聊天共享一个 Focus；配置后只有同组聊天互通，不同组可同时 Focus。"""
+
+    focus_cool_time: int = Field(
+        default=120,
+        ge=1,
+        json_schema_extra={
+            "label": {
+                "zh_CN": "Focus 冷却时间",
+                "en_US": "Focus cool time",
+                "ja_JP": "Focus クールタイム",
+            },
+            "x-widget": "input",
+            "x-icon": "timer",
+            "x-layout": "inline-right",
+            "x-input-width": "12rem",
+            "x-row": "focus-cool-time",
+            "advanced": True,
+        },
+    )
+    """Focus 模式下关注聊天超过该秒数没有进入循环时，会被其他聊天的新消息唤醒一次"""
+
+
+class FavouriteConfig(ConfigBase):
+    """麦麦收藏配置类"""
+
+    __ui_label__ = "收藏"
+    __ui_icon__ = "star"
+
+    isolate_by_chat: bool = Field(
+        default=False,
+        json_schema_extra={
+            "label": {
+                "zh_CN": "按聊天隔离收藏池",
+                "en_US": "Isolate favourites by chat",
+                "ja_JP": "チャットごとにお気に入りを分離",
+            },
+            "x-widget": "switch",
+            "x-icon": "folder-lock",
+        },
+    )
+    """是否按聊天流隔离 favourite 池；开启后保存到 data/favourite/<chat_id>，关闭后保存到 data/favourite/share。"""
 
 
 class MessageReceiveConfig(ConfigBase):
@@ -2844,10 +2972,13 @@ class ChatStreamGroup(ConfigBase):
     """_wrap_互通聊天流"""
 
 
+ExperimentalConfig.model_rebuild()
+
+
 class ExpressionConfig(ConfigBase):
     """表达配置类"""
 
-    __ui_label__ = "表达与黑话"
+    __ui_label__ = "学习"
     __ui_icon__ = "pen-tool"
 
     expression_checked_only: bool = Field(
@@ -3008,7 +3139,7 @@ class VoiceConfig(ConfigBase):
 class EmojiConfig(ConfigBase):
     """表情包配置类"""
 
-    __ui_label__ = "表情包"
+    __ui_label__ = "表情"
     __ui_icon__ = "smile"
 
     emoji_send_num: int = Field(
@@ -3084,6 +3215,22 @@ class EmojiConfig(ConfigBase):
         },
     )
     """是否偷取表情包，让麦麦可以将一些表情包据为己有"""
+
+    max_emoji_size_mb: float = Field(
+        default=5.0,
+        ge=0.0,
+        json_schema_extra={
+            "label": {
+                "zh_CN": "收集表情大小上限（MB）",
+                "en_US": "Collected emoji size limit (MB)",
+                "ja_JP": "収集する絵文字サイズ上限（MB）",
+            },
+            "x-widget": "input",
+            "x-icon": "file-warning",
+            "advanced": True,
+        },
+    )
+    """偷取/收集聊天表情包时允许保存的最大文件大小，0 表示不限制"""
 
     content_filtration: bool = Field(
         default=False,
@@ -3314,7 +3461,7 @@ class ResponseSplitterConfig(ConfigBase):
 class LogConfig(ConfigBase):
     """日志配置类"""
 
-    __ui_label__ = "调试与日志"
+    __ui_label__ = "调试"
     __ui_icon__ = "file-text"
 
     date_style: str = Field(
@@ -3488,15 +3635,6 @@ class DebugConfig(ConfigBase):
         },
     )
     """是否显示回复器推理"""
-
-    fold_maisaka_thinking: bool = Field(
-        default=True,
-        json_schema_extra={
-            "x-widget": "switch",
-            "x-icon": "minimize-2",
-        },
-    )
-    """是否折叠 Maisaka 的 prompt 展示入口"""
 
     show_jargon_prompt: bool = Field(
         default=False,
@@ -4398,7 +4536,7 @@ class MCPConfig(ConfigBase):
 class PluginConfig(ConfigBase):
     """插件管理配置类"""
 
-    __ui_label__ = "插件管理"
+    __ui_label__ = "插件"
     __ui_icon__ = "shield"
 
     permission: list[str] = Field(
@@ -4542,7 +4680,8 @@ class PluginRuntimeRenderConfig(ConfigBase):
 class PluginRuntimeConfig(ConfigBase):
     """插件运行时配置类"""
 
-    __ui_label__ = "插件运行时"
+    __ui_parent__ = "plugin"
+    __ui_label__ = "运行时"
     __ui_icon__ = "puzzle"
 
     enabled: bool = Field(
