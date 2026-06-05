@@ -126,6 +126,7 @@ pip-delete-this-directory.txt
 
 # Unit test / coverage reports
 htmlcov/
+pytests/test_plugin_runner_cap_timeout.py
 .tox/
 .nox/
 .coverage
