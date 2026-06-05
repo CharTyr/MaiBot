@@ -150,6 +150,10 @@ class EmbeddingAPIAdapter:
         include_dimension: bool,
     ) -> dict:
         extra_params = self._strip_dimension_control_keys(base_extra_params)
+        # 2026-06-02 added: 允许模型通过 extra_params.disable_dimension_control=true
+        # 声明禁用维度控制字段,用于 BGE-M3 等固定维度模型(吃不下 dimensions 参数).
+        if base_extra_params.get("disable_dimension_control"):
+            return extra_params
         if not include_dimension or requested_dimension is None:
             return extra_params
 
