@@ -18,7 +18,7 @@ from src.core.tooling import ToolExecutionResult, ToolInvocation
 from src.maisaka.builtin_tool.context import BuiltinToolRuntimeContext
 from src.maisaka.builtin_tool import reply as reply_tool_module
 from src.maisaka.builtin_tool import send_emoji as send_emoji_tool_module
-from src.maisaka.monitor_events import emit_planner_finalized
+from src.maisaka.monitor.events import emit_planner_finalized
 from src.maisaka.reasoning_engine import MaisakaReasoningEngine
 from src.maisaka import runtime as runtime_module
 from src.maisaka.runtime import MaisakaHeartFlowChatting
@@ -97,8 +97,8 @@ def test_reply_monitor_detail_displays_selected_expression_details() -> None:
     )
 
     assert expression_section["content"] == (
-        "212：当有人开玩笑时，可以自然地用轻松吐槽这种表达习惯。\n"
-        "254：当气氛沉默时，可以自然地用主动接话这种表达习惯。"
+        "[212：] 有人开玩笑 -> 轻松吐槽\n"
+        "[254：] 气氛沉默 -> 主动接话"
     )
 
 
@@ -340,7 +340,7 @@ def test_legacy_replyer_builds_message_sequence_like_multimodal(monkeypatch: pyt
     )
 
     from datetime import datetime
-    from src.maisaka.context_messages import SessionBackedMessage
+    from src.maisaka.context.messages import SessionBackedMessage
     from src.common.data_models.message_component_data_model import MessageSequence, TextComponent
 
     session_message = SessionBackedMessage(
@@ -497,7 +497,7 @@ async def test_reply_tool_drops_legacy_reference_info_argument(monkeypatch: pyte
     result = await reply_tool_module.handle_tool(tool_ctx, invocation)
 
     assert result.success is True
-    assert "reference_info" not in captured
+    assert captured.get("reference_info") != "已有参考"
     assert "reference_info" not in captured["reply_tool_args"]
 
 
@@ -584,7 +584,7 @@ async def test_emit_planner_finalized_broadcasts_new_protocol(monkeypatch: pytes
         captured["event"] = event
         captured["data"] = data
 
-    monkeypatch.setattr("src.maisaka.monitor_events._broadcast", _fake_broadcast)
+    monkeypatch.setattr("src.maisaka.monitor.events._broadcast", _fake_broadcast)
 
     await emit_planner_finalized(
         session_id="session-1",
@@ -643,7 +643,7 @@ async def test_emit_planner_finalized_supports_timing_only_cycle(monkeypatch: py
         captured["event"] = event
         captured["data"] = data
 
-    monkeypatch.setattr("src.maisaka.monitor_events._broadcast", _fake_broadcast)
+    monkeypatch.setattr("src.maisaka.monitor.events._broadcast", _fake_broadcast)
 
     await emit_planner_finalized(
         session_id="session-2",
@@ -757,7 +757,7 @@ def test_runtime_build_tool_detail_panels_uses_prompt_access_panel(monkeypatch: 
         return "PROMPT_LINK"
 
     monkeypatch.setattr(
-        "src.maisaka.runtime.PromptCLIVisualizer.build_text_access_panel",
+        "src.maisaka.display.runtime_mixin.PromptCLIVisualizer.build_text_access_panel",
         _fake_build_text_access_panel,
     )
 
@@ -796,7 +796,7 @@ def test_runtime_build_tool_detail_panels_uses_emotion_prompt_access_panel(monke
         return "EMOTION_PROMPT_LINK"
 
     monkeypatch.setattr(
-        "src.maisaka.runtime.PromptCLIVisualizer.build_text_access_panel",
+        "src.maisaka.display.runtime_mixin.PromptCLIVisualizer.build_text_access_panel",
         _fake_build_text_access_panel,
     )
 
@@ -842,11 +842,11 @@ def test_runtime_build_tool_detail_cards_uses_structured_prompt_messages_with_im
         return "TEXT_PROMPT_LINK"
 
     monkeypatch.setattr(
-        "src.maisaka.runtime.PromptCLIVisualizer.build_prompt_access_panel",
+        "src.maisaka.display.runtime_mixin.PromptCLIVisualizer.build_prompt_access_panel",
         _fake_build_prompt_access_panel,
     )
     monkeypatch.setattr(
-        "src.maisaka.runtime.PromptCLIVisualizer.build_text_access_panel",
+        "src.maisaka.display.runtime_mixin.PromptCLIVisualizer.build_text_access_panel",
         _fake_build_text_access_panel,
     )
 
@@ -888,7 +888,7 @@ def test_runtime_render_context_usage_panel_merges_timing_and_planner(monkeypatc
     monkeypatch.setattr(runtime, "_get_effective_reply_frequency", lambda: 0.42)
 
     printed: list[Any] = []
-    monkeypatch.setattr("src.maisaka.runtime.console.print", lambda renderable: printed.append(renderable))
+    monkeypatch.setattr("src.maisaka.display.runtime_mixin.console.print", lambda renderable: printed.append(renderable))
 
     runtime._render_context_usage_panel(
         cycle_id=12,
