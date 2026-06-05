@@ -28,8 +28,14 @@
 
 - `prompts/zh-CN/maisaka_chat.prompt`
 - `prompts/en-US/maisaka_chat.prompt`
+- `prompts/ja-JP/maisaka_chat.prompt`
+- `prompts/zh-CN/maisaka_chat_focus.prompt`
+- `prompts/en-US/maisaka_chat_focus.prompt`
+- `prompts/ja-JP/maisaka_chat_focus.prompt`
 - `prompts/zh-CN/maisaka_timing_gate.prompt`
 - `prompts/zh-CN/maisaka_replyer.prompt`
+
+> 注：上游已删除 `maisaka_chat_merged_timing.prompt`，Focus 模式改用 `maisaka_chat_focus.prompt`；seren 在 chat / focus 两套模板中均保留身份锚定与群友化语气。
 
 ### 具体改动
 
@@ -122,7 +128,7 @@ prompt 文件是高冲突区。
 - `src/webui/*`
 - `src/emoji_system/emoji_manager.py`
 - `src/chat/heart_flow/heartflow_message_processor.py` 中的 @/提及必回本体检测逻辑
-- `src/maisaka/planner_message_utils.py` 中的 @/提及前缀标记逻辑
+- `src/maisaka/context/planner_messages.py` 中的 @/提及前缀标记逻辑
 - `src/maisaka/reasoning_engine.py` 中的 @/提及跳过 Timing Gate 逻辑
 - `src/maisaka/runtime.py` 中的 @/提及强制 Timing Gate continue 逻辑当前跟随 `origin/dev`，不作为 seren 本地定制维护
 - `uv.lock`
@@ -159,8 +165,10 @@ git commit --no-edit
 ```
 
 冲突处理原则：
-- prompt 文件：采用上游格式，再把 seren 群友化风格嵌回去
-- 其他文件：默认采用上游版本，除非涉及第 1-3 节列出的核心定制
+- prompt 文件：采用上游格式与工具说明，再把 seren 身份锚定、群友化风格嵌回去
+- `maisaka_chat_focus.prompt`：与 `maisaka_chat.prompt` 同样保留 seren 的【参考信息】/【身份锚定】结构
+- runtime 拆包后：bot 前缀与身份锚定逻辑在 `src/maisaka/context/`、`src/maisaka/display/` 下，不要按旧路径 `planner_message_utils.py` 恢复
+- 其他文件：默认采用上游版本，除非涉及本文档列出的核心定制
 
 ---
 
@@ -168,8 +176,12 @@ git commit --no-edit
 
 后续同步时，优先留意这些文件：
 
-- `prompts/zh-CN/` 下的 prompt 文件
+- `prompts/zh-CN/`、`prompts/en-US/`、`prompts/ja-JP/` 下的 `maisaka_chat*.prompt`
 - `src/chat/replyer/maisaka_generator_base.py`
+- `src/maisaka/builtin_tool/reply.py`
+- `src/maisaka/context/planner_messages.py`
+- `src/maisaka/reasoning_engine.py`
+- `src/maisaka/memory/heuristic_injector.py`
 
 这些文件既是 seren 核心定制所在，也是上游有概率继续演进的区域。
 
@@ -298,9 +310,9 @@ Bot 自己的消息和其他群友的消息在 LLM 看来格式完全一样（�
 
 ### 改动文件
 
-- `src/maisaka/planner_message_utils.py`：`build_planner_prefix` 新增 `is_bot_message` 参数；`build_planner_user_prefix_from_session_message` 通过 `is_bot_self` 自动检测；`build_session_backed_text_message` 透传参数
+- `src/maisaka/context/planner_messages.py`：`build_planner_prefix` 新增 `is_bot_message` 参数；`build_planner_user_prefix_from_session_message` 通过 `is_bot_self` 自动检测；`build_session_backed_text_message` 透传参数
 - `src/maisaka/runtime.py`：`append_sent_message_to_chat_history` 传入 `is_bot_message=True`
-- `src/maisaka/builtin_tool/context.py`：`append_guided_reply_to_chat_history`、`append_sent_message_to_chat_history`、`append_sent_emoji_to_chat_history` 均传入 `is_bot_message=True`
+- `src/maisaka/builtin_tool/context.py`：`append_guided_reply_to_chat_history`、`append_sent_message_to_chat_history`、`append_sent_emoji_to_chat_history` 均传入 `is_bot_message=True` 与 `chat_id`
 
 ### 行为影响
 
@@ -322,19 +334,19 @@ Planner 在特定条件下（上下文窗口中没有 bot 自身消息、活跃�
 
 ### 修复方式（三层加固）
 
-1. **Prompt 身份锚定**：在所有 6 个 planner prompt 模板（zh-CN/en-US/ja-JP × chat/merged_timing）中新增【身份锚定】/[Identity Anchor]/【身分固定】段落，明确声明"你是 {bot_name}"并列出禁止行为
+1. **Prompt 身份锚定**：在所有 6 个 planner prompt 模板（zh-CN/en-US/ja-JP × chat/focus）中新增【身份锚定】/[Identity Anchor]/【身分固定】段落，明确声明"你是 {bot_name}"并列出禁止行为
 2. **消息前缀增强**：`build_planner_prefix` 新增 `bot_name` 参数，bot 自身消息添加 `role="bot_self"` XML 属性和 `(你的发言 - {bot_name})` 标签
 3. **动态身份提醒**：在 `reasoning_engine.py` 中新增 `_context_has_bot_self_message()` 检测，当上下文窗口中完全没有 bot 消息时，在 injected user messages 中注入身份提醒
 
 ### 改动文件
 
 - `prompts/zh-CN/maisaka_chat.prompt`
-- `prompts/zh-CN/maisaka_chat_merged_timing.prompt`
+- `prompts/zh-CN/maisaka_chat_focus.prompt`
 - `prompts/en-US/maisaka_chat.prompt`
-- `prompts/en-US/maisaka_chat_merged_timing.prompt`
+- `prompts/en-US/maisaka_chat_focus.prompt`
 - `prompts/ja-JP/maisaka_chat.prompt`
-- `prompts/ja-JP/maisaka_chat_merged_timing.prompt`
-- `src/maisaka/planner_message_utils.py`
+- `prompts/ja-JP/maisaka_chat_focus.prompt`
+- `src/maisaka/context/planner_messages.py`
 - `src/maisaka/builtin_tool/context.py`
 - `src/maisaka/runtime.py`
 - `src/maisaka/reasoning_engine.py`
@@ -347,8 +359,8 @@ Planner 在特定条件下（上下文窗口中没有 bot 自身消息、活跃�
 
 ### 冲突处理原则
 
-- prompt 文件中的【身份锚定】段落应始终保留
-- `planner_message_utils.py` 的 `bot_name` 参数和 `role="bot_self"` 属性是通用改进，建议向上游提交
+- prompt 文件中的【身份锚定】段落应始终保留；focus 模板同样保留与 chat 一致的【参考信息】块
+- `context/planner_messages.py` 的 `bot_name` 参数和 `role="bot_self"` 属性是通用改进，建议向上游提交
 - `reasoning_engine.py` 的动态身份提醒是 seren 特有的防护层，上游可能不需要
 
 ---
@@ -366,14 +378,17 @@ Planner 在特定条件下（上下文窗口中没有 bot 自身消息、活跃�
   - 新增 `_FACTUAL_TOOL_NAMES` 信息类工具白名单（query_memory、query_jargon、query_person_profile、web_search、search_web）
   - 新增 `_extract_factual_tool_results()` 函数，从聊天历史尾部自动提取信息类工具的原始返回结果
   - `handle_tool()` 根据开关决定传递给 replyer 的内容
+- `src/chat/replyer/maisaka_generator_base.py`：保留 `reference_info` 参数，写入 replyer 的【回复信息参考】
+- `src/maisaka/memory/heuristic_injector.py`：保留 `merge_reference_for_replyer()`，把启发式记忆参考合并进 replyer
 
 ### 行为影响
 
 - 开关关闭（默认）：
   - `reply_reason` 清空，不传 planner 推理文本给 replyer
-  - `reference_info` 替换为从历史中自动提取的事实性工具结果（不依赖 planner 的 `reference_info` 参数）
+  - `reference_info` 替换为从历史中自动提取的事实性工具结果，再合并启发式记忆参考
+  - 不再读取 reply 工具参数里的 legacy `reference_info`（上游已移除该参数）
   - 监控日志仍记录原始 planner reasoning，不影响调试
-- 开关开启：保持上游原始行为（planner 的推理和 reference_info 原样传递）
+- 开关开启：planner 推理原样作为 `reply_reason` 传递；`reference_info` 仍仅承载事实性/启发式参考，不含 legacy 工具参数
 - WebUI 中可通过高级设置切换
 
 ### 设计决策
@@ -458,35 +473,50 @@ Planner 在特定条件下（上下文窗口中没有 bot 自身消息、活跃�
 - **max token 默认值提升到 4096**
 - **rc3 版本配置更新**
 
+### 2026-06-05 合并（`fab3a21e`）
+
+- **Maisaka runtime 拆包**：`context/`、`memory/`、`focus/`、`display/`、`visual/`、`monitor/` 等子包；旧路径如 `context_messages.py`、`planner_message_utils.py`、`monitor_events.py` 已迁移
+- **Focus 模式**：跨群关注、`switch_chat` / `fetch_histroy` 工具；Planner 模板由 `maisaka_chat_merged_timing` 改为 `maisaka_chat_focus`
+- **上游移除 `reference_info` 工具参数**：reply hook 与 replyer 主链路不再依赖 planner 传入 reference_info；seren 在代码层保留 `reference_info` 给 replyer，用于事实性工具结果 + 启发式记忆
+- **移除 `{time_block}` prompt 占位**：当前时间改由请求末尾 user 消息注入，seren 已跟随上游去掉
+- **空窗补偿修复**：低活跃群「唠叨王」、burst 后空窗补偿/延迟自唤醒失效
+- **no_action 退避机制**：降低无效 no_action 次数
+- **收藏内容工具**：`save_content` / `browser_content` / `get_content`
+- **WebUI / Dashboard 1.3.3**：本地缓存管理、推理过程结构化预览、表达审核优化
+- **插件 RPC 默认超时 60s**
+
 ---
 
-## 15. 当前建议保留的本地定制范围（更新至 2026-05-30）
+## 15. 当前建议保留的本地定制范围（更新至 2026-06-05）
 
-截至 2026-05-30，`seren` 相对 `origin/dev` 建议长期保留的差异：
+截至 2026-06-05，`seren` 相对 `origin/dev` 建议长期保留的差异：
 
 **核心定制（prompt/人格/风格）：**
 - `prompts/zh-CN/maisaka_chat.prompt`
 - `prompts/en-US/maisaka_chat.prompt`
 - `prompts/ja-JP/maisaka_chat.prompt`
-- `prompts/zh-CN/maisaka_chat_merged_timing.prompt`
-- `prompts/en-US/maisaka_chat_merged_timing.prompt`
-- `prompts/ja-JP/maisaka_chat_merged_timing.prompt`
+- `prompts/zh-CN/maisaka_chat_focus.prompt`
+- `prompts/en-US/maisaka_chat_focus.prompt`
+- `prompts/ja-JP/maisaka_chat_focus.prompt`
 - `prompts/zh-CN/maisaka_replyer.prompt`
-- `src/chat/replyer/maisaka_generator_base.py`（fallback 人格）
+- `src/chat/replyer/maisaka_generator_base.py`（fallback 人格 + `reference_info` 传递）
 
-> 注：`prompts/zh-CN/maisaka_timing_gate.prompt` 已于 2026-05-30 合并时完全跟随上游，不再作为 seren 本地定制。
+> 注：`maisaka_chat_merged_timing.prompt` 已随上游删除；`prompts/zh-CN/maisaka_timing_gate.prompt` 继续跟随上游，不作为 seren 本地定制。
 
 **身份锚定修复（防止 planner 身份混淆）：**
-- `prompts/*/maisaka_chat.prompt`（【身份锚定】段落）
-- `prompts/*/maisaka_chat_merged_timing.prompt`（【身份锚定】段落）
-- `src/maisaka/planner_message_utils.py`（bot_name 参数 + role="bot_self" 属性 + bot 发言标记）
+- `prompts/*/maisaka_chat.prompt` 与 `prompts/*/maisaka_chat_focus.prompt`（【身份锚定】/【参考信息】段落）
+- `src/maisaka/context/planner_messages.py`（bot_name 参数 + role="bot_self" 属性 + bot 发言标记）
 - `src/maisaka/reasoning_engine.py`（动态身份提醒注入）
 - `src/maisaka/runtime.py`（bot_name 透传）
-- `src/maisaka/builtin_tool/context.py`（bot_name 透传 + AT_MARKER_PATTERN 正则兼容）
+- `src/maisaka/builtin_tool/context.py`（bot_name / chat_id 透传 + AT_MARKER_PATTERN 正则兼容）
 
 **功能增强：**
 - `src/config/official_configs.py`（`enable_planner_reasoning_to_replyer` 配置项）
-- `src/maisaka/builtin_tool/reply.py`（planner reasoning 传递开关）
+- `src/maisaka/builtin_tool/reply.py`（planner reasoning 传递开关 + 事实性工具结果提取）
+- `src/maisaka/memory/heuristic_injector.py`（`merge_reference_for_replyer`）
+
+**A_Memorix 本地适配：**
+- `src/A_memorix/core/embedding/api_adapter.py`：支持 `extra_params.disable_dimension_control=true`，跳过 dimensions 注入（BGE-M3 等固定维度模型）
 
 **兼容性修复（建议向上游提交）：**
 - `src/llm_models/model_client/openai_client.py`（消息角色序列规范化 + tool_call type 兼容）
@@ -504,7 +534,7 @@ Planner 在特定条件下（上下文窗口中没有 bot 自身消息、活跃�
 - `plugins/tts_voice_plugin/`
 
 **测试：**
-- `pytests/test_maisaka_monitor_protocol.py`（seren 本地定制行为的测试覆盖）
+- `pytests/test_maisaka_monitor_protocol.py`（seren 本地定制行为的测试覆盖；合并后需同步 `monitor.events`、`display.runtime_mixin` 等新路径）
 - `pytests/test_llm2pic_runtime_bridge.py`（LLM2PIC 插件集成测试）
 
 **文档/配置：**
