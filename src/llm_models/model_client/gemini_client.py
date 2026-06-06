@@ -293,9 +293,17 @@ def _convert_messages(messages: List[Message]) -> Tuple[ContentListUnion, str | 
     contents: List[ContentUnion] = []
     system_instruction_chunks: List[str] = []
     tool_name_by_call_id: Dict[str, str] = {}
+    pending_tool_response_parts: List[Part] = []
+
+    def _flush_tool_response_parts() -> None:
+        if not pending_tool_response_parts:
+            return
+        contents.append(Content(role="tool", parts=list(pending_tool_response_parts)))
+        pending_tool_response_parts.clear()
 
     for message in messages:
         if message.role == RoleType.System:
+            _flush_tool_response_parts()
             system_text = message.get_text_content().strip()
             if not system_text:
                 raise ValueError("Gemini 的 system message 必须为非空文本")
@@ -303,10 +311,12 @@ def _convert_messages(messages: List[Message]) -> Tuple[ContentListUnion, str | 
             continue
 
         if message.role == RoleType.User:
+            _flush_tool_response_parts()
             contents.append(Content(role="user", parts=_build_non_tool_parts(message)))
             continue
 
         if message.role == RoleType.Assistant:
+            _flush_tool_response_parts()
             assistant_parts = _build_non_tool_parts(message)
             if message.tool_calls:
                 for tool_call_index, tool_call in enumerate(message.tool_calls):
@@ -337,10 +347,12 @@ def _convert_messages(messages: List[Message]) -> Tuple[ContentListUnion, str | 
                     response=_normalize_function_response_payload(message),
                 )
             )
-            contents.append(Content(role="tool", parts=[function_response_part]))
+            pending_tool_response_parts.append(function_response_part)
             continue
 
         raise ValueError(f"不支持的消息角色: {message.role}")
+
+    _flush_tool_response_parts()
 
     system_instruction = "\n\n".join(chunk for chunk in system_instruction_chunks if chunk.strip()) or None
     return contents, system_instruction

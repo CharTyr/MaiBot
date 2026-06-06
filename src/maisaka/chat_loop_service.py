@@ -40,7 +40,11 @@ from src.maisaka.context.messages import (
     ToolResultMessage,
     build_llm_message_from_context,
 )
-from src.maisaka.context.history import drop_orphan_tool_results, normalize_tool_result_order
+from src.maisaka.context.history import (
+    drop_orphan_tool_results,
+    normalize_tool_result_order,
+    reconcile_incomplete_tool_call_chains,
+)
 from src.maisaka.memory.mid_term import is_mid_term_memory_message
 from src.maisaka.display.prompt_cli_renderer import PromptCLIVisualizer
 from src.maisaka.focus import focus_mode_manager
@@ -1148,6 +1152,7 @@ class MaisakaChatLoopService:
 
         selected_history = [filtered_history[index] for index in selected_indices]
         selected_history, _ = drop_orphan_tool_results(selected_history)
+        selected_history, _ = reconcile_incomplete_tool_call_chains(selected_history)
         selected_history, _ = normalize_tool_result_order(selected_history)
         tool_message_count = sum(1 for message in selected_history if isinstance(message, ToolResultMessage))
         normal_message_count = len(selected_history) - tool_message_count

@@ -14,7 +14,12 @@ from .messages import (
     SessionBackedMessage,
     ToolResultMessage,
 )
-from .history import drop_leading_orphan_tool_results, drop_orphan_tool_results, normalize_tool_result_order
+from .history import (
+    drop_leading_orphan_tool_results,
+    drop_orphan_tool_results,
+    normalize_tool_result_order,
+    reconcile_incomplete_tool_call_chains,
+)
 from src.maisaka.memory.mid_term import is_mid_term_memory_message
 
 TRIM_TARGET_RATIO = 1.0
@@ -255,11 +260,12 @@ def _normalize_history_structure(
     """规范化历史消息结构，保证工具调用链符合 LLM 消息协议。"""
 
     processed_history, orphan_removed_count = drop_orphan_tool_results(chat_history)
+    processed_history, reconciled_count = reconcile_incomplete_tool_call_chains(processed_history)
     processed_history, moved_tool_result_count = normalize_tool_result_order(processed_history)
     processed_history, leading_orphan_removed_count = drop_leading_orphan_tool_results(processed_history)
     return (
         processed_history,
-        orphan_removed_count + leading_orphan_removed_count,
+        orphan_removed_count + leading_orphan_removed_count + reconciled_count,
         moved_tool_result_count,
     )
 

@@ -75,8 +75,7 @@ TIMING_GATE_MAX_ATTEMPTS = 3
 TIMING_GATE_TOOL_NAMES = {"continue", "no_action", "wait"}
 PLANNER_NO_TOOL_FINISH_THRESHOLD = 3
 PLANNER_NO_TOOL_HINT_DISPLAY_PREFIX = "[Planner 工具选择提示]"
-HISTORY_SILENT_TOOL_NAMES = {"finish"}
-HISTORY_DEFERRED_TOOL_RESULT_NAMES = {"wait"}
+HISTORY_SILENT_TOOL_NAMES = {"finish", "wait"}
 TOOL_RESULT_MEDIA_SOURCE_KIND = "tool_result_media"
 TOOL_RESULT_MEDIA_TYPES = {"image", "audio", "resource_link", "resource", "binary"}
 
@@ -1789,13 +1788,6 @@ class MaisakaReasoningEngine:
             self._remove_tool_call_from_history(tool_call)
             return
 
-        if (
-            tool_call.func_name in HISTORY_DEFERRED_TOOL_RESULT_NAMES
-            and result.success
-            and bool(result.metadata.get("pause_execution", False))
-        ):
-            return
-
         history_content = self._build_tool_result_history_content(tool_call, result)
         if not history_content:
             history_content = "工具执行成功。" if result.success else f"工具 {tool_call.func_name} 执行失败。"
@@ -2055,6 +2047,12 @@ class MaisakaReasoningEngine:
                     f"media_index={media_index} image_hash={image.binary_hash} error={exc}"
                 )
 
+    def _trim_unexecuted_tool_calls_from_history(self, unexecuted_tool_calls: list[ToolCall]) -> None:
+        """从最近一轮 assistant 消息中移除尚未执行的 tool_calls。"""
+
+        for tool_call in unexecuted_tool_calls:
+            self._remove_tool_call_from_history(tool_call)
+
     def _remove_tool_call_from_history(self, tool_call: ToolCall) -> None:
         """从历史里的 assistant 消息中移除控制类工具调用。"""
 
@@ -2100,6 +2098,7 @@ class MaisakaReasoningEngine:
             )
         )
         if tool_call.func_name == "wait":
+            self._remove_tool_call_from_history(tool_call)
             return
         self._append_tool_execution_result(tool_call, result)
 
@@ -2258,6 +2257,7 @@ class MaisakaReasoningEngine:
 
             if bool(result.metadata.get("pause_execution", False)):
                 self._append_tool_post_history_messages(deferred_post_history_messages)
+                self._trim_unexecuted_tool_calls_from_history(tool_calls[tool_index:])
                 return True, invocation.tool_name, tool_result_summaries, tool_monitor_results
 
         self._append_tool_post_history_messages(deferred_post_history_messages)
