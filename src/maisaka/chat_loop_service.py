@@ -40,11 +40,7 @@ from src.maisaka.context.messages import (
     ToolResultMessage,
     build_llm_message_from_context,
 )
-from src.maisaka.context.history import (
-    drop_orphan_tool_results,
-    normalize_tool_result_order,
-    reconcile_incomplete_tool_call_chains,
-)
+from src.maisaka.context.history import normalize_tool_call_result_pairs
 from src.maisaka.memory.mid_term import is_mid_term_memory_message
 from src.maisaka.display.prompt_cli_renderer import PromptCLIVisualizer
 from src.maisaka.focus import focus_mode_manager
@@ -66,7 +62,6 @@ PROMPT_PREVIEW_CATEGORY_BY_REQUEST_KIND = {
     "timing_gate": "timing_gate",
     "reply_effect_judge": "reply_effect_judge",
     "expression_selector": "expression_selector",
-    "behavior_selector": "behavior_selector",
     "behavior_scenario_analyzer": "behavior_scenario_analyzer",
     "emotion": "emotion",
     "sub_agent": "sub_agent",
@@ -1153,9 +1148,7 @@ class MaisakaChatLoopService:
             return [], "实际发送 0 条消息（tool 0 条，普通消息 0 条）"
 
         selected_history = [filtered_history[index] for index in selected_indices]
-        selected_history, _ = drop_orphan_tool_results(selected_history)
-        selected_history, _ = reconcile_incomplete_tool_call_chains(selected_history)
-        selected_history, _ = normalize_tool_result_order(selected_history)
+        selected_history, _ = normalize_tool_call_result_pairs(selected_history)
         tool_message_count = sum(1 for message in selected_history if isinstance(message, ToolResultMessage))
         normal_message_count = len(selected_history) - tool_message_count
         pinned_message_count = sum(1 for message in selected_history if is_mid_term_memory_message(message))
@@ -1254,6 +1247,15 @@ class MaisakaChatLoopService:
                     if tool_call.func_name not in PLANNER_FILTERED_TIMING_TOOL_NAMES
                 ]
                 if not kept_tool_calls:
+                    if message.content.strip():
+                        filtered_history.append(
+                            AssistantMessage(
+                                content=message.content,
+                                timestamp=message.timestamp,
+                                tool_calls=[],
+                                source_kind=message.source_kind,
+                            )
+                        )
                     continue
                 if len(kept_tool_calls) != len(message.tool_calls):
                     filtered_history.append(
@@ -1274,7 +1276,7 @@ class MaisakaChatLoopService:
     def _resolve_enable_visual_message(request_kind: str) -> bool:
         if request_kind in {"planner", "timing_gate"}:
             return resolve_enable_visual_planner()
-        if request_kind in {"expression_selector", "reply_effect_judge", "behavior_selector", "behavior_scenario_analyzer"}:
+        if request_kind in {"expression_selector", "reply_effect_judge", "behavior_scenario_analyzer"}:
             return False
         return True
 
