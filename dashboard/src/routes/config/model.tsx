@@ -163,9 +163,6 @@ function ModelConfigPageContent() {
   
   const [advancedModelSettingsVisible, setAdvancedModelSettingsVisible] = useState(false)
   const [advancedTaskSettingsVisible, setAdvancedTaskSettingsVisible] = useState(false)
-  const [restartNoticeVisible, setRestartNoticeVisible] = useState(
-    () => localStorage.getItem('model-config-restart-notice-dismissed') !== 'true'
-  )
   const [tourEntryVisible, setTourEntryVisible] = useState(
     () => localStorage.getItem('model-assignment-tour-entry-dismissed') !== 'true'
   )
@@ -316,11 +313,6 @@ function ModelConfigPageContent() {
       fetchModelsForProvider(editingModel.api_provider)
     }
   }, [editDialogOpen, editingModel?.api_provider, fetchModelsForProvider])
-
-  const dismissRestartNotice = () => {
-    localStorage.setItem('model-config-restart-notice-dismissed', 'true')
-    setRestartNoticeVisible(false)
-  }
 
   const dismissTourEntry = (event: MouseEvent<HTMLButtonElement>) => {
     event.stopPropagation()
@@ -1149,21 +1141,6 @@ function ModelConfigPageContent() {
   return (
     <ScrollArea className="h-full">
       <div className="space-y-4 sm:space-y-6 p-4 sm:p-6">
-        {/* 重启提示 */}
-        {restartNoticeVisible && (
-          <Alert>
-            <Info className="h-4 w-4" />
-            <AlertDescription className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-              <span>
-                配置更新后需要<strong>重启麦麦</strong>才能生效。保存配置后，请在需要时前往麦麦设置或系统入口重启。
-              </span>
-              <Button type="button" variant="outline" size="sm" onClick={dismissRestartNotice}>
-                我知道了
-              </Button>
-            </AlertDescription>
-          </Alert>
-        )}
-        
         {/* 无效模型引用警告 */}
         {invalidModelRefs.length > 0 && (
           <Alert variant="destructive">
@@ -1227,11 +1204,22 @@ function ModelConfigPageContent() {
 
         {/* 标签页 */}
         <Tabs value={activeTab} onValueChange={handleActiveTabChange} className="w-full">
-          <TabsList className="grid w-full grid-cols-3">
-            <TabsTrigger value="providers" className="w-full" data-tour="providers-tab-trigger">模型厂商设置</TabsTrigger>
-            <TabsTrigger value="models" className="w-full" data-tour="models-tab-trigger">模型列表</TabsTrigger>
-            <TabsTrigger value="tasks" className="w-full" data-tour="tasks-tab-trigger">为模型分配功能</TabsTrigger>
-          </TabsList>
+          <div className="flex w-full items-stretch gap-2">
+            <TabsList className="grid h-9 min-w-0 flex-1 grid-cols-3">
+              <TabsTrigger value="providers" className="w-full" data-tour="providers-tab-trigger">模型厂商设置</TabsTrigger>
+              <TabsTrigger value="models" className="w-full" data-tour="models-tab-trigger">模型列表</TabsTrigger>
+              <TabsTrigger value="tasks" className="w-full" data-tour="tasks-tab-trigger">为模型分配功能</TabsTrigger>
+            </TabsList>
+            {activeTab === 'models' && (
+              <SharePackDialog
+                trigger={
+                  <Button variant="outline" size="icon" className="h-9 w-9 shrink-0" aria-label="分享配置">
+                    <Share2 className="h-4 w-4" />
+                  </Button>
+                }
+              />
+            )}
+          </div>
           {/* 模型厂商设置标签页 */}
           <TabsContent value="providers" className="space-y-4 mt-0">
             <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -1350,13 +1338,6 @@ function ModelConfigPageContent() {
 
           {/* 模型列表 - 移动端卡片视图 */}
             <div className="flex w-full flex-col gap-2 sm:ml-auto sm:w-auto sm:flex-row sm:items-center sm:justify-end">
-              <SharePackDialog 
-                trigger={
-                  <Button variant="outline" size="icon" className="w-full sm:h-8 sm:w-8" aria-label="分享配置">
-                    <Share2 className="h-4 w-4" />
-                  </Button>
-                }
-              />
               <Button 
                 onClick={saveConfig} 
                 disabled={saving || autoSaving || !hasUnsavedChanges || isRestarting} 
@@ -1423,8 +1404,8 @@ function ModelConfigPageContent() {
         </TabsContent>
 
         {/* 模型任务配置标签页 */}
-        <TabsContent value="tasks" className="space-y-6 mt-0">
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <TabsContent value="tasks" className="mt-0 space-y-3">
+          <div className="mt-2 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <p className="text-sm text-muted-foreground">
               为不同的任务配置使用的模型和参数
             </p>
@@ -1441,7 +1422,7 @@ function ModelConfigPageContent() {
           </div>
 
           {taskConfig && taskConfigSchema && (
-            <div className="grid gap-4 sm:gap-6">
+            <div className="divide-y-2">
               {taskConfigSchema.fields
                 .filter(f => f.type === 'object' && (advancedTaskSettingsVisible || !f.advanced))
                 .map((field, index) => {

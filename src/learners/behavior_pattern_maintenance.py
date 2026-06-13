@@ -2,14 +2,14 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Optional, Sequence
 
-from sqlmodel import select
+from sqlmodel import Session, select
 
 import difflib
 import json
 import time
 
 from src.common.database.database import get_db_session
-from src.common.database.database_model import BehaviorExperiencePath
+from src.common.database.database_model import BehaviorExperiencePath, BehaviorSceneCluster
 from src.common.logger import get_logger
 
 from .behavior_pattern_store import (
@@ -28,9 +28,9 @@ UNUSED_DECAY_AFTER_DAYS = 14
 UNUSED_DISABLE_AFTER_DAYS = 60
 UNRESPONDED_DECAY_AFTER_DAYS = 21
 POSITIVE_STALE_DECAY_AFTER_DAYS = 60
-MERGE_SIMILARITY_THRESHOLD = 0.86
-MERGE_TRIGGER_MIN_SIMILARITY = 0.78
-MERGE_ACTION_MIN_SIMILARITY = 0.78
+MERGE_CLUSTER_DISTRIBUTION_MIN_OVERLAP = 0.72
+MERGE_CLUSTER_ACTION_MIN_SIMILARITY = 0.92
+MERGE_CLUSTER_OUTCOME_MIN_SIMILARITY = 0.9
 MAINTENANCE_SOURCE = "behavior_pattern_maintenance"
 
 
@@ -49,18 +49,6 @@ class BehaviorPatternMaintenanceResult:
     @property
     def changed(self) -> bool:
         return self.decayed_count > 0 or self.disabled_count > 0 or self.merged_count > 0
-
-
-@dataclass(frozen=True)
-class BehaviorPatternMergeGroup:
-    """一组由外部整合器确认的行为表现合并指令。"""
-
-    keeper_id: int
-    merge_ids: list[int] = field(default_factory=list)
-    trigger: str = ""
-    action: str = ""
-    outcome: str = ""
-    reason: str = ""
 
 
 class BehaviorPatternMaintenanceService:
@@ -143,10 +131,12 @@ class BehaviorPatternMaintenanceService:
                     if decay_result.decayed or decay_result.disabled:
                         session.add(pattern)
 
+                cluster_distribution_by_id = self._load_cluster_distributions(session, patterns)
                 merged_count = self._merge_similar_patterns(
                     session_patterns=patterns,
                     now=maintenance_time,
                     touched_pattern_ids=touched_pattern_ids,
+                    cluster_distribution_by_id=cluster_distribution_by_id,
                 )
 
                 result = BehaviorPatternMaintenanceResult(
@@ -166,99 +156,6 @@ class BehaviorPatternMaintenanceService:
                 return result
         except Exception as exc:
             logger.error(f"行为表现维护失败: session_id={normalized_session_id} error={exc}")
-            return BehaviorPatternMaintenanceResult(session_id=normalized_session_id, skipped_reason="error")
-
-    def apply_merge_groups(
-        self,
-        *,
-        session_id: str,
-        merge_groups: Sequence[BehaviorPatternMergeGroup],
-        now: Optional[datetime] = None,
-    ) -> BehaviorPatternMaintenanceResult:
-        """应用语义整合器确认的合并方案，只合并当前聊天流内的行为表现。"""
-
-        normalized_session_id = str(session_id or "").strip()
-        if not normalized_session_id:
-            return BehaviorPatternMaintenanceResult(session_id="", skipped_reason="empty_session_id")
-        if not merge_groups:
-            return BehaviorPatternMaintenanceResult(session_id=normalized_session_id, skipped_reason="empty_merge_groups")
-
-        merge_time = now or datetime.now()
-        try:
-            with get_db_session() as session:
-                statement = select(BehaviorExperiencePath).where(
-                    BehaviorExperiencePath.session_id == normalized_session_id
-                )
-                patterns = list(session.exec(statement).all())
-                pattern_by_id = {path.id: path for path in patterns if path.id is not None}
-                used_pattern_ids: set[int] = set()
-                touched_pattern_ids: list[int] = []
-                merged_count = 0
-
-                for merge_group in merge_groups:
-                    keeper_id = int(merge_group.keeper_id or 0)
-                    merge_ids = [
-                        merge_id
-                        for merge_id in self._dedupe_ids([int(raw_id or 0) for raw_id in merge_group.merge_ids])
-                        if merge_id > 0 and merge_id != keeper_id
-                    ]
-                    if keeper_id <= 0 or not merge_ids:
-                        continue
-                    if keeper_id in used_pattern_ids or any(merge_id in used_pattern_ids for merge_id in merge_ids):
-                        continue
-
-                    keeper = pattern_by_id.get(keeper_id)
-                    if keeper is None or not keeper.enabled:
-                        continue
-
-                    duplicates: list[BehaviorExperiencePath] = []
-                    for merge_id in merge_ids:
-                        duplicate = pattern_by_id.get(merge_id)
-                        if duplicate is None or not duplicate.enabled:
-                            continue
-                        duplicates.append(duplicate)
-                    if not duplicates:
-                        continue
-
-                    for duplicate in duplicates:
-                        self._merge_into_keeper(keeper, duplicate, now=merge_time)
-                        session.add(duplicate)
-                        if duplicate.id is not None:
-                            used_pattern_ids.add(duplicate.id)
-                            touched_pattern_ids.append(duplicate.id)
-
-                    self._apply_merge_group_summary(keeper, merge_group)
-                    self._append_maintenance_event(
-                        keeper,
-                        now=merge_time,
-                        score_delta=0.0,
-                        status="semantic_consolidation",
-                        reason=merge_group.reason or "语义整合器确认这些行为表现描述的是同一类可复用行为。",
-                        extra={
-                            "merged_behavior_ids": [duplicate.id for duplicate in duplicates if duplicate.id is not None],
-                        },
-                    )
-                    keeper.update_time = merge_time
-                    session.add(keeper)
-                    if keeper.id is not None:
-                        used_pattern_ids.add(keeper.id)
-                        touched_pattern_ids.append(keeper.id)
-                    merged_count += len(duplicates)
-
-                result = BehaviorPatternMaintenanceResult(
-                    session_id=normalized_session_id,
-                    scanned_count=len(patterns),
-                    merged_count=merged_count,
-                    touched_pattern_ids=self._dedupe_ids(touched_pattern_ids),
-                )
-                if result.changed:
-                    logger.info(
-                        f"行为表现语义整合已应用: session_id={normalized_session_id} "
-                        f"扫描={result.scanned_count} 合并={result.merged_count}"
-                    )
-                return result
-        except Exception as exc:
-            logger.error(f"行为表现语义整合应用失败: session_id={normalized_session_id} error={exc}")
             return BehaviorPatternMaintenanceResult(session_id=normalized_session_id, skipped_reason="error")
 
     @staticmethod
@@ -445,6 +342,7 @@ class BehaviorPatternMaintenanceService:
         session_patterns: list[BehaviorExperiencePath],
         now: datetime,
         touched_pattern_ids: list[int],
+        cluster_distribution_by_id: dict[int, str],
     ) -> int:
         merged_count = 0
         merged_pattern_ids: set[int] = set()
@@ -465,7 +363,11 @@ class BehaviorPatternMaintenanceService:
                 for right_pattern in patterns[left_index + 1 :]:
                     if right_pattern.id in merged_pattern_ids or not right_pattern.enabled:
                         continue
-                    if not self._should_merge(left_pattern, right_pattern):
+                    if not self._should_merge(
+                        left_pattern,
+                        right_pattern,
+                        cluster_distribution_by_id=cluster_distribution_by_id,
+                    ):
                         continue
 
                     keeper, duplicate = self._choose_keeper(left_pattern, right_pattern)
@@ -481,6 +383,29 @@ class BehaviorPatternMaintenanceService:
                         break
 
         return merged_count
+
+    @staticmethod
+    def _load_cluster_distributions(
+        session: Session,
+        patterns: Sequence[BehaviorExperiencePath],
+    ) -> dict[int, str]:
+        cluster_ids = {
+            int(pattern.scene_cluster_id)
+            for pattern in patterns
+            if pattern.scene_cluster_id is not None
+        }
+        if not cluster_ids:
+            return {}
+
+        statement = select(BehaviorSceneCluster).where(
+            BehaviorSceneCluster.id.in_(cluster_ids)  # type: ignore[attr-defined]
+        )
+        clusters = session.exec(statement).all()
+        return {
+            int(cluster.id): str(cluster.tag_distribution or "")
+            for cluster in clusters
+            if cluster.id is not None
+        }
 
     @staticmethod
     def _text_similarity(left_text: str, right_text: str) -> float:
@@ -499,19 +424,97 @@ class BehaviorPatternMaintenanceService:
             "outcome": str(payload.get("outcome") or ""),
         }
 
-    def _should_merge(self, left_pattern: BehaviorExperiencePath, right_pattern: BehaviorExperiencePath) -> bool:
+    @staticmethod
+    def _cluster_distribution(
+        path: BehaviorExperiencePath,
+        *,
+        cluster_distribution_by_id: Optional[dict[int, str]] = None,
+    ) -> str:
+        if path.scene_cluster_id is None:
+            return ""
+        cluster_id = int(path.scene_cluster_id)
+        if cluster_distribution_by_id is not None:
+            return cluster_distribution_by_id.get(cluster_id, "")
+        try:
+            with get_db_session(auto_commit=False) as session:
+                scene_cluster = session.get(BehaviorSceneCluster, cluster_id)
+                if scene_cluster is None:
+                    return ""
+                return str(scene_cluster.tag_distribution or "")
+        except Exception as exc:
+            logger.debug(f"读取行为表现所属场景簇失败: behavior_id={path.id} error={exc}")
+            return ""
+
+    @classmethod
+    def _cluster_distribution_overlap(
+        cls,
+        left_pattern: BehaviorExperiencePath,
+        right_pattern: BehaviorExperiencePath,
+        *,
+        cluster_distribution_by_id: Optional[dict[int, str]] = None,
+    ) -> float:
+        left_distribution = cls._load_cluster_distribution(
+            cls._cluster_distribution(left_pattern, cluster_distribution_by_id=cluster_distribution_by_id)
+        )
+        right_distribution = cls._load_cluster_distribution(
+            cls._cluster_distribution(right_pattern, cluster_distribution_by_id=cluster_distribution_by_id)
+        )
+        if not left_distribution or not right_distribution:
+            return 0.0
+        shared_tags = set(left_distribution) & set(right_distribution)
+        return sum(min(left_distribution[tag], right_distribution[tag]) for tag in shared_tags)
+
+    @staticmethod
+    def _load_cluster_distribution(raw_value: str) -> dict[str, float]:
+        try:
+            raw_distribution = json.loads(raw_value or "[]")
+        except (TypeError, ValueError):
+            return {}
+        if not isinstance(raw_distribution, list):
+            return {}
+        distribution: dict[str, float] = {}
+        for item in raw_distribution:
+            if not isinstance(item, dict):
+                continue
+            tag = str(item.get("tag") or "").strip()
+            if not tag:
+                continue
+            try:
+                probability = float(item.get("probability") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if probability > 0:
+                distribution[tag] = distribution.get(tag, 0.0) + probability
+        total_probability = sum(distribution.values())
+        if total_probability <= 0:
+            return {}
+        return {tag: probability / total_probability for tag, probability in distribution.items()}
+
+    def _should_merge(
+        self,
+        left_pattern: BehaviorExperiencePath,
+        right_pattern: BehaviorExperiencePath,
+        *,
+        cluster_distribution_by_id: dict[int, str],
+    ) -> bool:
+        if left_pattern.actor_type != right_pattern.actor_type or left_pattern.learning_type != right_pattern.learning_type:
+            return False
+
         left_payload = self._path_payload(left_pattern)
         right_payload = self._path_payload(right_pattern)
-        trigger_similarity = self._text_similarity(left_payload["trigger"], right_payload["trigger"])
-        action_similarity = self._text_similarity(left_payload["action"], right_payload["action"])
-        combined_similarity = self._text_similarity(
-            f"{left_payload['trigger']}\n{left_payload['action']}",
-            f"{right_payload['trigger']}\n{right_payload['action']}",
+        cluster_overlap = self._cluster_distribution_overlap(
+            left_pattern,
+            right_pattern,
+            cluster_distribution_by_id=cluster_distribution_by_id,
         )
+        if cluster_overlap < MERGE_CLUSTER_DISTRIBUTION_MIN_OVERLAP:
+            return False
+
+        action_similarity = self._text_similarity(left_payload["action"], right_payload["action"])
+        outcome_similarity = self._text_similarity(left_payload["outcome"], right_payload["outcome"])
         return (
-            trigger_similarity >= MERGE_TRIGGER_MIN_SIMILARITY
-            and action_similarity >= MERGE_ACTION_MIN_SIMILARITY
-            and combined_similarity >= MERGE_SIMILARITY_THRESHOLD
+            action_similarity >= MERGE_CLUSTER_ACTION_MIN_SIMILARITY
+            and outcome_similarity >= MERGE_CLUSTER_OUTCOME_MIN_SIMILARITY
         )
 
     @staticmethod
@@ -586,13 +589,6 @@ class BehaviorPatternMaintenanceService:
             reason=f"已整合到更合适的行为表现 behavior_id={keeper.id}。",
             extra={"merged_into_behavior_id": keeper.id},
         )
-
-    def _apply_merge_group_summary(
-        self,
-        keeper: BehaviorExperiencePath,
-        merge_group: BehaviorPatternMergeGroup,
-    ) -> None:
-        del keeper, merge_group
 
     @staticmethod
     def _pattern_weight(pattern: BehaviorExperiencePath) -> float:

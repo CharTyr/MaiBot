@@ -40,7 +40,6 @@ import {
   XAxis,
   YAxis,
 } from 'recharts'
-import axios from 'axios'
 
 import { ExpressionReviewer } from '@/components/expression-reviewer'
 import { RestartOverlay } from '@/components/restart-overlay'
@@ -74,7 +73,7 @@ import { ThinkingIllustration } from '@/components/ui/thinking-illustration'
 import { ZoomableChart } from '@/components/ui/zoomable-chart'
 import { getBotConfigCached, getModelConfigCached } from '@/lib/config-api'
 import { getReviewStats } from '@/lib/expression-api'
-import { fetchWithAuth } from '@/lib/fetch-with-auth'
+import { backendApi } from '@/lib/http'
 import {
   getInstalledPlugins,
   getPluginConfigSchema,
@@ -252,6 +251,71 @@ function getPluginConfigHref(pluginId: string, tabId?: string): string {
   return `/plugin-config?${params.toString()}`
 }
 
+function buildBasePluginShortcut(plugin: InstalledPlugin, t: TFunction): QuickShortcutDefinition {
+  const pluginName = plugin.manifest.name || plugin.id
+  return {
+    id: getPluginShortcutId(plugin.id),
+    category: 'plugin',
+    label: t('home.pluginShortcuts.baseLabel', { plugin: pluginName }),
+    description: t('home.pluginShortcuts.baseDescription', { plugin: pluginName }),
+    icon: Puzzle,
+    href: getPluginConfigHref(plugin.id),
+  }
+}
+
+async function loadPluginTabShortcuts(
+  plugin: InstalledPlugin,
+  t: TFunction,
+  selectedTabIds?: Set<string>
+): Promise<QuickShortcutDefinition[]> {
+  const schemaResult = await getPluginConfigSchema(plugin.id)
+  if (!schemaResult.success || !schemaResult.data) {
+    return []
+  }
+
+  const pluginName = plugin.manifest.name || plugin.id
+  const schema = schemaResult.data as PluginConfigSchema
+  const schemaTabs = schema.layout.type === 'tabs' ? schema.layout.tabs : []
+  const tabs = selectedTabIds ? schemaTabs.filter((tab) => selectedTabIds.has(tab.id)) : schemaTabs
+  return tabs.map((tab) => ({
+    id: getPluginShortcutId(plugin.id, tab.id),
+    category: 'plugin' as const,
+    label: `${pluginName} / ${tab.title || tab.id}`,
+    description: t('home.pluginShortcuts.tabDescription', {
+      plugin: pluginName,
+      tab: tab.title || tab.id,
+    }),
+    icon: Puzzle,
+    href: getPluginConfigHref(plugin.id, tab.id),
+  }))
+}
+
+function getSelectedPluginTabIds(ids: string[]): Map<string, Set<string>> {
+  const selectedTabs = new Map<string, Set<string>>()
+  for (const id of ids) {
+    const parsed = parsePluginShortcutId(id)
+    if (!parsed?.tabId) {
+      continue
+    }
+
+    const pluginTabs = selectedTabs.get(parsed.pluginId) ?? new Set<string>()
+    pluginTabs.add(parsed.tabId)
+    selectedTabs.set(parsed.pluginId, pluginTabs)
+  }
+  return selectedTabs
+}
+
+function getSelectedPluginIds(ids: string[]): Set<string> {
+  const selectedPluginIds = new Set<string>()
+  for (const id of ids) {
+    const parsed = parsePluginShortcutId(id)
+    if (parsed) {
+      selectedPluginIds.add(parsed.pluginId)
+    }
+  }
+  return selectedPluginIds
+}
+
 function getFallbackPluginShortcut(id: string, t: TFunction): QuickShortcutDefinition | null {
   const parsed = parsePluginShortcutId(id)
   if (!parsed) {
@@ -419,7 +483,6 @@ function IndexPageContent() {
   const [botStatus, setBotStatus] = useState<BotStatus | null>(botStatusCache?.data ?? null)
   const [isBotStatusLoading, setIsBotStatusLoading] = useState(!botStatusCache)
   const [maibotStableRelease, setMaibotStableRelease] = useState<ReleaseStatus | null>(null)
-  const [maibotTestRelease, setMaibotTestRelease] = useState<ReleaseStatus | null>(null)
   const [featureStatus, setFeatureStatus] = useState<FeatureStatus>({
     memoryEnabled: false,
     visualEnabled: false,
@@ -465,18 +528,11 @@ function IndexPageContent() {
         }>
         const visibleReleases = releases.filter((release) => !release.draft)
         const stableRelease = visibleReleases.find((release) => !release.prerelease)
-        const testRelease = visibleReleases[0]
         if (mounted) {
           if (stableRelease?.tag_name) {
             setMaibotStableRelease({
               version: String(stableRelease.tag_name).replace(/^v/i, '').trim(),
               url: stableRelease.html_url || 'https://github.com/Mai-with-u/MaiBot/releases',
-            })
-          }
-          if (testRelease?.tag_name) {
-            setMaibotTestRelease({
-              version: String(testRelease.tag_name).replace(/^v/i, '').trim(),
-              url: testRelease.html_url || 'https://github.com/Mai-with-u/MaiBot/releases',
             })
           }
         }
@@ -509,11 +565,15 @@ function IndexPageContent() {
   const fetchHitokoto = useCallback(async () => {
     try {
       setHitokotoLoading(true)
-      const response = await axios.get('https://v1.hitokoto.cn/?c=a&c=b&c=c&c=d&c=h&c=i&c=k')
+      const response = await fetch('https://v1.hitokoto.cn/?c=a&c=b&c=c&c=d&c=h&c=i&c=k')
+      if (!response.ok) {
+        throw new Error(`一言接口返回 HTTP ${response.status}`)
+      }
+      const data = await response.json()
       if (isMountedRef.current) {
         setHitokoto({
-          hitokoto: response.data.hitokoto,
-          from: response.data.from || response.data.from_who || t('home.unknownSource')
+          hitokoto: data.hitokoto,
+          from: data.from || data.from_who || t('home.unknownSource')
         })
       }
     } catch (error) {
@@ -542,15 +602,10 @@ function IndexPageContent() {
 
     setIsBotStatusLoading(true)
     try {
-      const response = await fetchWithAuth('/api/webui/system/status')
+      const data = await backendApi.get<BotStatus>('/api/webui/system/status')
       if (!isMountedRef.current) return
-      if (response.ok) {
-        const data = await response.json()
-        botStatusCache = { timestamp: Date.now(), data }
-        setBotStatus(data)
-      } else if (!botStatusCache) {
-        setBotStatus(null)
-      }
+      botStatusCache = { timestamp: Date.now(), data }
+      setBotStatus(data)
     } catch (error) {
       console.error('获取机器人状态失败:', error)
       if (isMountedRef.current && !botStatusCache) {
@@ -637,6 +692,14 @@ function IndexPageContent() {
     let cancelled = false
 
     const loadPluginShortcuts = async () => {
+      const selectedPluginIds = getSelectedPluginIds(quickShortcutIds)
+      const selectedPluginTabIds = getSelectedPluginTabIds(quickShortcutIds)
+      if (!quickShortcutDialogOpen && selectedPluginIds.size === 0) {
+        setPluginShortcuts([])
+        setIsPluginShortcutsLoading(false)
+        return
+      }
+
       setIsPluginShortcutsLoading(true)
       try {
         const installedResult = await getInstalledPlugins()
@@ -648,43 +711,39 @@ function IndexPageContent() {
           .filter((plugin) => plugin.disabled !== true && plugin.enabled !== false)
           .filter((plugin, index, all) => index === all.findIndex((item) => item.id === plugin.id))
 
-        const shortcuts = await Promise.all(
-          enabledPlugins.map(async (plugin: InstalledPlugin): Promise<QuickShortcutDefinition[]> => {
-            const pluginName = plugin.manifest.name || plugin.id
-            const baseShortcut: QuickShortcutDefinition = {
-              id: getPluginShortcutId(plugin.id),
-              category: 'plugin',
-              label: t('home.pluginShortcuts.baseLabel', { plugin: pluginName }),
-              description: t('home.pluginShortcuts.baseDescription', { plugin: pluginName }),
-              icon: Puzzle,
-              href: getPluginConfigHref(plugin.id),
-            }
+        const visiblePlugins = quickShortcutDialogOpen
+          ? enabledPlugins
+          : enabledPlugins.filter((plugin) => selectedPluginIds.has(plugin.id))
+        const baseShortcuts = visiblePlugins.map((plugin) => buildBasePluginShortcut(plugin, t))
+        if (!cancelled) {
+          setPluginShortcuts(baseShortcuts)
+        }
 
-            const schemaResult = await getPluginConfigSchema(plugin.id)
-            if (!schemaResult.success || !schemaResult.data) {
-              return [baseShortcut]
-            }
+        if (selectedPluginTabIds.size === 0) {
+          return
+        }
 
-            const schema = schemaResult.data as PluginConfigSchema
-            const tabs = schema.layout.type === 'tabs' ? schema.layout.tabs : []
-            const tabShortcuts = tabs.map((tab) => ({
-              id: getPluginShortcutId(plugin.id, tab.id),
-              category: 'plugin' as const,
-              label: `${pluginName} / ${tab.title || tab.id}`,
-              description: t('home.pluginShortcuts.tabDescription', {
-                plugin: pluginName,
-                tab: tab.title || tab.id,
-              }),
-              icon: Puzzle,
-              href: getPluginConfigHref(plugin.id, tab.id),
-            }))
+        const enabledPluginMap = new Map(enabledPlugins.map((plugin) => [plugin.id, plugin]))
+        const tabShortcuts = (
+          await Promise.all(
+            Array.from(selectedPluginTabIds.entries()).map(async ([pluginId, selectedTabIds]) => {
+              const plugin = enabledPluginMap.get(pluginId)
+              if (!plugin) {
+                return []
+              }
 
-            return [baseShortcut, ...tabShortcuts]
-          })
-        )
+              try {
+                return await loadPluginTabShortcuts(plugin, t, selectedTabIds)
+              } catch (error) {
+                console.warn(`加载插件 ${plugin.id} 已选配置页签快捷入口失败:`, error)
+                return []
+              }
+            })
+          )
+        ).flat()
 
         if (!cancelled) {
-          setPluginShortcuts(shortcuts.flat())
+          setPluginShortcuts([...baseShortcuts, ...tabShortcuts])
         }
       } catch (error) {
         console.error('加载插件快捷入口失败:', error)
@@ -700,7 +759,7 @@ function IndexPageContent() {
     return () => {
       cancelled = true
     }
-  }, [])
+  }, [quickShortcutDialogOpen, quickShortcutIds, t])
 
   const quickShortcutOptions = useMemo<QuickShortcutDefinition[]>(
     () => [
@@ -893,13 +952,12 @@ function IndexPageContent() {
       } else {
         setLoading(true)
       }
-      const response = await fetchWithAuth(`/api/webui/statistics/dashboard?hours=${timeRange}`)
+      const data = await backendApi.get<DashboardData>('/api/webui/statistics/dashboard', {
+        query: { hours: timeRange },
+      })
       if (!isMountedRef.current) return
-      if (response.ok) {
-        const data = await response.json()
-        dashboardDataCache.set(timeRange, { timestamp: Date.now(), data })
-        setDashboardData(data)
-      }
+      dashboardDataCache.set(timeRange, { timestamp: Date.now(), data })
+      setDashboardData(data)
       setLoading(false)
       setLoadingProgress(100)
     } catch (error) {
@@ -1174,7 +1232,10 @@ function IndexPageContent() {
       </div>
 
       {/* 机器人状态和快速操作 */}
-      <div className="grid gap-4 grid-cols-1 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,1.4fr)]">
+      <div
+        data-home-summary-cards="true"
+        className="grid items-stretch gap-4 grid-cols-1 lg:grid-cols-[minmax(14rem,0.8fr)_minmax(16rem,1fr)_minmax(0,1.6fr)]"
+      >
         {/* 机器人状态卡片 */}
         <Card className="lg:col-span-1">
           <CardHeader className="pb-3">
@@ -1187,27 +1248,23 @@ function IndexPageContent() {
             <div className="space-y-3">
               <div className="flex items-center justify-between gap-3">
                 <span className="text-sm text-muted-foreground">{t('home.versionCard.mainVersion')}</span>
-                <Badge variant="secondary" className="border border-primary/20 bg-primary/10 px-2 py-0.5 font-semibold text-primary">
+                <Badge
+                  variant="secondary"
+                  data-dashboard-version-value="true"
+                  className="border border-primary/20 bg-primary/10 px-2 py-0.5 font-semibold text-primary"
+                >
                   {botStatus?.version ? `v${botStatus.version}` : t('home.versionCard.unknown')}
                 </Badge>
               </div>
               <div className="flex items-center justify-between gap-3">
                 <span className="text-sm text-muted-foreground">{t('home.versionCard.webuiVersion')}</span>
-                <Badge variant="secondary" className="border border-primary/20 bg-primary/10 px-2 py-0.5 font-semibold text-primary">
+                <Badge
+                  variant="secondary"
+                  data-dashboard-version-value="true"
+                  className="border border-primary/20 bg-primary/10 px-2 py-0.5 font-semibold text-primary"
+                >
                   v{APP_VERSION}
                 </Badge>
-              </div>
-              <div className="hidden">
-                <a
-                  href={maibotTestRelease?.url || 'https://github.com/Mai-with-u/MaiBot/releases'}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1 transition-colors hover:text-muted-foreground"
-                >
-                  {t('home.versionCard.latestVersion')}{' '}
-                  {maibotTestRelease ? `v${maibotTestRelease.version}` : t('home.versionCard.githubReleases')}
-                  <ExternalLink className="h-3 w-3" />
-                </a>
               </div>
               <div className="space-y-1 border-t border-border/50 pt-2 text-xs text-muted-foreground/60">
                 <a
@@ -1222,19 +1279,6 @@ function IndexPageContent() {
                     <ExternalLink className="h-3 w-3" />
                   </span>
                 </a>
-                <a
-                  href={maibotTestRelease?.url || 'https://github.com/Mai-with-u/MaiBot/releases'}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="flex items-center justify-between gap-2 transition-colors hover:text-muted-foreground"
-                >
-                  <span>{t('home.versionCard.testLatest')}</span>
-                  <span className="inline-flex items-center gap-1">
-                    {maibotTestRelease ? `v${maibotTestRelease.version}` : t('home.versionCard.githubReleases')}
-                    <ExternalLink className="h-3 w-3" />
-                  </span>
-                </a>
-
               </div>
             </div>
           </CardContent>
@@ -1378,6 +1422,7 @@ function IndexPageContent() {
               size="icon"
               onClick={() => setQuickShortcutDialogOpen(true)}
               aria-label={t('home.quickActions.customize')}
+              className="h-8 w-8"
             >
               <Plus className="h-4 w-4" />
             </Button>

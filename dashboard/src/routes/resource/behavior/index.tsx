@@ -1,7 +1,6 @@
-import { memo, useEffect, useMemo, useState } from 'react'
-import type { ReactNode } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { PointerEvent, ReactNode } from 'react'
 import {
-  BrainCircuit,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -9,6 +8,7 @@ import {
   Loader2,
   RefreshCw,
   Search,
+  X,
 } from 'lucide-react'
 import ReactFlow, {
   Background,
@@ -28,6 +28,7 @@ import 'reactflow/dist/style.css'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
+import { DashboardTabBar, DashboardTabTrigger } from '@/components/ui/dashboard-tabs'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { ScrollArea } from '@/components/ui/scroll-area'
@@ -38,15 +39,18 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
-import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { Tabs, TabsContent } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
 import { useToast } from '@/hooks/use-toast'
 import {
   debugBehaviorRetrieval,
+  getBehaviorGraphData,
   getBehaviorPathDetail,
   listBehaviorChats,
   listBehaviorPaths,
+  type BehaviorGraphData,
   type BehaviorChatInfo,
+  type BehaviorClusterTag,
   type BehaviorPathDetail,
   type BehaviorPathItem,
   type BehaviorRetrievalDebugPayload,
@@ -55,11 +59,16 @@ import { cn } from '@/lib/utils'
 
 const PAGE_SIZE = 20
 
-type ActiveTab = 'paths' | 'debug' | 'graph'
+type ActiveTab = 'paths' | 'scene-network' | 'tag-network' | 'debug' | 'graph'
 
 interface BehaviorSceneGroup {
   key: string
   trigger: string
+  sceneClusterId: number | null
+  clusterName: string
+  clusterTags: BehaviorClusterTag[]
+  clusterSourceCount: number
+  clusterScore: number
   chatName: string
   paths: BehaviorPathItem[]
   latestUpdate: string | null
@@ -75,8 +84,84 @@ interface BehaviorFlowNodeData {
   detail: string
 }
 
+interface BehaviorNetworkNodeData {
+  label: string
+  detail: string
+  metric: string
+  tone: 'primary' | 'teal' | 'amber' | 'violet' | 'slate'
+}
+
 type BehaviorFlowNode = Node<BehaviorFlowNodeData>
 type BehaviorFlowEdge = Edge
+type BehaviorNetworkNode = Node<BehaviorNetworkNodeData>
+type BehaviorNetworkEdge = Edge
+
+interface CanvasNetworkNode {
+  id: string
+  x: number
+  y: number
+  vx: number
+  vy: number
+  fixed: boolean
+  radius: number
+  label: string
+  detail: string
+  metric: string
+  tone: BehaviorNetworkNodeData['tone']
+}
+
+interface CanvasTransform {
+  x: number
+  y: number
+  zoom: number
+}
+
+interface CanvasNetworkSettings {
+  showLabels: boolean
+  paused: boolean
+  search: string
+  minWeightValue: number
+  nodeLimit: number
+  onlyConnected: boolean
+}
+
+type CanvasNetworkKind = 'scene' | 'tag'
+
+type BehaviorPathSortBy =
+  | 'activation_count'
+  | 'count'
+  | 'failure_count'
+  | 'last_active_time'
+  | 'last_feedback_time'
+  | 'scene_cluster_score'
+  | 'scene_cluster_source_count'
+  | 'score'
+  | 'success_count'
+  | 'update_time'
+
+type SortOrder = 'asc' | 'desc'
+
+const DEFAULT_CANVAS_NETWORK_SETTINGS: CanvasNetworkSettings = {
+  showLabels: true,
+  paused: false,
+  search: '',
+  minWeightValue: 0,
+  nodeLimit: 0,
+  onlyConnected: true,
+}
+
+const PATH_SORT_LABELS: Record<BehaviorPathSortBy, string> = {
+  activation_count: '使用次数',
+  count: '学习次数',
+  failure_count: '负向反馈',
+  last_active_time: '最近使用',
+  last_feedback_time: '最近反馈',
+  scene_cluster_score: '场景簇分',
+  scene_cluster_source_count: '场景样本',
+  score: '路径分数',
+  success_count: '正向反馈',
+  update_time: '最近更新',
+}
 
 const BehaviorGraphNode = memo(({ data }: NodeProps<BehaviorFlowNodeData>) => {
   const styleByKind: Record<string, string> = {
@@ -102,8 +187,34 @@ const BehaviorGraphNode = memo(({ data }: NodeProps<BehaviorFlowNodeData>) => {
 
 BehaviorGraphNode.displayName = 'BehaviorGraphNode'
 
+const BehaviorNetworkNodeView = memo(({ data }: NodeProps<BehaviorNetworkNodeData>) => {
+  const toneClassName: Record<BehaviorNetworkNodeData['tone'], string> = {
+    amber: 'border-amber-500/40 bg-amber-500 text-white shadow-amber-500/15',
+    primary: 'border-primary/40 bg-primary text-primary-foreground shadow-primary/15',
+    slate: 'border-slate-400/45 bg-slate-600 text-white shadow-slate-500/10',
+    teal: 'border-teal-500/40 bg-teal-600 text-white shadow-teal-500/15',
+    violet: 'border-violet-500/40 bg-violet-600 text-white shadow-violet-500/15',
+  }
+  return (
+    <div
+      className={cn(
+        'behavior-network-node-drag-handle group flex h-14 w-14 cursor-grab items-center justify-center rounded-full border text-center text-[10px] font-semibold shadow-lg transition active:cursor-grabbing hover:z-10 hover:scale-105 hover:ring-2 hover:ring-primary/30',
+        toneClassName[data.tone]
+      )}
+      title={`${data.detail}\n${data.metric}`}
+    >
+      <Handle className="opacity-0" type="target" position={Position.Left} />
+      <span className="line-clamp-2 px-1 opacity-0 transition group-hover:opacity-100">{data.label}</span>
+      <Handle className="opacity-0" type="source" position={Position.Right} />
+    </div>
+  )
+})
+
+BehaviorNetworkNodeView.displayName = 'BehaviorNetworkNodeView'
+
 const behaviorNodeTypes: NodeTypes = {
   behavior: BehaviorGraphNode,
+  behaviorNetwork: BehaviorNetworkNodeView,
 }
 
 function formatTime(value: string | null): string {
@@ -132,26 +243,212 @@ function shortText(value: string, maxLength = 72): string {
   return `${value.slice(0, maxLength)}...`
 }
 
-function parseSceneStart(value: string): {
-  summary: string
-  intent: string
-  phase: string
-  domains: string
-  needs: string
-  raw: string
-} {
-  const parts = value
-    .split(/[;；]/)
-    .map((item) => item.trim())
-    .filter(Boolean)
-  return {
-    summary: parts[0] ?? value,
-    intent: parts[1] ?? '',
-    phase: parts[2] ?? '',
-    domains: parts[3] ?? '',
-    needs: parts[4] ?? '',
-    raw: value,
+function formatProbability(value: number): string {
+  if (!Number.isFinite(value)) return '0%'
+  return `${Math.round(value * 100)}%`
+}
+
+function behaviorPathTypeLabel(path: Pick<BehaviorPathItem, 'actor_type' | 'learning_type'>): string {
+  if (path.actor_type === 'maibot_self' && path.learning_type === 'self_reflection') return '自身反馈'
+  if (path.actor_type === 'group_collective') return '群体观察'
+  if (path.actor_type === 'other_user') return '他人观察'
+  return '未知来源'
+}
+
+function isSelfReflectionPath(path: Pick<BehaviorPathItem, 'actor_type' | 'learning_type'>): boolean {
+  return path.actor_type === 'maibot_self' && path.learning_type === 'self_reflection'
+}
+
+function topClusterTags(tags: BehaviorClusterTag[], maxCount = 6): BehaviorClusterTag[] {
+  return tags
+    .slice()
+    .sort((left, right) => right.probability - left.probability)
+    .slice(0, maxCount)
+}
+
+function tagDisplayText(tag: BehaviorClusterTag): string {
+  const display = tag.display?.trim()
+  if (display) return display
+  return tag.tag
+}
+
+function isInternalTagRef(value: string): boolean {
+  return /^(domain|need|attitude|scene):[a-z]+_[0-9a-f]{16,}$/i.test(value.trim())
+}
+
+function clusterTitle(name: string, tags: BehaviorClusterTag[]): string {
+  const tagNames = topClusterTags(tags, 3)
+    .map(tagDisplayText)
+    .filter((value) => value && !isInternalTagRef(value))
+  if (tagNames.length > 0) return tagNames.join(' · ')
+  return name || '未命名场景簇'
+}
+
+function sceneGroupSortValue(group: BehaviorSceneGroup, sortBy: BehaviorPathSortBy): number | string {
+  if (sortBy === 'activation_count') return group.activationCount
+  if (sortBy === 'failure_count') return group.failureCount
+  if (sortBy === 'scene_cluster_score') return group.clusterScore
+  if (sortBy === 'scene_cluster_source_count') return group.clusterSourceCount
+  if (sortBy === 'score') return group.bestScore
+  if (sortBy === 'success_count') return group.successCount
+  if (sortBy === 'count') return group.paths.reduce((sum, path) => sum + path.count, 0)
+  if (sortBy === 'last_active_time') return group.paths.reduce((latest, path) => (
+    path.last_active_time && path.last_active_time > latest ? path.last_active_time : latest
+  ), '')
+  if (sortBy === 'last_feedback_time') return group.paths.reduce((latest, path) => (
+    path.last_feedback_time && path.last_feedback_time > latest ? path.last_feedback_time : latest
+  ), '')
+  return group.latestUpdate ?? ''
+}
+
+function compareSceneGroups(
+  left: BehaviorSceneGroup,
+  right: BehaviorSceneGroup,
+  sortBy: BehaviorPathSortBy,
+  sortOrder: SortOrder
+): number {
+  const leftValue = sceneGroupSortValue(left, sortBy)
+  const rightValue = sceneGroupSortValue(right, sortBy)
+  const direction = sortOrder === 'asc' ? 1 : -1
+  if (typeof leftValue === 'number' && typeof rightValue === 'number') {
+    return (leftValue - rightValue) * direction
   }
+  return String(leftValue).localeCompare(String(rightValue)) * direction
+}
+
+function stableHash(value: string): number {
+  return Array.from(value).reduce((hash, char) => (hash * 33 + char.charCodeAt(0)) % 1000003, 5381)
+}
+
+function clampNumber(value: number, min: number, max: number): number {
+  return Math.min(Math.max(value, min), max)
+}
+
+function networkNodeTone(kind: string): BehaviorNetworkNodeData['tone'] {
+  if (kind === 'need') return 'amber'
+  if (kind === 'attitude') return 'teal'
+  if (kind === 'domain') return 'primary'
+  if (kind === 'scene') return 'violet'
+  return 'slate'
+}
+
+function networkCirclePosition(index: number, count: number, weight: number): { x: number; y: number } {
+  const ring = Math.floor(Math.sqrt(index))
+  const angle = (index / Math.max(count, 1)) * Math.PI * 2 + ring * 0.48
+  const radius = 130 + ring * 64 + Math.max(0, 90 - weight * 8)
+  return {
+    x: 920 + Math.cos(angle) * radius,
+    y: 500 + Math.sin(angle) * radius,
+  }
+}
+
+function buildSceneNetworkGraph(data: BehaviorGraphData | null): {
+  nodes: BehaviorNetworkNode[]
+  edges: BehaviorNetworkEdge[]
+  nodeById: Map<string, BehaviorGraphData['scene_cluster_network']['nodes'][number]>
+} {
+  const sourceNodes = data?.scene_cluster_network?.nodes ?? []
+  const sourceEdges = data?.scene_cluster_network?.edges ?? []
+  const sortedNodes = sourceNodes.slice().sort((left, right) => right.path_count - left.path_count || right.source_count - left.source_count)
+  const nodeById = new Map<string, BehaviorGraphData['scene_cluster_network']['nodes'][number]>()
+  const nodes: BehaviorNetworkNode[] = sortedNodes.map((node, index) => {
+    const nodeId = `scene:${node.id}`
+    const position = networkCirclePosition(index, sortedNodes.length, node.path_count + node.source_count * 0.2)
+    nodeById.set(nodeId, node)
+    return {
+      id: nodeId,
+      type: 'behaviorNetwork',
+      draggable: true,
+      dragHandle: '.behavior-network-node-drag-handle',
+      selectable: true,
+      position,
+      data: {
+        label: shortText(node.short_label || node.label, 16),
+        detail: node.label,
+        metric: `${node.path_count} 路径 · ${node.source_count} 样本`,
+        tone: 'violet',
+      },
+    }
+  })
+  const visibleNodeIds = new Set(nodes.map((node) => node.id))
+  const edges: BehaviorNetworkEdge[] = sourceEdges
+    .filter((edge) => visibleNodeIds.has(`scene:${edge.source}`) && visibleNodeIds.has(`scene:${edge.target}`))
+    .slice(0, 900)
+    .map((edge) => ({
+      id: `scene-edge:${edge.source}:${edge.target}`,
+      source: `scene:${edge.source}`,
+      target: `scene:${edge.target}`,
+      type: 'straight',
+      interactionWidth: 16,
+      style: {
+        stroke: 'hsl(var(--muted-foreground))',
+        strokeWidth: Math.max(0.8, Math.min(5, edge.weight * 5)),
+        opacity: Math.max(0.12, Math.min(0.5, edge.weight)),
+      },
+      data: edge,
+    }))
+  return { nodes, edges, nodeById }
+}
+
+function buildTagNetworkGraph(data: BehaviorGraphData | null): {
+  nodes: BehaviorNetworkNode[]
+  edges: BehaviorNetworkEdge[]
+  nodeById: Map<string, BehaviorGraphData['tag_network']['nodes'][number]>
+} {
+  const sourceNodes = data?.tag_network?.nodes ?? []
+  const sourceEdges = data?.tag_network?.edges ?? []
+  const connectedIds = new Set(sourceEdges.flatMap((edge) => [edge.source, edge.target]))
+  const sortedNodes = sourceNodes
+    .filter((node) => connectedIds.has(node.id))
+    .sort((left, right) => right.scene_count - left.scene_count || right.source_count - left.source_count)
+    .slice(0, 360)
+  const nodeById = new Map<string, BehaviorGraphData['tag_network']['nodes'][number]>()
+  const nodes: BehaviorNetworkNode[] = sortedNodes.map((node, index) => {
+    const nodeId = `tag:${node.id}`
+    const position = networkCirclePosition(index, sortedNodes.length, node.scene_count + node.source_count * 0.05)
+    nodeById.set(nodeId, node)
+    return {
+      id: nodeId,
+      type: 'behaviorNetwork',
+      draggable: true,
+      dragHandle: '.behavior-network-node-drag-handle',
+      selectable: true,
+      position,
+      data: {
+        label: shortText(node.label, 16),
+        detail: `${node.label}\n${node.id}`,
+        metric: `${node.scene_count} 场景簇 · ${node.source_count} 成员样本`,
+        tone: networkNodeTone(node.kind),
+      },
+    }
+  })
+  const visibleNodeIds = new Set(nodes.map((node) => node.id))
+  const edges: BehaviorNetworkEdge[] = sourceEdges
+    .filter((edge) => visibleNodeIds.has(`tag:${edge.source}`) && visibleNodeIds.has(`tag:${edge.target}`))
+    .slice(0, 1200)
+    .map((edge) => ({
+      id: `tag-edge:${edge.source}:${edge.target}`,
+      source: `tag:${edge.source}`,
+      target: `tag:${edge.target}`,
+      type: 'straight',
+      interactionWidth: 16,
+      style: {
+        stroke: 'hsl(var(--muted-foreground))',
+        strokeWidth: Math.max(0.7, Math.min(5, Math.sqrt(edge.weight) * 1.5)),
+        opacity: Math.max(0.1, Math.min(0.42, edge.weight * 0.8)),
+      },
+      data: edge,
+    }))
+  return { nodes, edges, nodeById }
+}
+
+function edgeWeight(edge: BehaviorNetworkEdge): number {
+  const data = edge.data
+  if (data && typeof data === 'object' && 'weight' in data) {
+    const weight = Number(data.weight)
+    return Number.isFinite(weight) && weight > 0 ? weight : 1
+  }
+  return 1
 }
 
 export function BehaviorLearningPage() {
@@ -161,25 +458,26 @@ export function BehaviorLearningPage() {
   const [selectedSessionId, setSelectedSessionId] = useState('all')
   const [search, setSearch] = useState('')
   const [enabledFilter, setEnabledFilter] = useState('all')
+  const [learningTypeFilter, setLearningTypeFilter] = useState('all')
+  const [sortBy, setSortBy] = useState<BehaviorPathSortBy>('update_time')
+  const [sortOrder, setSortOrder] = useState<SortOrder>('desc')
   const [paths, setPaths] = useState<BehaviorPathItem[]>([])
+  const [graphData, setGraphData] = useState<BehaviorGraphData | null>(null)
   const [openSceneGroups, setOpenSceneGroups] = useState<Set<string>>(new Set())
   const [total, setTotal] = useState(0)
   const [page, setPage] = useState(1)
   const [loading, setLoading] = useState(false)
+  const [graphLoading, setGraphLoading] = useState(false)
   const [selectedPathId, setSelectedPathId] = useState<number | null>(null)
   const [detail, setDetail] = useState<BehaviorPathDetail | null>(null)
   const [detailLoading, setDetailLoading] = useState(false)
   const [debugLoading, setDebugLoading] = useState(false)
   const [debugResult, setDebugResult] = useState<BehaviorRetrievalDebugPayload | null>(null)
   const [debugForm, setDebugForm] = useState({
-    summary: '',
-    userIntent: '',
-    conversationPhase: '',
+    sceneText: '',
     domainTags: '',
     behaviorNeeds: '',
-    riskFlags: '',
-    avoidBehaviors: '',
-    retrievalQuery: '',
+    otherTraits: '',
   })
 
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE))
@@ -191,12 +489,18 @@ export function BehaviorLearningPage() {
   const sceneGroups = useMemo(() => {
     const groups = new Map<string, BehaviorSceneGroup>()
     paths.forEach((path) => {
-      const key = `${path.session_id || '__global__'}::${path.trigger}`
+      const clusterKey = path.scene_cluster_id ?? (path.scene_cluster_name || path.trigger)
+      const key = `${path.session_id || '__global__'}::cluster:${clusterKey}`
       const existing = groups.get(key)
       if (!existing) {
         groups.set(key, {
           key,
           trigger: path.trigger,
+          sceneClusterId: path.scene_cluster_id,
+          clusterName: path.scene_cluster_name || path.trigger,
+          clusterTags: path.scene_cluster_tags,
+          clusterSourceCount: path.scene_cluster_source_count,
+          clusterScore: path.scene_cluster_score,
           chatName: path.chat_name,
           paths: [path],
           latestUpdate: path.update_time,
@@ -216,12 +520,10 @@ export function BehaviorLearningPage() {
         existing.latestUpdate = path.update_time
       }
     })
-    return Array.from(groups.values()).sort((left, right) => {
-      const leftTime = left.latestUpdate ?? ''
-      const rightTime = right.latestUpdate ?? ''
-      return rightTime.localeCompare(leftTime)
-    })
-  }, [paths])
+    const sortedGroups = Array.from(groups.values())
+    sortedGroups.sort((left, right) => compareSceneGroups(left, right, sortBy, sortOrder))
+    return sortedGroups
+  }, [paths, sortBy, sortOrder])
 
   const loadChats = async () => {
     try {
@@ -236,20 +538,24 @@ export function BehaviorLearningPage() {
     }
   }
 
-  const loadPaths = async () => {
+  const loadPaths = async (targetPage = page) => {
     try {
       setLoading(true)
       const result = await listBehaviorPaths({
         session_id: selectedSessionId,
         search,
         enabled: enabledFilter,
-        page,
+        learning_type: learningTypeFilter,
+        sort_by: sortBy,
+        sort_order: sortOrder,
+        page: targetPage,
         page_size: PAGE_SIZE,
       })
-      setPaths(result.data)
-      setTotal(result.total)
-      if (!selectedPathId && result.data.length > 0) {
-        setSelectedPathId(result.data[0].id)
+      const pathData = result.data
+      setPaths(pathData)
+      setTotal(result.total ?? pathData.length)
+      if (!selectedPathId && pathData.length > 0) {
+        setSelectedPathId(pathData[0].id)
       }
     } catch (error) {
       toast({
@@ -259,6 +565,24 @@ export function BehaviorLearningPage() {
       })
     } finally {
       setLoading(false)
+    }
+  }
+
+  const loadGraphData = async () => {
+    setGraphLoading(true)
+    try {
+      const result = await getBehaviorGraphData({
+        session_id: selectedSessionId === 'all' ? undefined : selectedSessionId,
+      })
+      if (result.success) setGraphData(result.data ?? null)
+    } catch (error) {
+      toast({
+        title: '加载行为图谱失败',
+        description: error instanceof Error ? error.message : '无法读取行为学习图谱数据',
+        variant: 'destructive',
+      })
+    } finally {
+      setGraphLoading(false)
     }
   }
 
@@ -284,14 +608,11 @@ export function BehaviorLearningPage() {
       const result = await debugBehaviorRetrieval({
         session_id: selectedSessionId === 'all' || selectedSessionId === '__global__' ? undefined : selectedSessionId,
         include_global: selectedSessionId === 'all',
-        summary: debugForm.summary,
-        user_intent: debugForm.userIntent,
-        conversation_phase: debugForm.conversationPhase,
-        domain_tags: splitTags(debugForm.domainTags),
-        behavior_needs: splitTags(debugForm.behaviorNeeds),
-        risk_flags: splitTags(debugForm.riskFlags),
-        avoid_behaviors: splitTags(debugForm.avoidBehaviors),
-        retrieval_query: debugForm.retrievalQuery,
+        retrieval_mode: 'tag_cluster_spread_1',
+        scene_text: debugForm.sceneText,
+        tag_clusters: splitTags(debugForm.domainTags).map((tag) => ({ tag_name: tag, tag_aliases: [] })),
+        need: { tag_name: splitTags(debugForm.behaviorNeeds)[0] ?? '', tag_aliases: [] },
+        other_traits: splitTags(debugForm.otherTraits).map((tag) => ({ tag_name: tag, tag_aliases: [] })),
         max_count: 20,
       })
       setDebugResult(result.data)
@@ -312,7 +633,13 @@ export function BehaviorLearningPage() {
 
   useEffect(() => {
     loadPaths()
-  }, [selectedSessionId, enabledFilter, page])
+  }, [selectedSessionId, enabledFilter, learningTypeFilter, sortBy, sortOrder, page])
+
+  useEffect(() => {
+    if (activeTab === 'scene-network' || activeTab === 'tag-network') {
+      loadGraphData()
+    }
+  }, [activeTab, selectedSessionId])
 
   useEffect(() => {
     if (selectedPathId !== null) {
@@ -322,7 +649,7 @@ export function BehaviorLearningPage() {
 
   const applySearch = () => {
     setPage(1)
-    loadPaths()
+    loadPaths(1)
   }
   const toggleSceneGroup = (groupKey: string) => {
     setOpenSceneGroups((current) => {
@@ -340,13 +667,7 @@ export function BehaviorLearningPage() {
     <div className="mx-auto flex h-full w-full max-w-7xl flex-col gap-4 p-4 sm:p-6">
       <div className="flex flex-col gap-3 md:flex-row md:items-end md:justify-between">
         <div>
-          <div className="flex items-center gap-2">
-            <BrainCircuit className="h-5 w-5 text-primary" />
-            <h1 className="text-2xl font-semibold tracking-normal">行为学习</h1>
-          </div>
-          <p className="mt-1 text-sm text-muted-foreground">
-            浏览场景、行为、结果之间的经验路径和检索命中情况
-          </p>
+          <h1 className="text-2xl font-semibold tracking-normal">行为学习</h1>
         </div>
         <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
           <Select
@@ -363,12 +684,12 @@ export function BehaviorLearningPage() {
               <SelectItem value="all">全部聊天流</SelectItem>
               {chats.map((chat) => (
                 <SelectItem key={chat.session_id || '__global__'} value={chat.session_id || '__global__'}>
-                  {chat.display_name}
+                  {chat.display_name} · {chat.cluster_count} 簇
                 </SelectItem>
               ))}
             </SelectContent>
           </Select>
-          <Button variant="outline" onClick={() => { loadChats(); loadPaths() }}>
+          <Button variant="outline" onClick={() => { loadChats(); loadPaths(); loadGraphData() }}>
             <RefreshCw className="mr-2 h-4 w-4" />
             刷新
           </Button>
@@ -376,26 +697,28 @@ export function BehaviorLearningPage() {
       </div>
 
       <Tabs value={activeTab} onValueChange={(value) => setActiveTab(value as ActiveTab)} className="min-h-0 flex-1">
-        <TabsList className="grid w-full max-w-xl grid-cols-3">
-          <TabsTrigger value="paths">经验路径</TabsTrigger>
-          <TabsTrigger value="debug">检索调试</TabsTrigger>
-          <TabsTrigger value="graph">局部图谱</TabsTrigger>
-        </TabsList>
+        <DashboardTabBar variant="grid" className="max-w-5xl grid-cols-2 sm:grid-cols-3 lg:grid-cols-5">
+          <DashboardTabTrigger value="paths">经验路径</DashboardTabTrigger>
+          <DashboardTabTrigger value="scene-network">场景簇图谱</DashboardTabTrigger>
+          <DashboardTabTrigger value="tag-network">Tag簇网络</DashboardTabTrigger>
+          <DashboardTabTrigger value="debug">检索调试</DashboardTabTrigger>
+          <DashboardTabTrigger value="graph">局部图谱</DashboardTabTrigger>
+        </DashboardTabBar>
 
         <TabsContent value="paths" className="mt-4 min-h-0 space-y-4">
-          <div className="flex flex-col gap-2 rounded-lg border bg-background p-3 sm:flex-row sm:items-center">
-            <div className="relative flex-1">
+          <div className="grid min-w-0 gap-2 rounded-lg border bg-background p-3 md:grid-cols-[minmax(9rem,1fr)_repeat(4,minmax(6.75rem,8rem))_auto] md:items-center">
+            <div className="relative min-w-0">
               <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
               <Input
                 value={search}
                 onChange={(event) => setSearch(event.target.value)}
                 onKeyDown={(event) => { if (event.key === 'Enter') applySearch() }}
-                placeholder="搜索场景、行为、结果"
-                className="pl-9"
+                placeholder="搜索场景簇 tag、行为、结果"
+                className="min-w-0 pl-9"
               />
             </div>
             <Select value={enabledFilter} onValueChange={(value) => { setEnabledFilter(value); setPage(1) }}>
-              <SelectTrigger className="w-full sm:w-36">
+              <SelectTrigger className="min-w-0">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -404,12 +727,41 @@ export function BehaviorLearningPage() {
                 <SelectItem value="false">已停用</SelectItem>
               </SelectContent>
             </Select>
+            <Select value={learningTypeFilter} onValueChange={(value) => { setLearningTypeFilter(value); setPage(1) }}>
+              <SelectTrigger className="min-w-0">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">全部类型</SelectItem>
+                <SelectItem value="observed_behavior">观察学习</SelectItem>
+                <SelectItem value="self_reflection">自身反馈</SelectItem>
+              </SelectContent>
+            </Select>
+            <Select value={sortBy} onValueChange={(value) => { setSortBy(value as BehaviorPathSortBy); setPage(1) }}>
+              <SelectTrigger className="min-w-0">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {(Object.entries(PATH_SORT_LABELS) as Array<[BehaviorPathSortBy, string]>).map(([value, label]) => (
+                  <SelectItem key={value} value={value}>{label}</SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <Select value={sortOrder} onValueChange={(value) => { setSortOrder(value as SortOrder); setPage(1) }}>
+              <SelectTrigger className="min-w-0">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="desc">降序</SelectItem>
+                <SelectItem value="asc">升序</SelectItem>
+              </SelectContent>
+            </Select>
             <Button onClick={applySearch}>搜索</Button>
           </div>
 
           <div className="overflow-hidden rounded-lg border bg-background">
             <div className="flex items-center justify-between border-b px-4 py-3 text-sm text-muted-foreground">
-              <span>{selectedChatName} · {total} 条经验路径</span>
+              <span>{selectedChatName} · {sceneGroups.length} 个场景簇 · {total} 条经验路径</span>
               {loading && <Loader2 className="h-4 w-4 animate-spin" />}
             </div>
             <ScrollArea className="h-[560px]">
@@ -452,17 +804,32 @@ export function BehaviorLearningPage() {
           </div>
         </TabsContent>
 
+        <TabsContent value="scene-network" className="mt-4">
+          <BehaviorSceneNetworkView
+            graphData={graphData}
+            loading={graphLoading}
+            selectedChatName={selectedChatName}
+          />
+        </TabsContent>
+
+        <TabsContent value="tag-network" className="mt-4">
+          <BehaviorTagNetworkView
+            graphData={graphData}
+            loading={graphLoading}
+            selectedChatName={selectedChatName}
+          />
+        </TabsContent>
+
         <TabsContent value="debug" className="mt-4 grid gap-4 xl:grid-cols-[420px_minmax(0,1fr)]">
           <div className="space-y-3 rounded-lg border bg-background p-4">
             <h2 className="text-base font-semibold">输入场景画像</h2>
-            <Field label="场景摘要">
-              <Textarea value={debugForm.summary} onChange={(event) => setDebugForm({ ...debugForm, summary: event.target.value })} />
-            </Field>
-            <Field label="用户意图">
-              <Input value={debugForm.userIntent} onChange={(event) => setDebugForm({ ...debugForm, userIntent: event.target.value })} />
-            </Field>
-            <Field label="对话阶段">
-              <Input value={debugForm.conversationPhase} onChange={(event) => setDebugForm({ ...debugForm, conversationPhase: event.target.value })} />
+            <Field label="用一句话描述聊天场景">
+              <Textarea
+                value={debugForm.sceneText}
+                onChange={(event) => setDebugForm({ ...debugForm, sceneText: event.target.value })}
+                placeholder="例如：群里有人焦虑地追问插件启动失败，其他人正在帮他排查配置。"
+                className="min-h-20"
+              />
             </Field>
             <Field label="领域标签">
               <Input value={debugForm.domainTags} onChange={(event) => setDebugForm({ ...debugForm, domainTags: event.target.value })} placeholder="用逗号分隔" />
@@ -470,8 +837,8 @@ export function BehaviorLearningPage() {
             <Field label="行为需求">
               <Input value={debugForm.behaviorNeeds} onChange={(event) => setDebugForm({ ...debugForm, behaviorNeeds: event.target.value })} placeholder="用逗号分隔" />
             </Field>
-            <Field label="检索查询">
-              <Textarea value={debugForm.retrievalQuery} onChange={(event) => setDebugForm({ ...debugForm, retrievalQuery: event.target.value })} />
+            <Field label="他人特点/态度">
+              <Input value={debugForm.otherTraits} onChange={(event) => setDebugForm({ ...debugForm, otherTraits: event.target.value })} placeholder="用逗号分隔" />
             </Field>
             <Button className="w-full" onClick={runDebug} disabled={debugLoading}>
               {debugLoading ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <GitBranch className="mr-2 h-4 w-4" />}
@@ -489,6 +856,795 @@ export function BehaviorLearningPage() {
   )
 }
 
+function BehaviorSceneNetworkView({
+  graphData,
+  loading,
+  selectedChatName,
+}: {
+  graphData: BehaviorGraphData | null
+  loading: boolean
+  selectedChatName: string
+}) {
+  const { nodes, edges, nodeById } = useMemo(() => buildSceneNetworkGraph(graphData), [graphData])
+  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null)
+  const selectedNode = selectedNodeId ? nodeById.get(selectedNodeId) ?? null : null
+  return (
+    <NetworkShell
+      title="场景簇图谱"
+      description={`${selectedChatName} · 节点表示场景簇，连线表示 tag 概率分布重叠`}
+      loading={loading}
+      empty={!loading && nodes.length === 0}
+      nodes={nodes}
+      edges={edges}
+      networkKind="scene"
+      onNodeSelect={setSelectedNodeId}
+      selectedNodeId={selectedNodeId}
+      detail={selectedNode ? <SceneNetworkDetail node={selectedNode} /> : null}
+    />
+  )
+}
+
+function BehaviorTagNetworkView({
+  graphData,
+  loading,
+  selectedChatName,
+}: {
+  graphData: BehaviorGraphData | null
+  loading: boolean
+  selectedChatName: string
+}) {
+  const { nodes, edges, nodeById } = useMemo(() => buildTagNetworkGraph(graphData), [graphData])
+  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null)
+  const selectedNode = selectedNodeId ? nodeById.get(selectedNodeId) ?? null : null
+  return (
+    <NetworkShell
+      title="Tag簇分布网络"
+      description={`${selectedChatName} · 节点表示 tag 簇，连线表示共同出现在同一场景簇分布`}
+      loading={loading}
+      empty={!loading && nodes.length === 0}
+      nodes={nodes}
+      edges={edges}
+      networkKind="tag"
+      onNodeSelect={setSelectedNodeId}
+      selectedNodeId={selectedNodeId}
+      detail={selectedNode ? <TagNetworkDetail node={selectedNode} /> : null}
+    />
+  )
+}
+
+function canvasToneColor(tone: BehaviorNetworkNodeData['tone']): string {
+  if (tone === 'amber') return '#f59e0b'
+  if (tone === 'teal') return '#0d9488'
+  if (tone === 'primary') return '#2563eb'
+  if (tone === 'violet') return '#7c3aed'
+  return '#475569'
+}
+
+function canvasNodeWeight(node: BehaviorNetworkNode): number {
+  const numbers = node.data.metric.match(/\d+/g)?.map(Number).filter(Number.isFinite) ?? []
+  return Math.max(1, ...numbers)
+}
+
+function buildCanvasNetworkNode(
+  node: BehaviorNetworkNode,
+  index: number,
+  count: number,
+  networkKind: CanvasNetworkKind
+): CanvasNetworkNode {
+  const angle = networkKind === 'scene'
+    ? index / Math.max(count, 1) * Math.PI * 2
+    : index * 2.399963229728653
+  const layoutRadius = networkKind === 'scene'
+    ? 420 + ((stableHash(`${node.id}:ring`) % 1000) / 1000 - 0.5) * 80
+    : 360 + Math.floor(Math.sqrt(index)) * 52
+  const weight = canvasNodeWeight(node)
+  const nodeRadius = networkKind === 'scene'
+    ? clampNumber(6 + Math.sqrt(weight) * 1.2, 6, 26)
+    : clampNumber(5 + Math.sqrt(weight) * 0.45, 5, 24)
+  return {
+    id: node.id,
+    x: Math.cos(angle) * layoutRadius + ((stableHash(node.id) % 1000) / 1000 - 0.5) * 60,
+    y: Math.sin(angle) * layoutRadius + ((stableHash(`${node.id}:y`) % 1000) / 1000 - 0.5) * 60,
+    vx: 0,
+    vy: 0,
+    fixed: false,
+    radius: nodeRadius,
+    label: node.data.label,
+    detail: node.data.detail,
+    metric: node.data.metric,
+    tone: node.data.tone,
+  }
+}
+
+function fitCanvasNetwork(nodes: CanvasNetworkNode[], width: number, height: number): CanvasTransform {
+  if (nodes.length === 0 || width <= 0 || height <= 0) return { x: 0, y: 0, zoom: 1 }
+  const bounds = nodes.reduce(
+    (result, node) => ({
+      minX: Math.min(result.minX, node.x),
+      minY: Math.min(result.minY, node.y),
+      maxX: Math.max(result.maxX, node.x),
+      maxY: Math.max(result.maxY, node.y),
+    }),
+    { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity }
+  )
+  const graphWidth = Math.max(bounds.maxX - bounds.minX, 1)
+  const graphHeight = Math.max(bounds.maxY - bounds.minY, 1)
+  const zoom = clampNumber(Math.min(width / (graphWidth + 180), height / (graphHeight + 180)), 0.08, 2.2)
+  return {
+    x: width / 2 - ((bounds.minX + bounds.maxX) / 2) * zoom,
+    y: height / 2 - ((bounds.minY + bounds.maxY) / 2) * zoom,
+    zoom,
+  }
+}
+
+function BehaviorNetworkCanvas({
+  nodes,
+  edges,
+  networkKind,
+  settings,
+  layoutVersion,
+  selectedNodeId,
+  onNodeSelect,
+}: {
+  nodes: BehaviorNetworkNode[]
+  edges: BehaviorNetworkEdge[]
+  networkKind: CanvasNetworkKind
+  settings: CanvasNetworkSettings
+  layoutVersion: number
+  selectedNodeId: string | null
+  onNodeSelect: (nodeId: string | null) => void
+}) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null)
+  const containerRef = useRef<HTMLDivElement | null>(null)
+  const nodesRef = useRef<CanvasNetworkNode[]>([])
+  const edgeRef = useRef<Array<{ source: string; target: string; weight: number }>>([])
+  const transformRef = useRef<CanvasTransform>({ x: 0, y: 0, zoom: 1 })
+  const selectedNodeIdRef = useRef<string | null>(selectedNodeId)
+  const settingsRef = useRef(settings)
+  const maxWeightRef = useRef(1)
+  const heatRef = useRef(0.9)
+  const pointerRef = useRef<{
+    mode: 'node' | 'pan' | null
+    nodeId: string | null
+    lastX: number
+    lastY: number
+  }>({ mode: null, nodeId: null, lastX: 0, lastY: 0 })
+  const layoutVersionRef = useRef(layoutVersion)
+
+  useEffect(() => {
+    selectedNodeIdRef.current = selectedNodeId
+  }, [selectedNodeId])
+
+  useEffect(() => {
+    settingsRef.current = settings
+    heatRef.current = Math.max(heatRef.current, 0.55)
+  }, [settings])
+
+  useEffect(() => {
+    const shouldResetLayout = layoutVersionRef.current !== layoutVersion
+    layoutVersionRef.current = layoutVersion
+    const previous = shouldResetLayout ? new Map<string, CanvasNetworkNode>() : new Map(nodesRef.current.map((node) => [node.id, node]))
+    nodesRef.current = nodes.map((node, index) => {
+      const existing = previous.get(node.id)
+      if (!existing) return buildCanvasNetworkNode(node, index, nodes.length, networkKind)
+      const nextNode = buildCanvasNetworkNode(node, index, nodes.length, networkKind)
+      return {
+        ...nextNode,
+        x: existing.x,
+        y: existing.y,
+        vx: existing.vx,
+        vy: existing.vy,
+        fixed: existing.fixed,
+        radius: nextNode.radius,
+      }
+    })
+    edgeRef.current = edges.map((edge) => ({
+      source: edge.source,
+      target: edge.target,
+      weight: edgeWeight(edge),
+    }))
+    maxWeightRef.current = Math.max(1, ...edgeRef.current.map((edge) => edge.weight))
+    const canvas = canvasRef.current
+    if (canvas) {
+      transformRef.current = fitCanvasNetwork(nodesRef.current, canvas.clientWidth, canvas.clientHeight)
+    }
+    heatRef.current = 0.9
+  }, [edges, layoutVersion, networkKind, nodes, settings])
+
+  useEffect(() => {
+    const canvas = canvasRef.current
+    if (!canvas) return
+    const resize = () => {
+      const width = canvas.clientWidth
+      const height = canvas.clientHeight
+      const ratio = window.devicePixelRatio || 1
+      canvas.width = Math.max(1, Math.floor(width * ratio))
+      canvas.height = Math.max(1, Math.floor(height * ratio))
+      transformRef.current = fitCanvasNetwork(nodesRef.current, width, height)
+      heatRef.current = Math.max(heatRef.current, 0.4)
+    }
+    resize()
+    const observer = new ResizeObserver(resize)
+    observer.observe(canvas)
+    return () => observer.disconnect()
+  }, [])
+
+  useEffect(() => {
+    const canvas = canvasRef.current
+    if (!canvas) return
+
+    const handleWheel = (event: globalThis.WheelEvent) => {
+      event.preventDefault()
+      event.stopPropagation()
+      const rect = canvas.getBoundingClientRect()
+      const transform = transformRef.current
+      const oldZoom = transform.zoom
+      const nextZoom = clampNumber(oldZoom * (event.deltaY < 0 ? 1.1 : 0.9), 0.15, 4)
+      const mouseX = event.clientX - rect.left
+      const mouseY = event.clientY - rect.top
+      const worldX = (mouseX - transform.x) / oldZoom
+      const worldY = (mouseY - transform.y) / oldZoom
+      transform.zoom = nextZoom
+      transform.x = mouseX - worldX * nextZoom
+      transform.y = mouseY - worldY * nextZoom
+    }
+
+    canvas.addEventListener('wheel', handleWheel, { passive: false })
+    return () => canvas.removeEventListener('wheel', handleWheel)
+  }, [networkKind])
+
+  const screenToWorld = useCallback((clientX: number, clientY: number): { x: number; y: number } => {
+    const canvas = canvasRef.current
+    const rect = canvas?.getBoundingClientRect()
+    const transform = transformRef.current
+    if (!rect) return { x: 0, y: 0 }
+    return {
+      x: (clientX - rect.left - transform.x) / transform.zoom,
+      y: (clientY - rect.top - transform.y) / transform.zoom,
+    }
+  }, [])
+
+  const findNodeAt = useCallback((clientX: number, clientY: number): CanvasNetworkNode | null => {
+    const world = screenToWorld(clientX, clientY)
+    const fallbackRadius = 28
+    let bestNode: CanvasNetworkNode | null = null
+    let bestDistance = Infinity
+    nodesRef.current.forEach((node) => {
+      const radius = Math.max(node.radius, fallbackRadius)
+      const distance = Math.hypot(world.x - node.x, world.y - node.y)
+      if (distance <= radius && distance < bestDistance) {
+        bestNode = node
+        bestDistance = distance
+      }
+    })
+    return bestNode
+  }, [screenToWorld])
+
+  useEffect(() => {
+    const canvas = canvasRef.current
+    const context = canvas?.getContext('2d')
+    if (!canvas || !context) return
+
+    let frameId = 0
+    let disposed = false
+
+    const step = () => {
+      const graphNodes = nodesRef.current
+      const nodeById = new Map(graphNodes.map((node) => [node.id, node]))
+      const heat = heatRef.current
+      const settings = settingsRef.current
+      const charge = networkKind === 'scene' ? 1300 : 2200
+      const linkStrength = networkKind === 'scene' ? 0.005 : 0.003
+
+      if (!settings.paused) {
+        graphNodes.forEach((node) => {
+          if (node.fixed) return
+          node.vx = node.vx * 0.82 + -node.x * 0.0008 * heat
+          node.vy = node.vy * 0.82 + -node.y * 0.0008 * heat
+        })
+
+        if (graphNodes.length <= 520) {
+          for (let leftIndex = 0; leftIndex < graphNodes.length; leftIndex += 1) {
+            for (let rightIndex = leftIndex + 1; rightIndex < graphNodes.length; rightIndex += 1) {
+              const left = graphNodes[leftIndex]
+              const right = graphNodes[rightIndex]
+              const dx = right.x - left.x
+              const dy = right.y - left.y
+              const distanceSquared = Math.max(dx * dx + dy * dy, 25)
+              const distance = Math.sqrt(distanceSquared)
+              const force = charge / distanceSquared * heat
+              const fx = dx / distance * force
+              const fy = dy / distance * force
+              if (!left.fixed) {
+                left.vx -= fx
+                left.vy -= fy
+              }
+              if (!right.fixed) {
+                right.vx += fx
+                right.vy += fy
+              }
+            }
+          }
+        }
+
+        edgeRef.current.forEach((edge) => {
+          const source = nodeById.get(edge.source)
+          const target = nodeById.get(edge.target)
+          if (!source || !target) return
+          const dx = target.x - source.x
+          const dy = target.y - source.y
+          const distance = Math.max(Math.hypot(dx, dy), 1)
+          const targetDistance = networkKind === 'scene'
+            ? 80 + 80 / (1 + edge.weight)
+            : 140 + 115 / Math.max(1, Math.sqrt(edge.weight))
+          const force = (distance - targetDistance) * linkStrength * heat
+          const fx = dx / distance * force
+          const fy = dy / distance * force
+          if (!source.fixed) {
+            source.vx += fx
+            source.vy += fy
+          }
+          if (!target.fixed) {
+            target.vx -= fx
+            target.vy -= fy
+          }
+        })
+
+        graphNodes.forEach((node) => {
+          if (node.fixed) return
+          node.x += node.vx
+          node.y += node.vy
+        })
+        heatRef.current = Math.max(0.08, heat * 0.992)
+      }
+
+      const ratio = window.devicePixelRatio || 1
+      const width = canvas.clientWidth
+      const height = canvas.clientHeight
+      const transform = transformRef.current
+      context.setTransform(ratio, 0, 0, ratio, 0, 0)
+      context.clearRect(0, 0, width, height)
+      context.save()
+      context.translate(transform.x, transform.y)
+      context.scale(transform.zoom, transform.zoom)
+
+      context.lineCap = 'round'
+      const maxWeight = maxWeightRef.current
+      edgeRef.current.forEach((edge) => {
+        const source = nodeById.get(edge.source)
+        const target = nodeById.get(edge.target)
+        if (!source || !target) return
+        context.beginPath()
+        context.moveTo(source.x, source.y)
+        context.lineTo(target.x, target.y)
+        context.strokeStyle = `rgba(82, 95, 117, ${clampNumber(0.12 + edge.weight / maxWeight * 0.6, 0.12, 0.72)})`
+        context.lineWidth = clampNumber(Math.sqrt(edge.weight) * 4, 0.7, 8)
+        context.stroke()
+      })
+
+      graphNodes.forEach((node) => {
+        const selected = selectedNodeIdRef.current === node.id
+        const radius = node.radius
+        context.beginPath()
+        context.arc(node.x, node.y, radius, 0, Math.PI * 2)
+        context.fillStyle = canvasToneColor(node.tone)
+        context.fill()
+        context.lineWidth = selected ? 4 : 1.6
+        context.strokeStyle = selected ? '#111827' : '#ffffff'
+        context.stroke()
+        if (settings.showLabels && (selected || graphNodes.length < 150 || radius > 12)) {
+          context.fillStyle = '#1d2430'
+          context.font = '12px Microsoft YaHei, Segoe UI, sans-serif'
+          context.textAlign = 'center'
+          context.textBaseline = 'top'
+          const label = node.label.length > 22 ? `${node.label.slice(0, 22)}...` : node.label
+          context.fillText(label, node.x, node.y + radius + 4, 160)
+        }
+      })
+
+      context.restore()
+      if (!disposed) {
+        frameId = window.requestAnimationFrame(step)
+      }
+    }
+
+    frameId = window.requestAnimationFrame(step)
+    return () => {
+      disposed = true
+      window.cancelAnimationFrame(frameId)
+    }
+  }, [networkKind])
+
+  const handlePointerDown = useCallback((event: PointerEvent<HTMLCanvasElement>) => {
+    const canvas = canvasRef.current
+    if (!canvas) return
+    canvas.setPointerCapture(event.pointerId)
+    const node = findNodeAt(event.clientX, event.clientY)
+    pointerRef.current = {
+      mode: node ? 'node' : 'pan',
+      nodeId: node?.id ?? null,
+      lastX: event.clientX,
+      lastY: event.clientY,
+    }
+    if (node) {
+      node.fixed = true
+      onNodeSelect(node.id)
+      heatRef.current = 0.95
+      return
+    }
+    onNodeSelect(null)
+  }, [findNodeAt, onNodeSelect])
+
+  const handlePointerMove = useCallback((event: PointerEvent<HTMLCanvasElement>) => {
+    const pointer = pointerRef.current
+    if (!pointer.mode) {
+      const node = findNodeAt(event.clientX, event.clientY)
+      event.currentTarget.style.cursor = node ? 'grab' : 'move'
+      return
+    }
+    if (pointer.mode === 'pan') {
+      const transform = transformRef.current
+      transform.x += event.clientX - pointer.lastX
+      transform.y += event.clientY - pointer.lastY
+    } else if (pointer.nodeId) {
+      const node = nodesRef.current.find((item) => item.id === pointer.nodeId)
+      const world = screenToWorld(event.clientX, event.clientY)
+      if (node) {
+        node.x = world.x
+        node.y = world.y
+        node.vx = 0
+        node.vy = 0
+        heatRef.current = 0.95
+      }
+    }
+    pointer.lastX = event.clientX
+    pointer.lastY = event.clientY
+  }, [findNodeAt, screenToWorld])
+
+  const handlePointerUp = useCallback((event: PointerEvent<HTMLCanvasElement>) => {
+    const pointer = pointerRef.current
+    if (pointer.nodeId) {
+      const node = nodesRef.current.find((item) => item.id === pointer.nodeId)
+      if (node) node.fixed = false
+      heatRef.current = Math.max(heatRef.current, 0.55)
+    }
+    pointerRef.current = { mode: null, nodeId: null, lastX: 0, lastY: 0 }
+    event.currentTarget.releasePointerCapture(event.pointerId)
+  }, [])
+
+  const handleDoubleClick = useCallback(() => {
+    const canvas = canvasRef.current
+    if (!canvas) return
+    transformRef.current = fitCanvasNetwork(nodesRef.current, canvas.clientWidth, canvas.clientHeight)
+  }, [])
+
+  return (
+    <div ref={containerRef} className="h-full w-full">
+      <canvas
+        ref={canvasRef}
+        className="h-full w-full touch-none"
+        onDoubleClick={handleDoubleClick}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+      />
+    </div>
+  )
+}
+
+function defaultNodeLimit(networkKind: CanvasNetworkKind, nodeCount: number): number {
+  if (networkKind === 'scene') return Math.min(180, nodeCount)
+  return Math.min(260, nodeCount)
+}
+
+function effectiveMinWeight(networkKind: CanvasNetworkKind, minWeightValue: number): number {
+  return networkKind === 'scene' ? minWeightValue / 100 : minWeightValue
+}
+
+function filterCanvasNetwork(
+  nodes: BehaviorNetworkNode[],
+  edges: BehaviorNetworkEdge[],
+  networkKind: CanvasNetworkKind,
+  settings: CanvasNetworkSettings
+): { nodes: BehaviorNetworkNode[]; edges: BehaviorNetworkEdge[] } {
+  const search = settings.search.trim().toLowerCase()
+  const limit = settings.nodeLimit || defaultNodeLimit(networkKind, nodes.length)
+  const minWeight = effectiveMinWeight(networkKind, settings.minWeightValue)
+  const connectedIds = new Set(edges.flatMap((edge) => [edge.source, edge.target]))
+  const searchableText = (node: BehaviorNetworkNode) => `${node.id}\n${node.data.label}\n${node.data.detail}\n${node.data.metric}`.toLowerCase()
+  let visibleNodes = nodes.slice()
+  if (networkKind === 'tag' && settings.onlyConnected) {
+    visibleNodes = visibleNodes.filter((node) => connectedIds.has(node.id))
+  }
+  if (search) {
+    visibleNodes = visibleNodes.filter((node) => searchableText(node).includes(search))
+  }
+  const chosenIds = new Set(visibleNodes.slice(0, limit).map((node) => node.id))
+  const visibleEdges = edges.filter((edge) => (
+    chosenIds.has(edge.source) &&
+    chosenIds.has(edge.target) &&
+    edgeWeight(edge) >= minWeight
+  ))
+  const linkedIds = new Set(visibleEdges.flatMap((edge) => [edge.source, edge.target]))
+  const finalNodes = visibleNodes
+    .slice(0, limit)
+    .filter((node) => linkedIds.has(node.id) || search)
+  return { nodes: finalNodes, edges: visibleEdges }
+}
+
+function NetworkShell({
+  title,
+  description,
+  loading,
+  empty,
+  nodes,
+  edges,
+  networkKind,
+  selectedNodeId,
+  onNodeSelect,
+  detail,
+}: {
+  title: string
+  description: string
+  loading: boolean
+  empty: boolean
+  nodes: BehaviorNetworkNode[]
+  edges: BehaviorNetworkEdge[]
+  networkKind: CanvasNetworkKind
+  selectedNodeId: string | null
+  onNodeSelect: (nodeId: string | null) => void
+  detail: ReactNode
+}) {
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  const [layoutVersion, setLayoutVersion] = useState(0)
+  const [settings, setSettings] = useState<CanvasNetworkSettings>(DEFAULT_CANVAS_NETWORK_SETTINGS)
+  const filteredGraph = useMemo(
+    () => filterCanvasNetwork(nodes, edges, networkKind, settings),
+    [edges, networkKind, nodes, settings]
+  )
+  const maxWeightValue = useMemo(() => {
+    const maxWeight = Math.max(1, ...edges.map((edge) => edgeWeight(edge)))
+    return networkKind === 'scene' ? Math.ceil(maxWeight * 100) : Math.ceil(maxWeight)
+  }, [edges, networkKind])
+  const nodeLimit = settings.nodeLimit || defaultNodeLimit(networkKind, nodes.length)
+  const minNodeLimit = networkKind === 'scene' ? 20 : 40
+  const updateSetting = <Key extends keyof CanvasNetworkSettings>(key: Key, value: CanvasNetworkSettings[Key]) => {
+    setSettings((current) => ({ ...current, [key]: value }))
+  }
+
+  return (
+    <div className="overflow-hidden rounded-lg border bg-background">
+      <div className="flex flex-col gap-1 border-b px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
+        <div>
+          <h2 className="text-sm font-semibold">{title}</h2>
+          <p className="text-xs text-muted-foreground">{description}</p>
+        </div>
+        <div className="flex items-center gap-2 text-xs text-muted-foreground">
+          <Badge variant="outline">{filteredGraph.nodes.length} 节点</Badge>
+          <Badge variant="outline">{filteredGraph.edges.length} 连线</Badge>
+          {loading && <Loader2 className="h-4 w-4 animate-spin" />}
+        </div>
+      </div>
+      {empty ? (
+        <div className="p-8 text-center text-sm text-muted-foreground">暂无图谱数据</div>
+      ) : (
+        <div className="relative h-[680px] overflow-hidden bg-muted/10">
+          <div
+            className={cn(
+              'absolute left-3 top-3 z-20 w-[min(320px,calc(100%-1.5rem))] transition duration-200',
+              settingsOpen ? 'translate-x-0' : '-translate-x-[calc(100%-2.5rem)]'
+            )}
+          >
+            <div className="overflow-hidden rounded-md border bg-background/95 shadow-lg backdrop-blur supports-[backdrop-filter]:bg-background/88">
+              <div className="flex items-center justify-between border-b px-3 py-2">
+                <span className="text-sm font-medium">图谱调节</span>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  onClick={() => setSettingsOpen((open) => !open)}
+                  aria-label={settingsOpen ? '收起图谱调节' : '展开图谱调节'}
+                >
+                  <ChevronRight className={cn('h-4 w-4 transition', settingsOpen && 'rotate-180')} />
+                </Button>
+              </div>
+              <div className={cn('grid gap-3 p-3', settingsOpen ? 'block' : 'hidden')}>
+                <div className="grid gap-1 text-xs text-muted-foreground">
+                  <Label htmlFor={`behavior-network-search-${networkKind}`}>搜索</Label>
+                  <Input
+                    id={`behavior-network-search-${networkKind}`}
+                    value={settings.search}
+                    onChange={(event) => updateSetting('search', event.target.value)}
+                    placeholder={networkKind === 'scene' ? '名称、ID、tag 或 session' : 'tag 或 cluster_key'}
+                  />
+                </div>
+                <label className="grid gap-1 text-xs text-muted-foreground">
+                  {networkKind === 'scene'
+                    ? `最小重叠度 ${effectiveMinWeight(networkKind, settings.minWeightValue).toFixed(2)}`
+                    : `最小边权重 ${settings.minWeightValue.toFixed(0)}`}
+                  <input
+                    type="range"
+                    min={0}
+                    max={maxWeightValue}
+                    step={1}
+                    value={settings.minWeightValue}
+                    onChange={(event) => updateSetting('minWeightValue', Number(event.target.value))}
+                  />
+                </label>
+                <label className="grid gap-1 text-xs text-muted-foreground">
+                  最多显示节点 {nodeLimit}
+                  <input
+                    type="range"
+                    min={minNodeLimit}
+                    max={Math.max(minNodeLimit, nodes.length)}
+                    step={1}
+                    value={nodeLimit}
+                    onChange={(event) => {
+                      updateSetting('nodeLimit', Number(event.target.value))
+                      setLayoutVersion((value) => value + 1)
+                    }}
+                  />
+                </label>
+                {networkKind === 'tag' && (
+                  <label className="flex items-center gap-2 text-sm">
+                    <input
+                      type="checkbox"
+                      checked={settings.onlyConnected}
+                      onChange={(event) => updateSetting('onlyConnected', event.target.checked)}
+                    />
+                    只显示参与场景分布的 tag 簇
+                  </label>
+                )}
+                <label className="flex items-center gap-2 text-sm">
+                  <input
+                    type="checkbox"
+                    checked={settings.showLabels}
+                    onChange={(event) => updateSetting('showLabels', event.target.checked)}
+                  />
+                  显示标签
+                </label>
+                <label className="flex items-center gap-2 text-sm">
+                  <input
+                    type="checkbox"
+                    checked={settings.paused}
+                    onChange={(event) => updateSetting('paused', event.target.checked)}
+                  />
+                  暂停
+                </label>
+                <div className="flex gap-2">
+                  <Button variant="outline" size="sm" onClick={() => setLayoutVersion((value) => value + 1)}>
+                    重新布局
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => {
+                      setSettings(DEFAULT_CANVAS_NETWORK_SETTINGS)
+                      setLayoutVersion((value) => value + 1)
+                    }}
+                  >
+                    重置
+                  </Button>
+                </div>
+              </div>
+            </div>
+          </div>
+          <BehaviorNetworkCanvas
+            nodes={filteredGraph.nodes}
+            edges={filteredGraph.edges}
+            networkKind={networkKind}
+            settings={settings}
+            layoutVersion={layoutVersion}
+            selectedNodeId={selectedNodeId}
+            onNodeSelect={onNodeSelect}
+          />
+          <div
+            data-open={detail ? 'true' : 'false'}
+            className={cn(
+              'absolute bottom-4 right-4 top-4 w-[min(420px,calc(100%-2rem))] transition duration-200 ease-out',
+              detail ? 'pointer-events-auto translate-x-0 opacity-100' : 'pointer-events-none translate-x-[calc(100%+2rem)] opacity-0'
+            )}
+          >
+            <div className="flex h-full flex-col overflow-hidden rounded-lg border bg-background/96 shadow-2xl backdrop-blur-md supports-[backdrop-filter]:bg-background/88">
+              <div className="flex items-center justify-between border-b bg-background/95 px-4 py-3 backdrop-blur-md">
+                <div>
+                  <h2 className="text-sm font-semibold">节点详情</h2>
+                  <p className="text-xs text-muted-foreground">分布、成员和统计信息</p>
+                </div>
+                <Button variant="ghost" size="icon" onClick={() => onNodeSelect(null)} aria-label="关闭节点详情">
+                  <X className="h-4 w-4" />
+                </Button>
+              </div>
+              <ScrollArea className="min-h-0 flex-1 bg-background/90 p-4 backdrop-blur-md">
+                {detail}
+              </ScrollArea>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
+function SceneNetworkDetail({ node }: { node: BehaviorGraphData['scene_cluster_network']['nodes'][number] }) {
+  return (
+    <div className="space-y-3">
+      <div className="rounded-lg border bg-muted/20 p-3">
+        <div className="mb-2 flex flex-wrap items-center gap-2">
+          <Badge variant="secondary">场景簇 #{node.id}</Badge>
+          <Badge variant="outline">{node.session_id}</Badge>
+        </div>
+        <h3 className="break-words text-sm font-semibold leading-6">{node.label}</h3>
+        <p className="mt-1 text-xs text-muted-foreground">更新 {formatTime(node.update_time)}</p>
+      </div>
+      <div className="grid grid-cols-2 gap-2 text-xs">
+        <Metric label="路径" value={String(node.path_count)} />
+        <Metric label="样本" value={String(node.source_count)} />
+        <Metric label="使用" value={String(node.activation_count)} />
+        <Metric label="簇分" value={formatScore(node.score)} />
+      </div>
+      <Panel title="Tag 分布">
+        <ReadableTagList tags={node.tags} />
+      </Panel>
+    </div>
+  )
+}
+
+function TagNetworkDetail({ node }: { node: BehaviorGraphData['tag_network']['nodes'][number] }) {
+  return (
+    <div className="space-y-3">
+      <div className="rounded-lg border bg-muted/20 p-3">
+        <div className="mb-2 flex flex-wrap items-center gap-2">
+          <Badge variant="secondary">{node.kind || 'tag'}</Badge>
+          <Badge variant="outline">{node.scene_count} 场景簇</Badge>
+        </div>
+        <h3 className="break-words text-sm font-semibold leading-6">{node.label}</h3>
+        <p className="mt-1 break-all font-mono text-xs text-muted-foreground">{node.id}</p>
+      </div>
+      <div className="grid grid-cols-2 gap-2 text-xs">
+        <Metric label="场景簇" value={String(node.scene_count)} />
+        <Metric label="成员样本" value={String(node.source_count)} />
+        <Metric label="权重" value={node.weight.toFixed(3)} />
+        <Metric label="成员" value={String(node.aliases.length)} />
+      </div>
+      <Panel title="Tag 簇成员">
+        {node.aliases.length === 0 ? (
+          <p className="text-sm text-muted-foreground">暂无成员</p>
+        ) : (
+          <div className="flex flex-wrap gap-1.5">
+            {node.aliases.map((alias) => (
+              <Badge key={alias} variant="outline" className="max-w-full whitespace-normal break-all">
+                {alias}
+              </Badge>
+            ))}
+          </div>
+        )}
+      </Panel>
+    </div>
+  )
+}
+
+function ReadableTagList({ tags }: { tags: BehaviorGraphData['scene_cluster_network']['nodes'][number]['tags'] }) {
+  if (tags.length === 0) return <p className="text-sm text-muted-foreground">暂无 tag 分布</p>
+  return (
+    <div className="space-y-2">
+      {tags.slice(0, 12).map((tag) => (
+        <div key={tag.tag} className="grid gap-2 text-sm sm:grid-cols-[minmax(0,1fr)_4rem] sm:items-center">
+          <div className="min-w-0">
+            <div className="mb-1 flex items-center justify-between gap-2">
+              <span className="break-words text-xs text-foreground">{tag.display}</span>
+              <span className="shrink-0 text-xs text-muted-foreground">{formatProbability(tag.probability)}</span>
+            </div>
+            <div className="h-1.5 overflow-hidden rounded-full bg-muted">
+              <div className="h-full rounded-full bg-primary" style={{ width: formatProbability(tag.probability) }} />
+            </div>
+          </div>
+          <span className="hidden text-right text-xs text-muted-foreground sm:block">{tag.probability.toFixed(3)}</span>
+        </div>
+      ))}
+    </div>
+  )
+}
+
 function SceneGroupRow({
   group,
   open,
@@ -502,7 +1658,10 @@ function SceneGroupRow({
   onToggle: () => void
   onSelectPath: (pathId: number) => void
 }) {
-  const scene = parseSceneStart(group.trigger)
+  const title = clusterTitle(group.clusterName, group.clusterTags)
+  const selfReflectionPaths = group.paths.filter(isSelfReflectionPath)
+  const selfSuccessCount = selfReflectionPaths.reduce((sum, path) => sum + path.success_count, 0)
+  const selfFailureCount = selfReflectionPaths.reduce((sum, path) => sum + path.failure_count, 0)
   return (
     <Collapsible open={open} onOpenChange={onToggle}>
       <div className="px-4 py-3">
@@ -519,54 +1678,75 @@ function SceneGroupRow({
                   <ChevronRight className="h-4 w-4 text-muted-foreground" />
                 )}
                 <Badge variant="outline">{group.paths.length} 个行为分支</Badge>
+                {group.sceneClusterId !== null && <Badge variant="secondary">场景簇 #{group.sceneClusterId}</Badge>}
                 <span className="text-xs text-muted-foreground">{group.chatName}</span>
                 <span className="text-xs text-muted-foreground">更新 {formatTime(group.latestUpdate)}</span>
               </div>
               <p className="text-sm leading-6">
-                <span className="text-muted-foreground">场景摘要：</span>
-                {shortText(scene.summary, 130)}
+                <span className="text-muted-foreground">触发分布：</span>
+                {shortText(title, 130)}
               </p>
+              <ClusterTagPills tags={group.clusterTags} maxCount={5} />
             </div>
-            <div className="grid min-w-[220px] grid-cols-4 gap-2 text-center text-xs">
+            <div className={cn(
+              'grid min-w-[220px] gap-2 text-center text-xs',
+              selfReflectionPaths.length > 0 ? 'grid-cols-4' : 'grid-cols-2'
+            )}>
               <Metric label="最高分" value={formatScore(group.bestScore)} />
               <Metric label="使用" value={String(group.activationCount)} />
-              <Metric label="成功" value={String(group.successCount)} />
-              <Metric label="失败" value={String(group.failureCount)} />
+              {selfReflectionPaths.length > 0 && <Metric label="正向" value={String(selfSuccessCount)} />}
+              {selfReflectionPaths.length > 0 && <Metric label="负向" value={String(selfFailureCount)} />}
             </div>
           </button>
         </CollapsibleTrigger>
         <CollapsibleContent>
           <div className="mt-2 space-y-2 border-l pl-4">
-            <SceneSummaryPanel sceneText={group.trigger} compact />
-            {group.paths.map((path) => (
-              <button
-                key={path.id}
-                type="button"
-                onClick={() => onSelectPath(path.id)}
-                className={cn(
-                  'block w-full rounded-lg border bg-background px-3 py-3 text-left transition hover:bg-muted/60',
-                  selectedPathId === path.id && 'border-primary bg-muted'
-                )}
-              >
-                <div className="flex flex-col gap-2 lg:flex-row lg:items-start lg:justify-between">
-                  <div className="min-w-0 flex-1 space-y-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Badge variant={path.enabled ? 'default' : 'secondary'}>{path.enabled ? '启用' : '停用'}</Badge>
-                      <span className="text-xs text-muted-foreground">经验路径 #{path.id}</span>
-                      <span className="text-xs text-muted-foreground">更新 {formatTime(path.update_time)}</span>
+            <ClusterDistributionPanel
+              name={group.clusterName}
+              tags={group.clusterTags}
+              sourceCount={group.clusterSourceCount}
+              score={group.clusterScore}
+              compact
+            />
+            {group.paths.map((path) => {
+              const isSelfPath = isSelfReflectionPath(path)
+              return (
+                <button
+                  key={path.id}
+                  type="button"
+                  onClick={() => onSelectPath(path.id)}
+                  className={cn(
+                    'block w-full rounded-lg border bg-background px-3 py-3 text-left transition hover:bg-muted/60',
+                    selectedPathId === path.id && 'border-primary bg-muted'
+                  )}
+                >
+                  <div className="flex flex-col gap-2 lg:flex-row lg:items-start lg:justify-between">
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Badge variant={path.enabled ? 'default' : 'secondary'}>{path.enabled ? '启用' : '停用'}</Badge>
+                        <Badge variant={isSelfPath ? 'default' : 'outline'}>
+                          {behaviorPathTypeLabel(path)}
+                        </Badge>
+                        <span className="text-xs text-muted-foreground">经验路径 #{path.id}</span>
+                        <span className="text-xs text-muted-foreground">更新 {formatTime(path.update_time)}</span>
+                      </div>
+                      <p className="text-sm"><span className="text-muted-foreground">行为：</span>{shortText(path.action, 110)}</p>
+                      <p className="text-sm"><span className="text-muted-foreground">结果：</span>{shortText(path.outcome, 110)}</p>
                     </div>
-                    <p className="text-sm"><span className="text-muted-foreground">行为：</span>{shortText(path.action, 110)}</p>
-                    <p className="text-sm"><span className="text-muted-foreground">结果：</span>{shortText(path.outcome, 110)}</p>
+                    <div className={cn(
+                      'grid min-w-[220px] gap-2 text-center text-xs',
+                      isSelfPath ? 'grid-cols-5' : 'grid-cols-3'
+                    )}>
+                      <Metric label="分数" value={formatScore(path.score)} />
+                      <Metric label="样本" value={String(path.count)} />
+                      <Metric label="使用" value={String(path.activation_count)} />
+                      {isSelfPath && <Metric label="正向" value={String(path.success_count)} />}
+                      {isSelfPath && <Metric label="负向" value={String(path.failure_count)} />}
+                    </div>
                   </div>
-                  <div className="grid min-w-[220px] grid-cols-4 gap-2 text-center text-xs">
-                    <Metric label="分数" value={formatScore(path.score)} />
-                    <Metric label="使用" value={String(path.activation_count)} />
-                    <Metric label="成功" value={String(path.success_count)} />
-                    <Metric label="失败" value={String(path.failure_count)} />
-                  </div>
-                </div>
-              </button>
-            ))}
+                </button>
+              )
+            })}
           </div>
         </CollapsibleContent>
       </div>
@@ -583,29 +1763,61 @@ function Metric({ label, value }: { label: string; value: string }) {
   )
 }
 
-function SceneSummaryPanel({ sceneText, compact = false }: { sceneText: string; compact?: boolean }) {
-  const scene = parseSceneStart(sceneText)
-  const rows = [
-    ['摘要', scene.summary],
-    ['意图', scene.intent],
-    ['阶段', scene.phase],
-    ['标签', scene.domains],
-    ['需求', scene.needs],
-  ].filter(([, value]) => value)
+function ClusterTagPills({ tags, maxCount = 6 }: { tags: BehaviorClusterTag[]; maxCount?: number }) {
+  const visibleTags = topClusterTags(tags, maxCount)
+  if (visibleTags.length === 0) return null
+  return (
+    <div className="flex flex-wrap gap-1.5">
+      {visibleTags.map((item) => (
+        <Badge key={item.tag} variant="outline" className="max-w-full whitespace-normal break-all text-[11px]">
+          {tagDisplayText(item)} · {formatProbability(item.probability)}
+        </Badge>
+      ))}
+    </div>
+  )
+}
 
+function ClusterDistributionPanel({
+  name,
+  tags,
+  sourceCount,
+  score,
+  compact = false,
+}: {
+  name: string
+  tags: BehaviorClusterTag[]
+  sourceCount?: number
+  score?: number
+  compact?: boolean
+}) {
+  const visibleTags = topClusterTags(tags, compact ? 8 : 12)
   return (
     <div className={cn('rounded-lg border bg-muted/20', compact ? 'p-3' : 'p-4')}>
-      <div className="mb-2 text-xs font-medium text-muted-foreground">场景</div>
-      <div className="space-y-1.5">
-        {rows.map(([label, value]) => (
-          <div key={label} className={cn('grid gap-2 text-sm', compact ? 'md:grid-cols-[3rem_minmax(0,1fr)]' : 'md:grid-cols-[4rem_minmax(0,1fr)]')}>
-            <span className="text-muted-foreground">{label}</span>
-            <span className="min-w-0 break-words leading-6">{value}</span>
-          </div>
-        ))}
+      <div className="mb-3 flex flex-wrap items-center gap-2">
+        <span className="text-xs font-medium text-muted-foreground">场景簇</span>
+        {sourceCount !== undefined && <Badge variant="outline">样本 {sourceCount}</Badge>}
+        {score !== undefined && <Badge variant="outline">簇分 {formatScore(score)}</Badge>}
       </div>
-      {rows.length <= 1 && scene.raw !== scene.summary && (
-        <p className="mt-2 break-words text-xs leading-5 text-muted-foreground">{scene.raw}</p>
+      <p className="mb-3 break-words text-sm font-medium leading-6">{clusterTitle(name, tags)}</p>
+      {visibleTags.length === 0 ? (
+        <p className="text-sm text-muted-foreground">{name || '暂无 tag 分布'}</p>
+      ) : (
+        <div className="space-y-2">
+          {visibleTags.map((item) => (
+            <div key={item.tag} className="grid gap-2 text-sm sm:grid-cols-[minmax(0,1fr)_4rem] sm:items-center">
+              <div className="min-w-0">
+                <div className="mb-1 flex items-center justify-between gap-2">
+                  <span className="break-words text-xs text-foreground">{tagDisplayText(item)}</span>
+                  <span className="shrink-0 text-xs text-muted-foreground">{formatProbability(item.probability)}</span>
+                </div>
+                <div className="h-1.5 overflow-hidden rounded-full bg-muted">
+                  <div className="h-full rounded-full bg-primary" style={{ width: formatProbability(item.probability) }} />
+                </div>
+              </div>
+              <span className="hidden text-right text-xs text-muted-foreground sm:block">{item.probability.toFixed(3)}</span>
+            </div>
+          ))}
+        </div>
       )}
     </div>
   )
@@ -624,20 +1836,54 @@ function RetrievalDebugView({ result }: { result: BehaviorRetrievalDebugPayload 
   if (!result) {
     return (
       <div className="rounded-lg border bg-background p-8 text-center text-sm text-muted-foreground">
-        输入场景画像后，可以看到描述节点、命中的场景节点和候选经验路径
+        输入场景画像后，可以看到命中的场景簇、检索调试信息和候选经验路径
       </div>
     )
   }
   return (
     <div className="grid gap-4 lg:grid-cols-2">
-      <Panel title="描述节点">
-        <TokenList items={result.descriptors.map((item) => `${item.node_kind} · ${item.name} · ${item.weight}`)} />
+      {result.error && (
+        <div className="rounded-lg border border-destructive/30 bg-destructive/5 p-4 text-sm text-destructive lg:col-span-2">
+          {result.error}
+        </div>
+      )}
+      {result.scenario_profile && (
+        <Panel title={result.input_mode === 'llm_scene_text' ? 'LLM 场景画像' : '手动场景画像'}>
+          <div className="space-y-3 text-sm">
+            {result.scenario_profile.summary && (
+              <p className="text-muted-foreground">{result.scenario_profile.summary}</p>
+            )}
+            <div className="flex flex-wrap gap-2">
+              {result.scenario_profile.tag_clusters.length === 0 ? (
+                <span className="text-muted-foreground">没有生成 tag 簇</span>
+              ) : (
+                result.scenario_profile.tag_clusters.map((cluster, index) => (
+                  <Badge key={`${cluster.kind}-${index}`} variant="outline" className="max-w-full whitespace-normal break-all">
+                    {scenarioTagKindLabel(cluster.kind)}：{cluster.tags.join(' / ')}
+                  </Badge>
+                ))
+              )}
+            </div>
+          </div>
+        </Panel>
+      )}
+      <Panel title="检索概览">
+        <div className="grid gap-2 text-sm sm:grid-cols-2">
+          <Metric label="检索模式" value={retrievalModeLabel(result.retrieval_mode)} />
+          <Metric label="候选分数" value={`${result.candidate_scores.length} 条`} />
+          <Metric label="命中场景簇" value={`${result.matched_clusters.length} 个`} />
+          <Metric label="描述符" value={`${result.descriptors.length} 个`} />
+        </div>
       </Panel>
-      <Panel title="命中节点">
-        <NodeScoreList nodes={result.matched_nodes} />
+      <Panel title="命中场景簇">
+        <ClusterScoreList clusters={result.matched_clusters} />
       </Panel>
-      <Panel title="扩展节点">
-        <NodeScoreList nodes={result.expanded_nodes.slice(0, 20)} />
+      <Panel title="直接重叠调试">
+        <RetrievalStageDebug stage={result.retrieval_debug.direct} />
+      </Panel>
+      <Panel title="Tag 簇扩散调试">
+        <RetrievalStageDebug stage={result.retrieval_debug.spread} />
+        <RetrievalLockDebug debug={result.retrieval_debug} />
       </Panel>
       <Panel title="候选路径">
         <div className="space-y-3">
@@ -652,7 +1898,7 @@ function RetrievalDebugView({ result }: { result: BehaviorRetrievalDebugPayload 
                 </div>
                 {candidate.path ? (
                   <div className="space-y-1 text-muted-foreground">
-                    <p>场景：{shortText(candidate.path.trigger, 56)}</p>
+                    <p>场景簇：{shortText(clusterTitle(candidate.path.scene_cluster_name, candidate.path.scene_cluster_tags), 56)}</p>
                     <p>行为：{shortText(candidate.path.action, 56)}</p>
                   </div>
                 ) : (
@@ -663,6 +1909,62 @@ function RetrievalDebugView({ result }: { result: BehaviorRetrievalDebugPayload 
           )}
         </div>
       </Panel>
+    </div>
+  )
+}
+
+function scenarioTagKindLabel(kind: string): string {
+  if (kind === 'domain') return '领域'
+  if (kind === 'need') return '需求'
+  if (kind === 'attitude') return '他人特点/态度'
+  return kind
+}
+
+function retrievalModeLabel(mode: string): string {
+  const labels: Record<string, string> = {
+    direct_domain_overlap: '直接领域重叠',
+    tag_cluster_spread_1: 'Tag 簇一跳扩散',
+    tag_cluster_spread_2: 'Tag 簇两跳扩散',
+  }
+  return labels[mode] ?? mode
+}
+
+function RetrievalStageDebug({ stage }: { stage: BehaviorRetrievalDebugPayload['retrieval_debug']['direct'] }) {
+  if (!stage) return <p className="text-sm text-muted-foreground">当前检索模式未产生这部分调试信息</p>
+  const hopCounts = stage.hop_counts ? Object.entries(stage.hop_counts) : []
+  return (
+    <div className="space-y-3">
+      <div className="grid gap-2 text-sm sm:grid-cols-2">
+        <Metric label="直接 tag 数" value={String(stage.direct_tag_count)} />
+        {'expanded_tag_count' in stage && <Metric label="扩展 tag 数" value={String(stage.expanded_tag_count ?? 0)} />}
+        {'total_query_tag_count' in stage && <Metric label="查询 tag 总数" value={String(stage.total_query_tag_count ?? 0)} />}
+        <Metric label="命中场景簇" value={String(stage.cluster_count)} />
+      </div>
+      {hopCounts.length > 0 && (
+        <div className="flex flex-wrap gap-2">
+          {hopCounts.map(([hop, count]) => (
+            <Badge key={hop} variant="outline">
+              {hop === '0' ? '直接' : `${hop} 跳`}：{count}
+            </Badge>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function RetrievalLockDebug({ debug }: { debug: BehaviorRetrievalDebugPayload['retrieval_debug'] }) {
+  if (debug.direct_top_score === undefined) return null
+  return (
+    <div className="mt-3 grid gap-2 text-sm sm:grid-cols-2">
+      <Metric label="直接最高分" value={formatScore(debug.direct_top_score)} />
+      <Metric label="直接锁定" value={debug.direct_locked ? '是' : '否'} />
+      {debug.direct_lock_threshold !== undefined && (
+        <Metric label="锁定阈值" value={formatScore(debug.direct_lock_threshold)} />
+      )}
+      {debug.locked_direct_spread_factor !== undefined && (
+        <Metric label="锁定后扩散系数" value={formatScore(debug.locked_direct_spread_factor)} />
+      )}
     </div>
   )
 }
@@ -693,7 +1995,6 @@ function getSceneNodeLane(kind: string): number {
     domain: -1,
     need: 1,
     risk: -1,
-    avoid: 1,
   }
   return laneByKind[kind] ?? 0
 }
@@ -703,9 +2004,11 @@ function shouldShowBehaviorEdgeLabel(kind: string): boolean {
 }
 
 function buildBehaviorFlowGraph(detail: BehaviorPathDetail): { nodes: BehaviorFlowNode[]; edges: BehaviorFlowEdge[] } {
-  const sceneNodes = detail.nodes.filter((node) => node.kind !== 'action' && node.kind !== 'outcome')
-  const actionNodes = detail.nodes.filter((node) => node.kind === 'action')
-  const outcomeNodes = detail.nodes.filter((node) => node.kind === 'outcome')
+  const detailNodes = detail.nodes
+  const detailEdges = detail.edges
+  const sceneNodes = detailNodes.filter((node) => node.kind !== 'action' && node.kind !== 'outcome')
+  const actionNodes = detailNodes.filter((node) => node.kind === 'action')
+  const outcomeNodes = detailNodes.filter((node) => node.kind === 'outcome')
   const layeredNodes = [
     ...sceneNodes,
     {
@@ -768,7 +2071,7 @@ function buildBehaviorFlowGraph(detail: BehaviorPathDetail): { nodes: BehaviorFl
   })
 
   const nodeIds = new Set(nodes.map((node) => node.id))
-  const edges: BehaviorFlowEdge[] = detail.edges
+  const edges: BehaviorFlowEdge[] = detailEdges
     .filter((edge) => nodeIds.has(edge.source) && nodeIds.has(edge.target))
     .map((edge) => {
       const color = edge.kind === 'action_outcome'
@@ -850,14 +2153,31 @@ function PathGraphView({ detail, loading }: { detail: BehaviorPathDetail | null;
   if (!detail) {
     return <div className="rounded-lg border bg-background p-8 text-center text-sm text-muted-foreground">先选择一条经验路径</div>
   }
+  const isSelfPath = isSelfReflectionPath(detail.path)
+  const sceneClusterTags = detail.scene_cluster.tags
+  const pathClusterTags = detail.path.scene_cluster_tags
+  const detailNodes = detail.nodes
+  const detailEdges = detail.edges
+  const evidence = detail.evidence
+  const feedback = detail.feedback
   return (
     <div className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_360px]">
       <div className="space-y-4 rounded-lg border bg-background p-4">
         <div>
           <h2 className="text-base font-semibold">#{detail.path.id} {detail.path.chat_name}</h2>
-          <p className="mt-1 text-sm text-muted-foreground">最近更新 {formatTime(detail.path.update_time)}</p>
+          <div className="mt-2 flex flex-wrap items-center gap-2">
+            <Badge variant={detail.path.learning_type === 'self_reflection' ? 'default' : 'outline'}>
+              {behaviorPathTypeLabel(detail.path)}
+            </Badge>
+            <span className="text-sm text-muted-foreground">最近更新 {formatTime(detail.path.update_time)}</span>
+          </div>
         </div>
-        <SceneSummaryPanel sceneText={detail.path.trigger} />
+        <ClusterDistributionPanel
+          name={detail.scene_cluster.name || detail.path.scene_cluster_name || detail.path.trigger}
+          tags={sceneClusterTags.length > 0 ? sceneClusterTags : pathClusterTags}
+          sourceCount={detail.scene_cluster.source_count || detail.path.scene_cluster_source_count}
+          score={detail.scene_cluster.score || detail.path.scene_cluster_score}
+        />
         <div className="grid gap-3 md:grid-cols-2">
           <PathBlock title="行为" content={detail.path.action} />
           <PathBlock title="结果" content={detail.path.outcome} />
@@ -867,7 +2187,7 @@ function PathGraphView({ detail, loading }: { detail: BehaviorPathDetail | null;
         </Panel>
         <Panel title="节点">
           <div className="grid gap-2 md:grid-cols-2">
-            {detail.nodes.map((node, index) => (
+            {detailNodes.map((node, index) => (
               <div key={`${node.kind}-${node.id}-${index}`} className="rounded-md border p-3">
                 <div className="mb-1 flex items-center gap-2">
                   <Badge variant="outline">{node.kind}</Badge>
@@ -880,7 +2200,7 @@ function PathGraphView({ detail, loading }: { detail: BehaviorPathDetail | null;
         </Panel>
         <Panel title="边">
           <div className="space-y-2">
-            {detail.edges.map((edge) => (
+            {detailEdges.map((edge) => (
               <div key={edge.id} className="rounded-md border px-3 py-2 text-sm">
                 <div className="flex flex-wrap items-center gap-2">
                   <Badge variant="secondary">{edge.kind}</Badge>
@@ -894,11 +2214,17 @@ function PathGraphView({ detail, loading }: { detail: BehaviorPathDetail | null;
       </div>
       <div className="space-y-4">
         <Panel title="证据">
-          <JsonList items={detail.evidence} />
+          <JsonList items={evidence} />
         </Panel>
-        <Panel title="反馈">
-          <JsonList items={detail.feedback} />
-        </Panel>
+        {isSelfPath ? (
+          <Panel title="反馈">
+            <JsonList items={feedback} />
+          </Panel>
+        ) : (
+          <Panel title="反馈">
+            <p className="text-sm text-muted-foreground">观察学习路径不记录正向/负向反馈。</p>
+          </Panel>
+        )}
       </div>
     </div>
   )
@@ -922,30 +2248,19 @@ function Panel({ title, children }: { title: string; children: ReactNode }) {
   )
 }
 
-function TokenList({ items }: { items: string[] }) {
-  if (items.length === 0) return <p className="text-sm text-muted-foreground">暂无数据</p>
-  return (
-    <div className="flex flex-wrap gap-2">
-      {items.map((item) => (
-        <Badge key={item} variant="outline" className="max-w-full whitespace-normal break-all">
-          {item}
-        </Badge>
-      ))}
-    </div>
-  )
-}
-
-function NodeScoreList({ nodes }: { nodes: Array<{ id: number | null; node_kind: string; name: string; match_score: number }> }) {
-  if (nodes.length === 0) return <p className="text-sm text-muted-foreground">暂无数据</p>
+function ClusterScoreList({ clusters }: { clusters: BehaviorRetrievalDebugPayload['matched_clusters'] }) {
+  if (clusters.length === 0) return <p className="text-sm text-muted-foreground">暂无数据</p>
   return (
     <div className="space-y-2">
-      {nodes.map((node, index) => (
-        <div key={`${node.id}-${index}`} className="rounded-md border px-3 py-2 text-sm">
-          <div className="mb-1 flex items-center gap-2">
-            <Badge variant="outline">{node.node_kind || 'node'}</Badge>
-            <span className="text-xs text-muted-foreground">匹配 {formatScore(node.match_score)}</span>
+      {clusters.map((cluster) => (
+        <div key={cluster.cluster_id} className="rounded-md border px-3 py-2 text-sm">
+          <div className="mb-2 flex flex-wrap items-center gap-2">
+            <Badge variant="outline">#{cluster.cluster_id}</Badge>
+            <span className="text-xs text-muted-foreground">匹配 {formatScore(cluster.score)}</span>
+            <span className="text-xs text-muted-foreground">样本 {cluster.source_count}</span>
           </div>
-          <p>{node.name || '-'}</p>
+          <p className="mb-2 break-words text-sm font-medium">{clusterTitle(cluster.name, cluster.tags)}</p>
+          <ClusterTagPills tags={cluster.tags} maxCount={5} />
         </div>
       ))}
     </div>

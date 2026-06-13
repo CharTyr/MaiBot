@@ -37,6 +37,7 @@ import {
 import {
   Settings,
   AlertCircle,
+  AlertTriangle,
   Package,
   ArrowUp,
   RefreshCw,
@@ -89,6 +90,16 @@ interface FieldRendererProps {
   value: unknown
   onChange: (value: unknown) => void
   sectionName: string
+}
+
+type PluginStatusIcon = 'loading' | 'warning' | 'circuit'
+
+interface PluginStatusMeta {
+  dotClassName: string
+  label: string
+  badgeClassName?: string
+  icon?: PluginStatusIcon
+  showsBadge?: boolean
 }
 
 function getLocaleCandidates(language: string): string[] {
@@ -474,6 +485,7 @@ function PluginConfigEditor({ plugin, onBack, initialTab }: PluginConfigEditorPr
   const { i18n } = useTranslation()
   const language = i18n.resolvedLanguage || i18n.language || 'zh'
   const [editMode, setEditMode] = useState<'visual' | 'source'>('visual')
+  const [pluginPageTab, setPluginPageTab] = useState<'settings' | 'details'>('settings')
   const [schema, setSchema] = useState<PluginConfigSchema | null>(null)
   const [activeConfigTab, setActiveConfigTab] = useState<string | undefined>(initialTab)
   const [config, setConfig] = useState<Record<string, unknown>>({})
@@ -744,6 +756,23 @@ function PluginConfigEditor({ plugin, onBack, initialTab }: PluginConfigEditorPr
     schema.plugin_info.i18n,
     'name',
   )
+  const manifestUrls = plugin.manifest.urls as {
+    repository?: string
+    homepage?: string
+    documentation?: string
+    issues?: string
+  } | undefined
+  const pluginHomepageUrl = plugin.manifest.homepage_url || manifestUrls?.homepage
+  const pluginRepositoryUrl = plugin.manifest.repository_url || manifestUrls?.repository
+  const pluginDetailItems = [
+    { label: '插件 ID', value: plugin.manifest.id || plugin.id },
+    { label: '版本', value: schema.plugin_info.version || plugin.manifest.version },
+    { label: '类型', value: getPluginTypeLabel(plugin) },
+    { label: '作者', value: plugin.manifest.author?.name },
+    { label: '许可证', value: plugin.manifest.license },
+    { label: '最低麦麦版本', value: plugin.manifest.host_application?.min_version },
+    { label: '安装路径', value: plugin.path },
+  ].filter((item): item is { label: string; value: string } => typeof item.value === 'string' && item.value.trim().length > 0)
 
   return (
     <div className="space-y-4 sm:space-y-6">
@@ -754,7 +783,7 @@ function PluginConfigEditor({ plugin, onBack, initialTab }: PluginConfigEditorPr
             <ArrowLeft className="h-5 w-5" />
           </Button>
           <div>
-            <h1 className="text-2xl sm:text-3xl font-bold" data-plugin-config-title>
+            <h1 className="text-xl font-bold sm:text-2xl" data-plugin-config-title>
               {pluginName}
             </h1>
             <div className="flex items-center gap-2 mt-1">
@@ -839,88 +868,138 @@ function PluginConfigEditor({ plugin, onBack, initialTab }: PluginConfigEditorPr
         </Card>
       )}
 
-      {/* 源代码模式 */}
-      {editMode === 'source' && (
-        <div className="space-y-4">
-          <Alert>
-            <AlertCircle className="h-4 w-4" />
-            <AlertDescription>
-              <strong>源代码模式（高级功能）：</strong>直接编辑 TOML 配置文件。保存时会验证格式，只有格式正确才能保存。
-              {hasTomlError && (
-                <span className="text-destructive font-semibold ml-2">⚠️ 上次保存失败，请检查 TOML 格式</span>
-              )}
-            </AlertDescription>
-          </Alert>
-          
-            <CodeEditor
-              value={sourceCode}
-              onChange={(value) => {
-                setSourceCode(value)
-                if (hasTomlError) {
-                  setHasTomlError(false)
-                }
-              }}
-              language="toml"
-              height="calc(100vh - 350px)"
-              minHeight="500px"
-              placeholder="TOML 配置内容"
-            />
-        </div>
-      )}
+      <Tabs value={pluginPageTab} onValueChange={(value) => setPluginPageTab(value as 'settings' | 'details')}>
+        <TabsList>
+          <TabsTrigger value="settings">设置</TabsTrigger>
+          <TabsTrigger value="details">详情</TabsTrigger>
+        </TabsList>
+        <TabsContent value="settings" className="mt-4">
+          {/* 源代码模式 */}
+          {editMode === 'source' && (
+            <div className="space-y-4">
+              <Alert>
+                <AlertCircle className="h-4 w-4" />
+                <AlertDescription>
+                  <strong>源代码模式（高级功能）：</strong>直接编辑 TOML 配置文件。保存时会验证格式，只有格式正确才能保存。
+                  {hasTomlError && (
+                    <span className="text-destructive font-semibold ml-2">⚠️ 上次保存失败，请检查 TOML 格式</span>
+                  )}
+                </AlertDescription>
+              </Alert>
 
-      {/* 可视化模式 */}
-      {editMode === 'visual' && (
-      <>
-      {/* 配置区域 */}
-      {schema.layout.type === 'tabs' && schemaTabs.length > 0 ? (
-        // 标签页布局
-        <Tabs value={selectedConfigTab} onValueChange={handleConfigTabChange}>
-          <TabsList>
-            {schemaTabs.map(tab => (
-              <TabsTrigger key={tab.id} value={tab.id}>
-                {resolveLocalizedText(tab.title, language, tab.id, tab.i18n, 'title')}
-                {tab.badge && (
-                  <Badge variant="secondary" className="ml-2 text-xs">
-                    {tab.badge}
-                  </Badge>
-                )}
-              </TabsTrigger>
-            ))}
-          </TabsList>
-          {schemaTabs.map(tab => (
-            <TabsContent key={tab.id} value={tab.id} className="space-y-4 mt-4">
-              {tab.sections.map(sectionName => {
-                const section = schema.sections[sectionName]
-                if (!section) return null
-                return (
-                  <SectionRenderer
-                    key={sectionName}
-                    sectionName={sectionName}
-                    section={section}
-                    config={config}
-                    onChange={handleFieldChange}
-                  />
-                )
-              })}
-            </TabsContent>
-          ))}
-        </Tabs>
-      ) : (
-        // 自动布局
-        <div className="space-y-4">
-          {sortedSections.map(([sectionName, section]) => (
-            <SectionRenderer
-              key={sectionName}
-              sectionName={sectionName}
-              section={section}
-              config={config}
-              onChange={handleFieldChange}
-            />
-          ))}
-        </div>
-      )}
-      </>
-      )}
+              <CodeEditor
+                value={sourceCode}
+                onChange={(value) => {
+                  setSourceCode(value)
+                  if (hasTomlError) {
+                    setHasTomlError(false)
+                  }
+                }}
+                language="toml"
+                height="calc(100vh - 350px)"
+                minHeight="500px"
+                placeholder="TOML 配置内容"
+              />
+            </div>
+          )}
+
+          {/* 可视化模式 */}
+          {editMode === 'visual' && (
+          <>
+          {/* 配置区域 */}
+          {schema.layout.type === 'tabs' && schemaTabs.length > 0 ? (
+            // 标签页布局
+            <Tabs value={selectedConfigTab} onValueChange={handleConfigTabChange}>
+              <TabsList>
+                {schemaTabs.map(tab => (
+                  <TabsTrigger key={tab.id} value={tab.id}>
+                    {resolveLocalizedText(tab.title, language, tab.id, tab.i18n, 'title')}
+                    {tab.badge && (
+                      <Badge variant="secondary" className="ml-2 text-xs">
+                        {tab.badge}
+                      </Badge>
+                    )}
+                  </TabsTrigger>
+                ))}
+              </TabsList>
+              {schemaTabs.map(tab => (
+                <TabsContent key={tab.id} value={tab.id} className="space-y-4 mt-4">
+                  {tab.sections.map(sectionName => {
+                    const section = schema.sections[sectionName]
+                    if (!section) return null
+                    return (
+                      <SectionRenderer
+                        key={sectionName}
+                        sectionName={sectionName}
+                        section={section}
+                        config={config}
+                        onChange={handleFieldChange}
+                      />
+                    )
+                  })}
+                </TabsContent>
+              ))}
+            </Tabs>
+          ) : (
+            // 自动布局
+            <div className="space-y-4">
+              {sortedSections.map(([sectionName, section]) => (
+                <SectionRenderer
+                  key={sectionName}
+                  sectionName={sectionName}
+                  section={section}
+                  config={config}
+                  onChange={handleFieldChange}
+                />
+              ))}
+            </div>
+          )}
+          </>
+          )}
+        </TabsContent>
+        <TabsContent value="details" className="mt-4">
+          <Card>
+            <CardHeader>
+              <CardTitle>插件详情</CardTitle>
+              <CardDescription>{plugin.manifest.description || '暂无描述'}</CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              <div className="grid gap-3 sm:grid-cols-2">
+                {pluginDetailItems.map((item) => (
+                  <div key={item.label} className="min-w-0 rounded-md border bg-muted/20 px-3 py-2">
+                    <div className="text-xs font-medium text-muted-foreground">{item.label}</div>
+                    <div className="mt-1 break-words text-sm">{item.value}</div>
+                  </div>
+                ))}
+              </div>
+              {(pluginHomepageUrl || pluginRepositoryUrl || manifestUrls?.documentation || manifestUrls?.issues) && (
+                <div className="flex flex-wrap gap-2">
+                  {pluginHomepageUrl && (
+                    <Button variant="outline" size="sm" asChild>
+                      <a href={pluginHomepageUrl} target="_blank" rel="noreferrer">主页</a>
+                    </Button>
+                  )}
+                  {pluginRepositoryUrl && (
+                    <Button variant="outline" size="sm" asChild>
+                      <a href={pluginRepositoryUrl} target="_blank" rel="noreferrer">仓库</a>
+                    </Button>
+                  )}
+                  {manifestUrls?.documentation && (
+                    <Button variant="outline" size="sm" asChild>
+                      <a href={manifestUrls.documentation} target="_blank" rel="noreferrer">文档</a>
+                    </Button>
+                  )}
+                  {manifestUrls?.issues && (
+                    <Button variant="outline" size="sm" asChild>
+                      <a href={manifestUrls.issues} target="_blank" rel="noreferrer">问题反馈</a>
+                    </Button>
+                  )}
+                </div>
+              )}
+            </CardContent>
+          </Card>
+        </TabsContent>
+      </Tabs>
 
       <Dialog
         open={internalLeavePromptOpen || navigationBlocker.status === 'blocked'}
@@ -1114,7 +1193,6 @@ function PluginConfigPageContent() {
     if (!loading) {
       void checkPluginUpdates()
     }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loading])
 
   useEffect(() => {
@@ -1167,20 +1245,57 @@ function PluginConfigPageContent() {
   const isPluginLoadSuccess = (plugin: InstalledPlugin) => !isPluginDisabled(plugin) && (
     plugin.load_status === 'success' || plugin.loaded === true
   )
-  const isPluginLoadFailed = (plugin: InstalledPlugin) => !isPluginDisabled(plugin) && !isPluginLoadSuccess(plugin)
+  const isPluginLoading = (plugin: InstalledPlugin) => !isPluginDisabled(plugin) && plugin.load_status === 'loading'
+  const isPluginCircuitOpen = (plugin: InstalledPlugin) => !isPluginDisabled(plugin) && plugin.circuit_status?.state === 'open'
+  const isPluginCircuitHalfOpen = (plugin: InstalledPlugin) => !isPluginDisabled(plugin) && plugin.circuit_status?.state === 'half_open'
+  const isPluginCircuitActive = (plugin: InstalledPlugin) => isPluginCircuitOpen(plugin) || isPluginCircuitHalfOpen(plugin)
+  const isPluginLoadFailed = (plugin: InstalledPlugin) => (
+    !isPluginDisabled(plugin)
+    && !isPluginLoading(plugin)
+    && !isPluginLoadSuccess(plugin)
+  )
   const installedCount = plugins.length
   const disabledCount = plugins.filter(isPluginDisabled).length
   const loadSuccessCount = plugins.filter(isPluginLoadSuccess).length
+  const loadingCount = plugins.filter(isPluginLoading).length
+  const circuitOpenCount = plugins.filter(isPluginCircuitOpen).length
+  const circuitActiveCount = plugins.filter(isPluginCircuitActive).length
   const loadFailedCount = plugins.filter(isPluginLoadFailed).length
-  const enabledCount = loadSuccessCount
-  const loadTotalCount = loadSuccessCount + loadFailedCount
+  const enabledCount = installedCount - disabledCount
+  const loadTotalCount = loadSuccessCount + loadFailedCount + loadingCount + circuitActiveCount
   const loadSuccessPercent = loadTotalCount > 0 ? (loadSuccessCount / loadTotalCount) * 100 : 0
   const loadFailedPercent = loadTotalCount > 0 ? (loadFailedCount / loadTotalCount) * 100 : 0
+  const loadingPercent = loadTotalCount > 0 ? (loadingCount / loadTotalCount) * 100 : 0
+  const circuitPercent = loadTotalCount > 0 ? (circuitActiveCount / loadTotalCount) * 100 : 0
+  const showsCircuitSummary = circuitOpenCount > 0
+  const modernLoadSummaryLabel = [
+    `加载成功 ${loadSuccessCount} 个`,
+    `加载中 ${loadingCount} 个`,
+    showsCircuitSummary ? `熔断中 ${circuitOpenCount} 个` : '',
+    `加载失败 ${loadFailedCount} 个`,
+  ].filter(Boolean).join('，')
+  const futureRetroPluginSummaryLabel = [
+    `已安装 ${installedCount} 个插件`,
+    `已启用 ${enabledCount} 个`,
+    `已禁用 ${disabledCount} 个`,
+    `加载中 ${loadingCount} 个`,
+    showsCircuitSummary ? `熔断中 ${circuitOpenCount} 个` : '',
+    `启动失败 ${loadFailedCount} 个`,
+  ].filter(Boolean).join('，')
   const isModernDashboardStyle = themeConfig.dashboardStyle === 'modern'
   const isFutureRetroDashboardStyle = themeConfig.dashboardStyle === 'future-retro'
   const getPluginStatusBarClassName = (plugin: InstalledPlugin) => {
     if (isPluginDisabled(plugin)) {
       return 'bg-muted-foreground/45'
+    }
+    if (isPluginCircuitOpen(plugin)) {
+      return 'bg-orange-500'
+    }
+    if (isPluginCircuitHalfOpen(plugin)) {
+      return 'bg-yellow-500'
+    }
+    if (isPluginLoading(plugin)) {
+      return 'bg-sky-500'
     }
     if (isPluginLoadFailed(plugin)) {
       return 'bg-red-500'
@@ -1191,19 +1306,59 @@ function PluginConfigPageContent() {
     if (isPluginDisabled(plugin)) {
       return '已禁用'
     }
+    if (isPluginCircuitOpen(plugin)) {
+      const remainingSec = Math.ceil(plugin.circuit_status?.remaining_sec ?? 0)
+      return remainingSec > 0 ? `熔断中 ${remainingSec}s` : '熔断中'
+    }
+    if (isPluginCircuitHalfOpen(plugin)) {
+      return '半开测试'
+    }
+    if (isPluginLoading(plugin)) {
+      return '加载中'
+    }
     if (isPluginLoadFailed(plugin)) {
       return '启动失败'
     }
     return '已启用'
   }
-  const getPluginStatusMeta = (plugin: InstalledPlugin) => {
+  const getPluginStatusMeta = (plugin: InstalledPlugin): PluginStatusMeta => {
     if (isPluginDisabled(plugin)) {
       return { dotClassName: 'bg-muted-foreground/45', label: '已禁用' }
     }
-    if (isPluginLoadSuccess(plugin)) {
-      return { dotClassName: 'bg-emerald-500 shadow-[0_0_0_3px_rgba(16,185,129,0.16)]', label: '加载成功' }
+    if (isPluginCircuitOpen(plugin)) {
+      const remainingSec = Math.ceil(plugin.circuit_status?.remaining_sec ?? 0)
+      return {
+        dotClassName: 'bg-orange-500',
+        label: remainingSec > 0 ? `熔断中 ${remainingSec}s` : '熔断中',
+        badgeClassName: 'border-orange-600 text-orange-600',
+        icon: 'circuit' as const,
+      }
     }
-    return { dotClassName: 'bg-red-500 shadow-[0_0_0_3px_rgba(239,68,68,0.16)]', label: '加载失败' }
+    if (isPluginCircuitHalfOpen(plugin)) {
+      return {
+        dotClassName: 'bg-yellow-500',
+        label: '半开测试',
+        badgeClassName: 'border-yellow-600 text-yellow-700',
+        icon: 'warning' as const,
+      }
+    }
+    if (isPluginLoading(plugin)) {
+      return {
+        dotClassName: 'bg-sky-500',
+        label: '加载中',
+        badgeClassName: 'border-sky-600 text-sky-600',
+        icon: 'loading' as const,
+      }
+    }
+    if (isPluginLoadSuccess(plugin)) {
+      return { dotClassName: 'bg-emerald-500', label: '加载成功', showsBadge: false }
+    }
+    return {
+      dotClassName: 'bg-red-500',
+      label: '加载失败',
+      badgeClassName: 'border-red-600 text-red-600',
+      icon: 'warning' as const,
+    }
   }
   const getPluginRepositoryUrl = (plugin: InstalledPlugin): string | undefined => {
     const marketPlugin = marketPluginsById[plugin.id] || (plugin.manifest.id ? marketPluginsById[plugin.manifest.id] : undefined)
@@ -1236,13 +1391,12 @@ function PluginConfigPageContent() {
     ? uniqueFilteredPlugins.filter((plugin) => getPluginUpdateState(plugin).hasUpdate)
     : uniqueFilteredPlugins
 
-  const stopPluginActionEvent = (event: React.MouseEvent<HTMLButtonElement>) => {
+  const stopPluginActionEvent = (event: React.MouseEvent<HTMLElement>) => {
     event.preventDefault()
     event.stopPropagation()
   }
 
-  const handleTogglePlugin = async (plugin: InstalledPlugin, event: React.MouseEvent<HTMLButtonElement>) => {
-    stopPluginActionEvent(event)
+  const performTogglePlugin = async (plugin: InstalledPlugin) => {
     setActingPluginId(plugin.id)
     try {
       const toggleResult = await togglePlugin(plugin.id)
@@ -1479,8 +1633,8 @@ function PluginConfigPageContent() {
   return (
     <ScrollArea className="h-full">
       <div className="space-y-4 sm:space-y-6 p-4 sm:p-6">
-        <div className="flex flex-wrap items-center gap-3">
-          <div className="relative min-w-0 flex-1 basis-72">
+        <div className="flex flex-nowrap items-center gap-2 sm:gap-3">
+          <div className="relative min-w-0 flex-1 basis-0 sm:basis-72">
             <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
             <Input
               placeholder="搜索插件..."
@@ -1491,7 +1645,7 @@ function PluginConfigPageContent() {
           </div>
           <div
             data-dashboard-input="true"
-            className="border-input flex h-9 shrink-0 items-center gap-2 whitespace-nowrap rounded-md border bg-transparent px-3 py-1 text-sm font-medium shadow-sm transition-colors"
+            className="border-input flex h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border bg-transparent px-2 py-1 text-sm font-medium shadow-sm transition-colors sm:gap-2 sm:px-3"
           >
             <Label htmlFor="show-update-only" className="cursor-pointer text-sm font-medium">
               有更新
@@ -1506,6 +1660,7 @@ function PluginConfigPageContent() {
           <Button
             variant="outline"
             size="icon"
+            className="shrink-0"
             onClick={loadPlugins}
             aria-label="刷新"
             title="刷新"
@@ -1525,15 +1680,23 @@ function PluginConfigPageContent() {
                 </span>
                 <span>已启用 <strong className="text-emerald-600">{enabledCount}</strong> 个</span>
                 <span>已禁用 <strong className="text-muted-foreground">{disabledCount}</strong> 个</span>
+                <span>加载中 <strong className="text-sky-600">{loadingCount}</strong> 个</span>
+                {showsCircuitSummary && (
+                  <span>熔断中 <strong className="text-orange-600">{circuitOpenCount}</strong> 个</span>
+                )}
               </div>
               <div
                 className="flex items-center gap-3 border-t pt-3 text-sm"
-                aria-label={`加载成功 ${loadSuccessCount} 个，加载失败 ${loadFailedCount} 个`}
+                aria-label={modernLoadSummaryLabel}
               >
-                <span className="sr-only">加载成功 {loadSuccessCount} 个，加载失败 {loadFailedCount} 个</span>
+                <span className="sr-only">
+                  {modernLoadSummaryLabel}
+                </span>
                 <strong className="w-8 text-right text-emerald-600">{loadSuccessCount}</strong>
                 <div className="flex h-3 min-w-28 flex-1 overflow-hidden bg-muted" aria-hidden="true">
                   <div className="bg-emerald-500" style={{ width: `${loadSuccessPercent}%` }} />
+                  <div className="bg-sky-500" style={{ width: `${loadingPercent}%` }} />
+                  <div className="bg-orange-500" style={{ width: `${circuitPercent}%` }} />
                   <div className="bg-red-500" style={{ width: `${loadFailedPercent}%` }} />
                 </div>
                 <strong className="w-8 text-red-600">{loadFailedCount}</strong>
@@ -1544,10 +1707,10 @@ function PluginConfigPageContent() {
           <div className="space-y-3">
             <div
               className="space-y-2"
-              aria-label={`已安装 ${installedCount} 个插件，已启用 ${enabledCount} 个，已禁用 ${disabledCount} 个，启动失败 ${loadFailedCount} 个`}
+              aria-label={futureRetroPluginSummaryLabel}
             >
               <span className="sr-only">
-                已启用 {enabledCount} 个，已禁用 {disabledCount} 个，启动失败 {loadFailedCount} 个
+                {futureRetroPluginSummaryLabel}
               </span>
               <div className="flex h-3 w-full overflow-hidden bg-muted" aria-hidden="true">
                 {plugins.length > 0 ? (
@@ -1577,6 +1740,16 @@ function PluginConfigPageContent() {
                   禁用 <strong className="text-muted-foreground">{disabledCount}</strong> 个
                 </span>
                 <span className="flex items-center gap-1.5">
+                  <span className="h-2 w-2 rounded-full bg-sky-500" />
+                  加载中 <strong className="text-sky-600">{loadingCount}</strong> 个
+                </span>
+                {showsCircuitSummary && (
+                  <span className="flex items-center gap-1.5">
+                    <span className="h-2 w-2 rounded-full bg-orange-500" />
+                    熔断中 <strong className="text-orange-600">{circuitOpenCount}</strong> 个
+                  </span>
+                )}
+                <span className="flex items-center gap-1.5">
                   <span className="h-2 w-2 rounded-full bg-red-500" />
                   启动失败 <strong className="text-red-600">{loadFailedCount}</strong> 个
                 </span>
@@ -1603,7 +1776,7 @@ function PluginConfigPageContent() {
             </div>
           </div>
         ) : (
-          <div className="space-y-3">
+          <div className="divide-y divide-border/80">
             {visiblePlugins.map(plugin => {
               const statusMeta = getPluginStatusMeta(plugin)
               const pluginActing = actingPluginId === plugin.id
@@ -1612,9 +1785,10 @@ function PluginConfigPageContent() {
               return (
               <div
                 key={plugin.id}
-                className={`relative flex min-h-32 cursor-pointer flex-col justify-between gap-4 p-5 transition-colors hover:bg-muted/50 sm:min-h-0 sm:flex-row sm:items-center sm:p-4 ${
-                  isFutureRetroDashboardStyle ? 'border-[3px] border-[#0b5a66]' : 'rounded-lg border'
-                } ${isPluginDisabled(plugin) ? 'opacity-70' : ''}`}
+                data-plugin-list-item="true"
+                className={`relative flex cursor-pointer flex-col justify-between gap-2 py-2.5 transition-all duration-150 ease-out hover:-translate-y-0.5 hover:bg-muted/55 hover:shadow-md focus-visible:-translate-y-0.5 focus-visible:bg-muted/55 focus-visible:outline-none focus-visible:shadow-md sm:min-h-0 sm:flex-row sm:items-center sm:gap-3 sm:px-2 sm:py-3 ${
+                  isPluginDisabled(plugin) ? 'opacity-70' : ''
+                }`}
                 role="button"
                 tabIndex={0}
                 onClick={() => openPluginConfig(plugin)}
@@ -1628,41 +1802,62 @@ function PluginConfigPageContent() {
                     title={statusMeta.label}
                     aria-label={statusMeta.label}
                   />
-                  <PluginIcon pluginId={plugin.id} manifest={plugin.manifest} installed className="h-12 w-12 sm:h-10 sm:w-10" />
+                  <div className="flex w-12 flex-shrink-0 flex-col items-center gap-1 sm:w-10">
+                    <PluginIcon pluginId={plugin.id} manifest={plugin.manifest} installed className="h-12 w-12 sm:h-10 sm:w-10" />
+                    <span className="text-muted-foreground text-[0.65rem] leading-none">
+                      v{plugin.manifest.version}
+                    </span>
+                  </div>
                   <div className="min-w-0 flex-1 space-y-2 sm:space-y-1">
                     <div className="flex min-w-0 flex-wrap items-center gap-2">
                       <h3 className="min-w-0 break-words text-sm font-medium leading-snug sm:truncate sm:text-base">
                         {plugin.manifest.name}
                       </h3>
-                      <Badge variant="secondary" className="text-xs flex-shrink-0">
-                        v{plugin.manifest.version}
-                      </Badge>
                       <Badge variant="outline" className="text-xs flex-shrink-0">
                         {getPluginTypeLabel(plugin)}
                       </Badge>
+                      {statusMeta.showsBadge !== false && (
+                        <Badge
+                          variant="outline"
+                          className={`text-xs flex-shrink-0 gap-1 ${statusMeta.badgeClassName ?? ''}`}
+                        >
+                          {statusMeta.icon === 'loading' && <Loader2 className="h-3 w-3 animate-spin" />}
+                          {statusMeta.icon === 'warning' && <AlertCircle className="h-3 w-3" />}
+                          {statusMeta.icon === 'circuit' && <AlertTriangle className="h-3 w-3" />}
+                          {statusMeta.label}
+                        </Badge>
+                      )}
                     </div>
                     <p className="line-clamp-2 text-sm leading-relaxed text-muted-foreground sm:truncate sm:leading-normal">
                       {plugin.manifest.description || '暂无描述'}
                     </p>
                   </div>
                 </div>
-                <div className="grid grid-cols-2 gap-2 border-t pt-3 sm:flex sm:flex-shrink-0 sm:items-center sm:justify-end sm:border-t-0 sm:pt-0">
-                  <Button variant="ghost" size="sm" className="min-w-24 sm:min-w-0">
+                <div className="flex items-center justify-end gap-2 border-t pt-2 sm:flex-shrink-0 sm:border-t-0 sm:pt-0">
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="h-9 w-9 p-0"
+                    title="配置"
+                    aria-label="配置"
+                    onClick={() => openPluginConfig(plugin)}
+                  >
                     <Settings className="h-4 w-4" />
                   </Button>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    disabled={pluginActing}
-                    onClick={(event) => handleTogglePlugin(plugin, event)}
+                  <div
+                    className="flex h-9 w-9 items-center justify-center"
+                    title={pluginDisabled ? '启动插件' : '关闭插件'}
                   >
-                    {pluginActing ? (
-                      <Loader2 className="mr-1 h-4 w-4 animate-spin" />
-                    ) : (
-                      <Power className="mr-1 h-4 w-4" />
-                    )}
-                    {pluginDisabled ? '启动' : '关闭'}
-                  </Button>
+                    {pluginActing && <Loader2 className="h-4 w-4 animate-spin" />}
+                    <Switch
+                      data-plugin-list-switch="true"
+                      checked={!pluginDisabled}
+                      disabled={pluginActing}
+                      aria-label={pluginDisabled ? '启动插件' : '关闭插件'}
+                      onClick={(event) => event.stopPropagation()}
+                      onCheckedChange={() => void performTogglePlugin(plugin)}
+                    />
+                  </div>
                   <Button
                     variant="outline"
                     size="sm"

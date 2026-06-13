@@ -22,10 +22,6 @@ from src.common.logger import get_logger
 from src.common.prompt_i18n import load_prompt
 from src.config.config import global_config
 from src.core.tooling import ToolAvailabilityContext, ToolExecutionContext, ToolExecutionResult, ToolInvocation, ToolSpec
-from src.learners.behavior_pattern_store import (
-    BEHAVIOR_REFERENCE_DISPLAY_PREFIX,
-    BEHAVIOR_REFERENCE_SOURCE,
-)
 from src.learners.behavior_selector import behavior_pattern_selector
 from src.llm_models.exceptions import ReqAbortException, RespNotOkException
 from src.llm_models.payload_content.tool_option import ToolCall
@@ -93,8 +89,11 @@ BEHAVIOR_SCENARIO_CONSTRAINT_TEXT = (
     "【行为表现情景分析任务约束】\n"
     "你现在不是主 planner，不要续写聊天、不要判断是否需要回复、不要选择行为表现。\n"
     "你只负责把当前上下文抽象成行为表现检索用的场景画像。\n"
-    "只能输出 JSON 对象，字段必须包含 summary、user_intent、conversation_phase、domain_tags、"
-    "behavior_needs、risk_flags、avoid_behaviors、retrieval_query、confidence。"
+    "只能输出 JSON 对象，字段必须包含 summary、tag_clusters、need、other_traits、confidence；"
+    "tag_clusters 只表示领域概念，每项只能包含 tag_name、tag_aliases；"
+    "need 单独输出为包含 tag_name、tag_aliases 的对象；"
+    "other_traits 表示他人的特点和态度，输出 tag_name、tag_aliases 数组；"
+    "不要输出 kind、phase、risk、tags、name 或 cluster_key。"
 )
 
 
@@ -210,6 +209,7 @@ class MaisakaReasoningEngine:
                 tool_definitions=[],
             )
         else:
+            filtered_context_messages = self._filter_behavior_scenario_context_messages(context_messages)
             sub_agent = MaisakaChatLoopService(
                 chat_system_prompt=system_prompt,
                 session_id=str(self._runtime.session_id or ""),
@@ -217,7 +217,7 @@ class MaisakaReasoningEngine:
                 model_task_name="planner",
             )
             response = await sub_agent.chat_loop_step(
-                [*context_messages, constraint_message],
+                [*filtered_context_messages, constraint_message],
                 request_kind="behavior_scenario_analyzer",
                 tool_definitions=[],
                 max_context_size=self._runtime._max_context_size,
@@ -228,6 +228,19 @@ class MaisakaReasoningEngine:
             output_content=response_text,
         )
         return response_text
+
+    @staticmethod
+    def _filter_behavior_scenario_context_messages(
+        context_messages: list[LLMContextMessage],
+    ) -> list[LLMContextMessage]:
+        """场景概括只看真实聊天消息，不混入参考、assistant 或工具历史。"""
+
+        allowed_source_kinds = {"user", "guided_reply", "outbound_send"}
+        return [
+            message
+            for message in context_messages
+            if isinstance(message, SessionBackedMessage) and message.source_kind in allowed_source_kinds
+        ]
 
     def _log_behavior_scenario_prompt_preview(
         self,
@@ -273,20 +286,23 @@ class MaisakaReasoningEngine:
         )
         logger.info(f"{self._runtime.log_prefix} 行为表现情景分析请求预览已生成，已在控制台显示可点击链接")
 
-    def _clear_behavior_reference_messages(self, history: Optional[list[LLMContextMessage]] = None) -> int:
+    def _clear_behavior_reference_messages(
+        self,
+        history: Optional[list[LLMContextMessage]] = None,
+    ) -> list[ReferenceMessage]:
         """清理当前历史中的行为表现参考，下一次裁切会写入新的参考。"""
 
         target_history = self._runtime._chat_history if history is None else history
         retained_history: list[LLMContextMessage] = []
-        removed_count = 0
+        removed_messages: list[ReferenceMessage] = []
         for message in target_history:
-            if isinstance(message, ReferenceMessage) and message.source == BEHAVIOR_REFERENCE_SOURCE:
-                removed_count += 1
+            if isinstance(message, ReferenceMessage) and message.source == "behavior_pattern":
+                removed_messages.append(message)
                 continue
             retained_history.append(message)
-        if removed_count:
+        if removed_messages:
             target_history[:] = retained_history
-        return removed_count
+        return removed_messages
 
     def _insert_behavior_reference_message(
         self,
@@ -305,7 +321,7 @@ class MaisakaReasoningEngine:
             timestamp=datetime.now(),
             reference_type=ReferenceMessageType.BEHAVIOR_PATTERN,
             remaining_uses_value=None,
-            display_prefix=BEHAVIOR_REFERENCE_DISPLAY_PREFIX,
+            display_prefix="[行为表现参考]",
         )
         if history is None:
             self._runtime._chat_history.append(message)
@@ -1652,8 +1668,9 @@ class MaisakaReasoningEngine:
         elif process_result.removed_messages:
             logger.debug(f"{self._runtime.log_prefix} 中期聊天记录摘要未启用，跳过摘要生成")
 
+        removed_behavior_reference_messages: list[ReferenceMessage] = []
         if process_result.removed_messages:
-            self._clear_behavior_reference_messages(final_history)
+            removed_behavior_reference_messages = self._clear_behavior_reference_messages(final_history)
             try:
                 reference_message = await self._select_behavior_reference_message(
                     selected_history=final_history,
@@ -1672,8 +1689,12 @@ class MaisakaReasoningEngine:
             process_result.remaining_context_count,
         )
         if process_result.removed_messages:
+            learning_messages = [
+                *removed_behavior_reference_messages,
+                *process_result.removed_messages,
+            ]
             asyncio.create_task(
-                self._runtime._trigger_trimmed_history_learning(process_result.removed_messages)
+                self._runtime._trigger_trimmed_history_learning(learning_messages)
             )
 
     @staticmethod
@@ -2052,6 +2073,10 @@ class MaisakaReasoningEngine:
         if not history_content:
             history_content = "工具执行成功。" if result.success else f"工具 {tool_call.func_name} 执行失败。"
 
+        normalized_metadata = self._normalize_tool_record_value(result.metadata)
+        if not isinstance(normalized_metadata, dict):
+            normalized_metadata = {}
+
         self._runtime._chat_history.append(
             ToolResultMessage(
                 content=history_content,
@@ -2059,6 +2084,7 @@ class MaisakaReasoningEngine:
                 tool_call_id=tool_call.call_id,
                 tool_name=tool_call.func_name,
                 success=result.success,
+                metadata=normalized_metadata,
             )
         )
         self._append_tool_result_media_messages(tool_call, result)

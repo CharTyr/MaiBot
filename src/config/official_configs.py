@@ -268,6 +268,8 @@ class VisualConfig(ConfigBase):
         json_schema_extra={
             "x-widget": "select",
             "x-icon": "git-branch",
+            "x-layout": "inline-right",
+            "x-input-width": "12rem",
             "x-option-descriptions": VISUAL_MODE_OPTION_DESCRIPTIONS,
             "x-row": "visual-modes",
         },
@@ -279,6 +281,8 @@ class VisualConfig(ConfigBase):
         json_schema_extra={
             "x-widget": "select",
             "x-icon": "git-branch",
+            "x-layout": "inline-right",
+            "x-input-width": "12rem",
             "x-option-descriptions": VISUAL_MODE_OPTION_DESCRIPTIONS,
             "x-row": "visual-modes",
         },
@@ -307,6 +311,8 @@ class VisualConfig(ConfigBase):
         json_schema_extra={
             "x-widget": "input",
             "x-icon": "timer",
+            "x-layout": "inline-right",
+            "x-input-width": "7.5rem",
             "label": {
                 "zh_CN": "识图最长等待时间",
                 "en_US": "Max image recognition wait time",
@@ -518,7 +524,7 @@ class ChatConfig(ConfigBase):
             "x-widget": "input",
             "x-icon": "layers",
             "x-layout": "inline-right",
-            "x-input-width": "12rem",
+            "x-input-width": "6.5rem",
             "x-row": "context-sizes",
         },
     )
@@ -535,7 +541,7 @@ class ChatConfig(ConfigBase):
             "x-widget": "input",
             "x-icon": "layers",
             "x-layout": "inline-right",
-            "x-input-width": "12rem",
+            "x-input-width": "6.5rem",
             "x-row": "context-sizes",
         },
     )
@@ -583,7 +589,7 @@ class ChatConfig(ConfigBase):
             "x-widget": "input",
             "x-icon": "archive",
             "x-layout": "inline-right",
-            "x-input-width": "12rem",
+            "x-input-width": "6.5rem",
             "x-row": "context-sizes",
         },
     )
@@ -2011,6 +2017,89 @@ class AMemorixThresholdConfig(ConfigBase):
     """是否启用自动阈值调整"""
 
 
+class AMemorixRetrievalSubtypeFilterConfig(ConfigBase):
+    """A_Memorix 检索结果分类型聊天过滤配置"""
+
+    enabled: bool = Field(
+        default=False,
+        json_schema_extra={
+            "label": {
+                "zh_CN": "启用结果过滤",
+                "en_US": "Enable result filter",
+                "ja_JP": "結果フィルターを有効化",
+            },
+        },
+    )
+    """是否启用当前检索结果类型的聊天过滤"""
+
+    mode: Literal["blacklist", "whitelist"] = Field(
+        default="blacklist",
+        json_schema_extra={
+            "label": {
+                "zh_CN": "过滤模式",
+                "en_US": "Filter mode",
+                "ja_JP": "フィルターモード",
+            },
+        },
+    )
+    """过滤模式"""
+
+    chats: list[str] = Field(
+        default_factory=lambda: [],
+        json_schema_extra={
+            "label": {
+                "zh_CN": "聊天流列表",
+                "en_US": "Chat stream list",
+                "ja_JP": "チャットストリーム一覧",
+            },
+        },
+    )
+    """聊天流列表"""
+
+
+class AMemorixRetrievalFilterConfig(ConfigBase):
+    """A_Memorix 检索结果后置聊天过滤配置"""
+
+    chat_stream: AMemorixRetrievalSubtypeFilterConfig = Field(
+        default_factory=AMemorixRetrievalSubtypeFilterConfig,
+        json_schema_extra={
+            "label": {
+                "zh_CN": "普通聊天流记忆",
+                "en_US": "Chat stream memory",
+                "ja_JP": "通常チャット記憶",
+            },
+            "x-collapsed-by-default": True,
+        },
+    )
+    """普通 paragraph/relation 命中的检索后置过滤"""
+
+    chat_summary: AMemorixRetrievalSubtypeFilterConfig = Field(
+        default_factory=AMemorixRetrievalSubtypeFilterConfig,
+        json_schema_extra={
+            "label": {
+                "zh_CN": "聊天总结记忆",
+                "en_US": "Chat summary memory",
+                "ja_JP": "チャット要約記憶",
+            },
+            "x-collapsed-by-default": True,
+        },
+    )
+    """聊天总结命中的检索后置过滤"""
+
+    episode: AMemorixRetrievalSubtypeFilterConfig = Field(
+        default_factory=AMemorixRetrievalSubtypeFilterConfig,
+        json_schema_extra={
+            "label": {
+                "zh_CN": "Episode 记忆",
+                "en_US": "Episode memory",
+                "ja_JP": "Episode 記憶",
+            },
+            "x-collapsed-by-default": True,
+        },
+    )
+    """Episode 命中的检索后置过滤"""
+
+
 class AMemorixFilterConfig(ConfigBase):
     """A_Memorix 聊天过滤配置"""
 
@@ -2049,6 +2138,19 @@ class AMemorixFilterConfig(ConfigBase):
         },
     )
     """聊天流列表"""
+
+    retrieval: AMemorixRetrievalFilterConfig = Field(
+        default_factory=AMemorixRetrievalFilterConfig,
+        json_schema_extra={
+            "label": {
+                "zh_CN": "检索结果过滤",
+                "en_US": "Retrieval result filter",
+                "ja_JP": "検索結果フィルター",
+            },
+            "x-collapsed-by-default": True,
+        },
+    )
+    """仅对检索结果生效的分类型聊天过滤，不影响写入和后台生成"""
 
 
 class AMemorixSharedMemoryGroupConfig(ConfigBase):
@@ -3046,7 +3148,6 @@ class ExpressionConfig(ConfigBase):
             "x-icon": "list",
         },
     )
-    """_wrap_表达学习配置列表，支持按聊天流配置"""
 
     expression_groups: list[ChatStreamGroup] = Field(
         default_factory=list,
@@ -3422,6 +3523,16 @@ class ResponseSplitterConfig(ConfigBase):
         },
     )
     """回复允许的最大句子数"""
+
+    max_split_num: int = Field(
+        default=3,
+        ge=1,
+        json_schema_extra={
+            "x-widget": "input",
+            "x-icon": "list",
+        },
+    )
+    """回复最多分割条数"""
 
     enable_kaomoji_protection: bool = Field(
         default=False,

@@ -1,7 +1,7 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { parse as parseToml } from 'smol-toml'
 
-import { AlertDescription, Alert } from '@/components/ui/alert'
+import { Alert, AlertDescription } from '@/components/ui/alert'
 import {
   AlertDialog,
   AlertDialogAction,
@@ -14,6 +14,7 @@ import {
   AlertDialogTrigger,
 } from '@/components/ui/alert-dialog'
 import { Button } from '@/components/ui/button'
+import { DashboardTabBar, DashboardTabTrigger } from '@/components/ui/dashboard-tabs'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { ThinkingIllustration } from '@/components/ui/thinking-illustration'
@@ -39,6 +40,9 @@ import type { ConfigSchema } from '@/types/config-schema'
 import {
   AliasNamesHook,
   AMemorixSharedMemoryGroupsHook,
+  AMemorixRetrievalChatsHook,
+  AMemorixRetrievalFilterMirrorHook,
+  BehaviorFocusGroupsHook,
   BotPlatformAccountsHook,
   ChatPromptsHook,
   ChatTalkValueRulesHook,
@@ -164,9 +168,6 @@ function BotConfigPageContent() {
   const [sourceCode, setSourceCode] = useState<string>('')
   const [hasTomlError, setHasTomlError] = useState(false)
   const [tomlErrorMessage, setTomlErrorMessage] = useState<string>('')
-  const [restartNoticeVisible, setRestartNoticeVisible] = useState(
-    () => localStorage.getItem('bot-config-restart-notice-dismissed') !== 'true'
-  )
   const { toast } = useToast()
   const { triggerRestart, isRestarting } = useRestart()
 
@@ -435,11 +436,18 @@ function BotConfigPageContent() {
       ['personality.multiple_reply_style', MultipleReplyStyleHook],
       ['chat.chat_prompts', ChatPromptsHook],
       ['chat.talk_value_rules', ChatTalkValueRulesHook],
+      ['experimental.focus_groups', BehaviorFocusGroupsHook],
       ['expression.expression_groups', ExpressionGroupsHook],
       ['expression.learning_list', ExpressionLearningListHook],
       ['jargon.jargon_groups', JargonGroupsHook],
       ['jargon.learning_list', JargonLearningListHook],
       ['a_memorix.shared_memory_groups', AMemorixSharedMemoryGroupsHook],
+      ['a_memorix.integration', AMemorixRetrievalFilterMirrorHook, 'wrapper'],
+      ['a_memorix.retrieval', AMemorixRetrievalFilterMirrorHook, 'wrapper'],
+      ['a_memorix.episode', AMemorixRetrievalFilterMirrorHook, 'wrapper'],
+      ['a_memorix.filter.retrieval.chat_stream.chats', AMemorixRetrievalChatsHook],
+      ['a_memorix.filter.retrieval.chat_summary.chats', AMemorixRetrievalChatsHook],
+      ['a_memorix.filter.retrieval.episode.chats', AMemorixRetrievalChatsHook],
       ['keyword_reaction.keyword_rules', KeywordRulesHook],
       ['keyword_reaction.regex_rules', RegexRulesHook],
       ['mcp.client.roots.items', MCPRootItemsHook],
@@ -637,11 +645,6 @@ function BotConfigPageContent() {
     await triggerRestart()
   }
 
-  const dismissRestartNotice = () => {
-    localStorage.setItem('bot-config-restart-notice-dismissed', 'true')
-    setRestartNoticeVisible(false)
-  }
-
   const handleReloadFromFile = async () => {
     cancelPendingAutoSave()
     await loadConfig()
@@ -812,13 +815,13 @@ function BotConfigPageContent() {
                 onValueChange={(v) => handleModeChange(v as 'visual' | 'source')}
                 className="w-full min-w-0 sm:w-[14rem]"
               >
-                <TabsList className="grid h-8 w-full grid-cols-2 sm:h-9">
-                  <TabsTrigger value="visual" className="px-2 text-xs">
-                    <Layout className="mr-1 h-3 w-3 sm:h-4 sm:w-4" />
+                <TabsList data-config-bot-mode-tabs="true" className="grid h-9 w-full grid-cols-2">
+                  <TabsTrigger value="visual" className="px-2 text-sm">
+                    <Layout className="mr-1 h-4 w-4" />
                     可视化
                   </TabsTrigger>
-                  <TabsTrigger value="source" className="px-2 text-xs">
-                    <Code2 className="mr-1 h-3 w-3 sm:h-4 sm:w-4" />
+                  <TabsTrigger value="source" className="px-2 text-sm">
+                    <Code2 className="mr-1 h-4 w-4" />
                     源代码
                   </TabsTrigger>
                 </TabsList>
@@ -828,17 +831,18 @@ function BotConfigPageContent() {
                 disabled={saving || autoSaving || isRestarting}
                 size="sm"
                 variant="outline"
-                className="min-w-0 flex-1 sm:w-24 sm:flex-none"
+                className="h-9 w-9 flex-none px-0"
+                aria-label="刷新"
+                title="刷新"
               >
-                <RefreshCw className="h-3 w-3 sm:h-4 sm:w-4 mr-1" />
-                刷新
+                <RefreshCw className="h-4 w-4" />
               </Button>
               <Button
                 onClick={editMode === 'visual' ? saveConfig : saveSourceCode}
                 disabled={saving || autoSaving || !hasUnsavedChanges || isRestarting}
                 size="sm"
                 variant="outline"
-                className="min-w-0 flex-1 sm:w-24 sm:flex-none"
+                className="h-9 min-w-0 flex-1 sm:w-24 sm:flex-none"
               >
                 <Save className="h-4 w-4 flex-shrink-0" strokeWidth={2} fill="none" />
                 <span className="ml-1 truncate text-xs sm:text-sm">
@@ -850,7 +854,7 @@ function BotConfigPageContent() {
                   <Button
                     disabled={saving || autoSaving || isRestarting}
                     size="sm"
-                    className="min-w-0 flex-1 sm:w-28 sm:flex-none"
+                    className="h-9 min-w-0 flex-1 sm:w-28 sm:flex-none"
                   >
                     <Power className="h-4 w-4 flex-shrink-0" />
                     <span className="ml-1 truncate text-xs sm:text-sm">
@@ -883,21 +887,6 @@ function BotConfigPageContent() {
             </div>
           </div>
         </div>
-
-        {/* 重启提示 */}
-        {restartNoticeVisible && (
-          <Alert>
-            <Info className="h-4 w-4" />
-            <AlertDescription className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-              <span>
-                配置更新后需要<strong>重启麦麦</strong>才能生效。你可以点击右上角的"保存并重启"按钮一键完成保存和重启。
-              </span>
-              <Button type="button" variant="outline" size="sm" onClick={dismissRestartNotice}>
-                我知道了
-              </Button>
-            </AlertDescription>
-          </Alert>
-        )}
 
         {/* 源代码模式 */}
         {editMode === 'source' && (
@@ -994,6 +983,9 @@ function DynamicConfigTabs(props: DynamicConfigTabsProps) {
   const [expanded, setExpanded] = useState(false)
   const [activeTab, setActiveTab] = useState(tabGroups[0]?.id ?? '')
   const [advancedVisible, setAdvancedVisible] = useState(false)
+  const [tabGuideVisible, setTabGuideVisible] = useState(
+    () => localStorage.getItem('bot-config-tabs-guide-dismissed') !== 'true'
+  )
 
   useEffect(() => {
     if (!tabGroups.some((tab) => tab.id === activeTab)) {
@@ -1005,7 +997,9 @@ function DynamicConfigTabs(props: DynamicConfigTabsProps) {
     return null
   }
 
-  const visibleTabGroups = expanded ? tabGroups : tabGroups.filter((tab) => !tab.advanced)
+  const defaultTabGroups = tabGroups.filter((tab) => !tab.advanced)
+  const expandedTabGroups = tabGroups.filter((tab) => tab.advanced)
+  const visibleTabGroups = expanded ? [...defaultTabGroups, ...expandedTabGroups] : defaultTabGroups
   const hasCollapsibleTabs = tabGroups.some((tab) => tab.advanced)
   const firstExpandedTabId = visibleTabGroups.find((tab) => tab.advanced)?.id
 
@@ -1017,6 +1011,11 @@ function DynamicConfigTabs(props: DynamicConfigTabsProps) {
       }
       return !current
     })
+  }
+
+  const dismissTabGuide = () => {
+    localStorage.setItem('bot-config-tabs-guide-dismissed', 'true')
+    setTabGuideVisible(false)
   }
 
   const renderTabContent = (tab: TabGroup) => {
@@ -1067,56 +1066,63 @@ function DynamicConfigTabs(props: DynamicConfigTabsProps) {
 
   return (
     <Tabs value={activeTab} onValueChange={setActiveTab} className="w-full">
-      <div className="-mx-4 overflow-x-auto px-4 pb-1 sm:mx-0 sm:overflow-x-visible sm:px-0 sm:pb-0">
-        <TabsList className="flex h-auto w-max min-w-full flex-nowrap justify-start gap-1 p-1 transition-all duration-300 ease-out sm:w-full sm:flex-wrap">
-          {visibleTabGroups.map((tab) => {
-            const isExpandedOnlyTab = tab.advanced
-            return (
-              <Fragment key={tab.id}>
-                {tab.id === firstExpandedTabId && (
-                  <span className="mx-1 hidden h-6 w-px bg-border/80 transition-opacity duration-200 sm:block" />
-                )}
-                <TabsTrigger
-                  value={tab.id}
-                  data-config-bot-extra-tab={isExpandedOnlyTab ? 'true' : undefined}
-                  className={cn(
-                    "shrink-0 px-2 py-1.5 text-sm transition-all duration-200 ease-out sm:px-3 sm:py-2 data-[state=active]:shadow-sm",
-                    isExpandedOnlyTab &&
-                      "text-muted-foreground/80 underline decoration-dashed underline-offset-4 decoration-border/80 motion-safe:animate-[config-tab-enter_180ms_ease-out_both] hover:bg-background/70 data-[state=active]:bg-primary/10 data-[state=active]:text-primary data-[state=active]:shadow-none"
-                  )}
-                >
-                  {tab.label}
-                </TabsTrigger>
-              </Fragment>
-            )
-          })}
-          {hasCollapsibleTabs && (
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              className="group h-7 shrink-0 self-center gap-1 px-1.5 text-xs leading-none transition-all duration-200 ease-out sm:px-2"
-              onClick={toggleExpanded}
-            >
-              {expanded ? (
-                <ChevronLeft className="h-3.5 w-3.5 transition-transform duration-200 group-hover:-translate-x-0.5" />
-              ) : (
-                <ChevronRight className="h-3.5 w-3.5 transition-transform duration-200 group-hover:translate-x-0.5" />
+      <DashboardTabBar data-config-bot-tab-list="true" className="sm:flex-wrap">
+        {visibleTabGroups.map((tab) => {
+          const isExpandedOnlyTab = tab.advanced
+          return (
+            <Fragment key={tab.id}>
+              {tab.id === firstExpandedTabId && (
+                <span className="mx-1 hidden h-7 w-[2px] bg-border/90 transition-opacity duration-200 sm:block" />
               )}
-              {expanded ? '收起' : '更多'}
-            </Button>
-          )}
+              <DashboardTabTrigger
+                value={tab.id}
+                data-config-bot-extra-tab={isExpandedOnlyTab ? 'true' : undefined}
+                className={cn(
+                  isExpandedOnlyTab &&
+                    "text-muted-foreground/80 underline decoration-dashed underline-offset-4 decoration-border/80 motion-safe:animate-[config-tab-enter_180ms_ease-out_both] hover:bg-background/70 data-[state=active]:bg-primary/10 data-[state=active]:text-primary data-[state=active]:shadow-none"
+                )}
+              >
+                {tab.label}
+              </DashboardTabTrigger>
+            </Fragment>
+          )
+        })}
+        {hasCollapsibleTabs && (
           <Button
             type="button"
-            variant={advancedVisible ? 'default' : 'outline'}
+            variant="ghost"
             size="sm"
-            className="h-8 shrink-0 px-2 text-xs transition-all duration-200 ease-out sm:ml-auto sm:h-9 sm:px-3"
-            onClick={() => setAdvancedVisible((current) => !current)}
+            className="group h-7 shrink-0 self-center gap-1 px-1.5 text-xs leading-none transition-all duration-200 ease-out sm:px-2"
+            onClick={toggleExpanded}
           >
-            高级设置
+            {expanded ? (
+              <ChevronLeft className="h-3.5 w-3.5 transition-transform duration-200 group-hover:-translate-x-0.5" />
+            ) : (
+              <ChevronRight className="h-3.5 w-3.5 transition-transform duration-200 group-hover:translate-x-0.5" />
+            )}
+            {expanded ? '收起' : '更多'}
           </Button>
-        </TabsList>
-      </div>
+        )}
+        <Button
+          type="button"
+          variant={advancedVisible ? 'default' : 'outline'}
+          size="sm"
+          className="h-7 shrink-0 self-center px-2 text-xs leading-none transition-all duration-200 ease-out sm:ml-auto"
+          onClick={() => setAdvancedVisible((current) => !current)}
+        >
+          高级设置
+        </Button>
+      </DashboardTabBar>
+      {tabGuideVisible && (
+        <div className="mt-2 flex flex-col gap-2 rounded-md border bg-muted/20 px-3 py-2 text-xs text-muted-foreground sm:flex-row sm:items-center sm:justify-between">
+          <span>
+            点击“更多”展开隐藏配置栏目；点击“高级设置”显示高级配置项。
+          </span>
+          <Button type="button" variant="ghost" size="sm" className="h-6 self-start px-2 text-xs sm:self-center" onClick={dismissTabGuide}>
+            我知道了
+          </Button>
+        </div>
+      )}
       {tabGroups.map((tab) => (
         <TabsContent key={tab.id} value={tab.id} className="space-y-4 motion-safe:animate-[config-tab-content-enter_180ms_ease-out_both]">
           {renderTabContent(tab)}
