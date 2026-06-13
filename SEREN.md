@@ -540,3 +540,55 @@ Planner 在特定条件下（上下文窗口中没有 bot 自身消息、活跃�
 **文档/配置：**
 - `SEREN.md`
 - `AGENTS.md`
+
+## 16. Replyer Thought 标签清洗（2026-06-08）
+
+### 问题描述
+
+Gemini 2.5 Pro（）在 replyer 路径输出  标签包裹的思考内容。由于 replyer 的 assistant 回复会被原样写回 chat_history，后续模型看到历史中的  示例后会模仿输出，形成正反馈循环。三个不同模型（Gemini 2.5 Pro、Claude Opus 4、Gemini 3.5 Flash）均被污染。
+
+### 根因
+
+1. Gemini 2.5 Pro 配置了  且  默认为 ，thinking 内容以  标签输出在 response_text 中
+2. Replyer 后处理没有剥除该标签，thinking 内容原样发送给用户并写入 chat_history
+3. 后续模型将历史中的  作为 in-context example 学习
+
+### 修复方式
+
+1. **reply.py 正则清洗**：在  获取后、 前，用正则剥除  标签（含不配对的情况）
+2. **Gemini 配置**： 的  加 
+
+### 改动文件
+
+- （正则剥除 thought 标签）
+- （ 加 ）
+
+### 冲突处理原则
+
+正则清洗是通用防护，建议向上游提交。如果上游采纳则 seren 本地改动可退役。
+
+## 16. Replyer Thought 标签清洗（2026-06-08）
+
+### 问题描述
+
+Gemini 2.5 Pro（char-gemini-2.5-pro）在 replyer 路径输出 thought 标签包裹的思考内容。由于 replyer 的 assistant 回复会被原样写回 chat_history，后续模型看到历史中的 thought 示例后会模仿输出，形成正反馈循环。三个不同模型（Gemini 2.5 Pro、Claude Opus 4、Gemini 3.5 Flash）均被污染。
+
+### 根因
+
+1. Gemini 2.5 Pro 配置了 thinkingBudget=256 且 include_thoughts 默认为 True，thinking 内容以 thought 标签输出在 response_text 中
+2. Replyer 后处理没有剥除该标签，thinking 内容原样发送给用户并写入 chat_history
+3. 后续模型将历史中的 thought 标签作为 in-context example 学习
+
+### 修复方式
+
+1. reply.py 正则清洗：在 reply_text 获取后、post_process 前，用正则剥除 thought 标签（含不配对的情况）
+2. Gemini 配置：char-gemini-2.5-pro 的 extra_params 加 include_thoughts = false
+
+### 改动文件
+
+- src/maisaka/builtin_tool/reply.py（正则剥除 thought 标签）
+- config/model_config.toml（char-gemini-2.5-pro 加 include_thoughts = false）
+
+### 冲突处理原则
+
+正则清洗是通用防护，建议向上游提交。如果上游采纳则 seren 本地改动可退役。

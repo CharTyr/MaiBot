@@ -2,6 +2,7 @@
 
 from typing import Any, List, Optional
 
+import re
 import traceback
 
 from src.chat.replyer.replyer_manager import replyer_manager
@@ -214,6 +215,9 @@ async def handle_tool(
 
     reply_metadata = _build_monitor_metadata(reply_result)
     reply_text = reply_result.completion.response_text.strip() if success else ""
+    # 剥除模型输出的 <thought>...</thought> 标签（含不配对的情况）
+    reply_text = re.sub(r"<thought>.*?(?:</thought>|$)", "", reply_text, flags=re.DOTALL).strip()
+    reply_text = re.sub(r"</thought>", "", reply_text).strip()
     if not reply_text:
         logger.warning(
             f"{tool_ctx.runtime.log_prefix} 回复生成器返回空文本: "
