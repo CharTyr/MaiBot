@@ -285,6 +285,8 @@ OtherRes.txt
 logs
 
 .ruff_cache
+.codex-runtime/
+unsloth_compiled_cache/
 
 .vscode
 
@@ -372,3 +374,4 @@ packages/
 /.venv312
 /src/A_memorix/algorithm_redesign
 agentlite/
+/qwen_mai/

@@ -1,14 +1,11 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useState } from 'react'
+
+import { useMutation, useQuery } from '@tanstack/react-query'
 import { Plus, RefreshCw, Search, Trash2, X } from 'lucide-react'
 
 import { Button } from '@/components/ui/button'
 import { DashboardTabBar, DashboardTabTrigger } from '@/components/ui/dashboard-tabs'
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-} from '@/components/ui/card'
+import { Card, CardContent, CardDescription, CardHeader } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { ScrollArea } from '@/components/ui/scroll-area'
@@ -39,6 +36,7 @@ import {
 } from '@/components/ui/dialog'
 import { Tabs } from '@/components/ui/tabs'
 
+import { useDataList } from '@/hooks/useDataList'
 import { useToast } from '@/hooks/use-toast'
 import {
   banEmoji,
@@ -50,102 +48,64 @@ import {
 } from '@/lib/emoji-api'
 import type { Emoji, EmojiStats, EmojiStatus } from '@/types/emoji'
 
-import {
-  EmojiDetailDialog,
-  EmojiEditDialog,
-  EmojiUploadDialog,
-} from './EmojiDialogs'
+import { EmojiCacheMaintenancePanel } from './EmojiCacheMaintenancePanel'
+import { EmojiDetailDialog, EmojiEditDialog, EmojiUploadDialog } from './EmojiDialogs'
 import { EmojiList } from './EmojiList'
 
+// 表情包筛选项：状态 / 格式 / 排序字段 / 排序方向
+interface EmojiFilters {
+  status: EmojiStatus | 'all'
+  format: string
+  sortBy: string
+  sortOrder: 'desc' | 'asc'
+}
+
 export function EmojiManagementPage() {
-  const [emojiList, setEmojiList] = useState<Emoji[]>([])
-  const [stats, setStats] = useState<EmojiStats | null>(null)
-  const [loading, setLoading] = useState(false)
-  const [page, setPage] = useState(1)
-  const [total, setTotal] = useState(0)
-  const [pageSize, setPageSize] = useState(20)
-  const [statusFilter, setStatusFilter] = useState<EmojiStatus | 'all'>('adopted')
-  const [formatFilter, setFormatFilter] = useState<string>('all')
-  const [searchInput, setSearchInput] = useState('')
-  const [searchKeyword, setSearchKeyword] = useState('')
-  const [sortBy, setSortBy] = useState<string>('usage_count')
-  const [sortOrder, setSortOrder] = useState<'desc' | 'asc'>('desc')
   const [selectedEmoji, setSelectedEmoji] = useState<Emoji | null>(null)
   const [detailDialogOpen, setDetailDialogOpen] = useState(false)
   const [editDialogOpen, setEditDialogOpen] = useState(false)
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false)
-  const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set())
   const [batchDeleteDialogOpen, setBatchDeleteDialogOpen] = useState(false)
   const [jumpToPage, setJumpToPage] = useState('')
-  const [cardSize, setCardSize] = useState<'small' | 'medium' | 'large'>(
-    'medium'
-  )
+  const [cardSize, setCardSize] = useState<'small' | 'medium' | 'large'>('medium')
   const [uploadDialogOpen, setUploadDialogOpen] = useState(false)
 
   const { toast } = useToast()
 
-  // 加载表情包列表
-  const loadEmojiList = useCallback(async () => {
-    try {
-      setLoading(true)
-      const response = await getEmojiList({
+  // 表情包列表：分页/搜索/筛选/排序/多选统一由 useDataList 承载，
+  // 翻页/改参自动重置页码并清空选中，搜索内建 300ms 防抖
+  const list = useDataList<Emoji, EmojiFilters, number>({
+    domain: 'emoji',
+    getId: (emoji) => emoji.id,
+    initialFilters: { status: 'adopted', format: 'all', sortBy: 'usage_count', sortOrder: 'desc' },
+    searchDebounceMs: 300,
+    queryFn: async ({ page, pageSize, search, filters }) => {
+      const result = await getEmojiList({
         page,
         page_size: pageSize,
-        status: statusFilter === 'all' ? undefined : statusFilter,
-        format: formatFilter === 'all' ? undefined : formatFilter,
-        search: searchKeyword || undefined,
-        sort_by: sortBy,
-        sort_order: sortOrder,
+        status: filters.status === 'all' ? undefined : filters.status,
+        format: filters.format === 'all' ? undefined : filters.format,
+        search: search.trim() || undefined,
+        sort_by: filters.sortBy,
+        sort_order: filters.sortOrder,
       })
-      setEmojiList(response.data)
-      setTotal(response.total)
-    } catch (error) {
-      const message =
-        error instanceof Error ? error.message : '加载表情包列表失败'
-      toast({
-        title: '错误',
-        description: message,
-        variant: 'destructive',
-      })
-    } finally {
-      setLoading(false)
-    }
-  }, [
-    page,
-    pageSize,
-    statusFilter,
-    formatFilter,
-    searchKeyword,
-    sortBy,
-    sortOrder,
-    toast,
-  ])
+      return { items: result.data, total: result.total }
+    },
+  })
+  const emojiList = list.items
+  const total = list.total
+  const loading = list.isPending
+  const page = list.page
+  const pageSize = list.pageSize
+  // 命中提示用的已去空搜索词（与防抖后驱动查询的值一致）
+  const searchKeyword = list.searchInput.trim()
 
-  // 加载统计数据
-  const loadStats = async () => {
-    try {
-      const response = await getEmojiStats()
-      setStats(response.data)
-    } catch (error) {
-      console.error('加载统计数据失败:', error)
-    }
-  }
-
-  useEffect(() => {
-    loadEmojiList()
-  }, [loadEmojiList])
-
-  useEffect(() => {
-    loadStats()
-  }, [])
-
-  useEffect(() => {
-    const debounceTimer = window.setTimeout(() => {
-      setSearchKeyword(searchInput.trim())
-    }, 300)
-
-    return () => window.clearTimeout(debounceTimer)
-  }, [searchInput])
+  // 统计数据：失败时保持 null，状态切换 Tabs 自动隐藏，不打断页面
+  const statsQuery = useQuery({
+    queryKey: ['emoji', 'stats'],
+    queryFn: getEmojiStats,
+  })
+  const stats: EmojiStats | null = statsQuery.data?.data ?? null
 
   // 查看详情
   const handleViewDetail = async (emoji: Emoji) => {
@@ -165,114 +125,93 @@ export function EmojiManagementPage() {
     setDeleteDialogOpen(true)
   }
 
-  // 确认删除
-  const confirmDelete = async () => {
-    if (!selectedEmoji) return
-
-    try {
-      await deleteEmoji(selectedEmoji.id)
+  // 确认删除（失败由全局 mutation 错误 toast 呈现）
+  const deleteMutation = useMutation({
+    mutationFn: (emoji: Emoji) => deleteEmoji(emoji.id),
+    meta: { errorTitle: '错误' },
+    onSuccess: () => {
       toast({
         title: '成功',
         description: '表情包已删除',
       })
       setDeleteDialogOpen(false)
       setSelectedEmoji(null)
-      loadEmojiList()
-      loadStats()
-    } catch (error) {
-      const message = error instanceof Error ? error.message : '删除失败'
-      toast({
-        title: '错误',
-        description: message,
-        variant: 'destructive',
-      })
-    }
+      list.invalidate()
+    },
+  })
+
+  // 确认删除
+  const confirmDelete = () => {
+    if (!selectedEmoji) return
+    deleteMutation.mutate(selectedEmoji)
   }
 
-  // 快速注册
-  const handleRegister = async (emoji: Emoji) => {
-    try {
-      await registerEmoji(emoji.id)
+  // 快速注册（失败由全局 mutation 错误 toast 呈现）
+  const registerMutation = useMutation({
+    mutationFn: (emoji: Emoji) => registerEmoji(emoji.id),
+    meta: { errorTitle: '错误' },
+    onSuccess: () => {
       toast({
         title: '成功',
         description: '表情包已注册',
       })
-      loadEmojiList()
-      loadStats()
-    } catch (error) {
-      const message = error instanceof Error ? error.message : '注册失败'
-      toast({
-        title: '错误',
-        description: message,
-        variant: 'destructive',
-      })
-    }
+      list.invalidate()
+    },
+  })
+
+  // 快速注册
+  const handleRegister = (emoji: Emoji) => {
+    registerMutation.mutate(emoji)
   }
 
-  // 快速封禁
-  const handleBan = async (emoji: Emoji) => {
-    try {
-      await banEmoji(emoji.id)
+  // 快速封禁（失败由全局 mutation 错误 toast 呈现）
+  const banMutation = useMutation({
+    mutationFn: (emoji: Emoji) => banEmoji(emoji.id),
+    meta: { errorTitle: '错误' },
+    onSuccess: () => {
       toast({
         title: '成功',
         description: '表情包已封禁',
       })
-      loadEmojiList()
-      loadStats()
-    } catch (error) {
-      const message = error instanceof Error ? error.message : '封禁失败'
-      toast({
-        title: '错误',
-        description: message,
-        variant: 'destructive',
-      })
-    }
+      list.invalidate()
+    },
+  })
+
+  // 快速封禁
+  const handleBan = (emoji: Emoji) => {
+    banMutation.mutate(emoji)
   }
 
-  // 切换选择
-  const toggleSelect = (id: number) => {
-    const newSelected = new Set(selectedIds)
-    if (newSelected.has(id)) {
-      newSelected.delete(id)
-    } else {
-      newSelected.add(id)
-    }
-    setSelectedIds(newSelected)
-  }
-
-  // 批量删除
-  const handleBatchDelete = async () => {
-    try {
-      const result = await batchDeleteEmojis(Array.from(selectedIds))
+  // 批量删除（失败由全局 mutation 错误 toast 呈现）
+  const batchDeleteMutation = useMutation({
+    mutationFn: (emojiIds: number[]) => batchDeleteEmojis(emojiIds),
+    meta: { errorTitle: '批量删除失败' },
+    onSuccess: (result) => {
       toast({
         title: '批量删除完成',
         description: result.message,
       })
-      setSelectedIds(new Set())
+      list.clearSelection()
       setBatchDeleteDialogOpen(false)
-      loadEmojiList()
-      loadStats()
-    } catch (error) {
-      toast({
-        title: '批量删除失败',
-        description:
-          error instanceof Error ? error.message : '批量删除失败',
-        variant: 'destructive',
-      })
-    }
+      list.invalidate()
+    },
+  })
+
+  // 批量删除
+  const handleBatchDelete = () => {
+    batchDeleteMutation.mutate(Array.from(list.selectedIds))
   }
 
   // 页面跳转
   const handleJumpToPage = () => {
     const targetPage = parseInt(jumpToPage)
-    const totalPages = Math.ceil(total / pageSize)
-    if (targetPage >= 1 && targetPage <= totalPages) {
-      setPage(targetPage)
+    if (targetPage >= 1 && targetPage <= list.totalPages) {
+      list.goToPage(targetPage)
       setJumpToPage('')
     } else {
       toast({
         title: '无效的页码',
-        description: `请输入1-${totalPages}之间的页码`,
+        description: `请输入1-${list.totalPages}之间的页码`,
         variant: 'destructive',
       })
     }
@@ -281,36 +220,46 @@ export function EmojiManagementPage() {
   // 获取格式选项
   const formatOptions = stats?.formats ? Object.keys(stats.formats) : []
 
-  const handleSearchInputChange = (value: string) => {
-    setSearchInput(value)
-    setPage(1)
-    setSelectedIds(new Set())
-  }
-
   return (
-    <div className="h-[calc(100vh-4rem)] flex flex-col p-4 sm:p-6">
+    <div className="flex h-[calc(100vh-4rem)] flex-col p-4 sm:p-6">
       <ScrollArea className="flex-1">
-        <div className="space-y-4 sm:space-y-6 pr-4">
+        <div className="space-y-4 pr-4 sm:space-y-6">
           {/* 状态切换 */}
           {stats && (
             <Tabs
-              value={statusFilter === 'all' ? 'adopted' : statusFilter}
-              onValueChange={(value) => {
-                setStatusFilter(value as EmojiStatus)
-                setPage(1)
-                setSelectedIds(new Set())
-              }}
+              value={list.filters.status === 'all' ? 'adopted' : list.filters.status}
+              onValueChange={(value) => list.setFilter('status', value as EmojiStatus)}
             >
-              <DashboardTabBar variant="grid" className="h-10 grid-cols-2 sm:grid-cols-4">
+              <DashboardTabBar data-emoji-status-tabs="true" variant="grid" className="grid-cols-2 sm:grid-cols-4">
                 {[
-                  { value: 'known' as const, label: '认识', count: stats.known, className: 'text-sky-600' },
-                  { value: 'unknown' as const, label: '不认识', count: stats.unknown, className: 'text-gray-600' },
-                  { value: 'adopted' as const, label: '据为己用', count: stats.adopted, className: 'text-green-600' },
-                  { value: 'discarded' as const, label: '丢弃', count: stats.discarded, className: 'text-red-600' },
+                  {
+                    value: 'known' as const,
+                    label: '认识',
+                    count: stats.known,
+                    className: 'text-sky-600',
+                  },
+                  {
+                    value: 'unknown' as const,
+                    label: '不认识',
+                    count: stats.unknown,
+                    className: 'text-gray-600',
+                  },
+                  {
+                    value: 'adopted' as const,
+                    label: '据为己用',
+                    count: stats.adopted,
+                    className: 'text-green-600',
+                  },
+                  {
+                    value: 'discarded' as const,
+                    label: '丢弃',
+                    count: stats.discarded,
+                    className: 'text-red-600',
+                  },
                 ].map((item) => (
                   <DashboardTabTrigger key={item.value} value={item.value} className="h-10 gap-2">
                     <span>{item.label}</span>
-                    <span className={`font-semibold leading-none ${item.className}`}>
+                    <span className={`leading-none font-semibold ${item.className}`}>
                       {item.count}
                     </span>
                   </DashboardTabTrigger>
@@ -321,28 +270,26 @@ export function EmojiManagementPage() {
 
           {/* 筛选和排序 */}
           <Card>
-            <CardContent className="space-y-4 pt-6">
+            <CardHeader className="space-y-3">
               <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
                 <div className="space-y-2">
                   <Label htmlFor="emoji-search">搜索 tag</Label>
                   <div className="relative">
-                    <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
+                    <Search className="text-muted-foreground absolute top-2.5 left-2.5 h-4 w-4" />
                     <Input
                       id="emoji-search"
-                      value={searchInput}
-                      onChange={(event) =>
-                        handleSearchInputChange(event.target.value)
-                      }
+                      value={list.searchInput}
+                      onChange={(event) => list.setSearchInput(event.target.value)}
                       placeholder="搜索 tag、描述或哈希..."
                       className="pr-9 pl-8"
                     />
-                    {searchInput && (
+                    {list.searchInput && (
                       <Button
                         type="button"
                         variant="ghost"
                         size="icon"
-                        className="absolute right-1 top-1 h-7 w-7"
-                        onClick={() => handleSearchInputChange('')}
+                        className="absolute top-1 right-1 h-7 w-7"
+                        onClick={() => list.setSearchInput('')}
                         aria-label="清空搜索"
                       >
                         <X className="h-4 w-4" />
@@ -354,42 +301,25 @@ export function EmojiManagementPage() {
                 <div className="space-y-2">
                   <Label>排序方式</Label>
                   <Select
-                    value={`${sortBy}-${sortOrder}`}
+                    value={`${list.filters.sortBy}-${list.filters.sortOrder}`}
                     onValueChange={(value) => {
                       const [newSortBy, newSortOrder] = value.split('-')
-                      setSortBy(newSortBy)
-                      setSortOrder(newSortOrder as 'desc' | 'asc')
-                      setPage(1)
+                      list.setFilter('sortBy', newSortBy)
+                      list.setFilter('sortOrder', newSortOrder as 'desc' | 'asc')
                     }}
                   >
                     <SelectTrigger>
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="usage_count-desc">
-                        使用次数 (多→少)
-                      </SelectItem>
-                      <SelectItem value="usage_count-asc">
-                        使用次数 (少→多)
-                      </SelectItem>
-                      <SelectItem value="register_time-desc">
-                        注册时间 (新→旧)
-                      </SelectItem>
-                      <SelectItem value="register_time-asc">
-                        注册时间 (旧→新)
-                      </SelectItem>
-                      <SelectItem value="record_time-desc">
-                        记录时间 (新→旧)
-                      </SelectItem>
-                      <SelectItem value="record_time-asc">
-                        记录时间 (旧→新)
-                      </SelectItem>
-                      <SelectItem value="last_used_time-desc">
-                        最后使用 (新→旧)
-                      </SelectItem>
-                      <SelectItem value="last_used_time-asc">
-                        最后使用 (旧→新)
-                      </SelectItem>
+                      <SelectItem value="usage_count-desc">使用次数 (多→少)</SelectItem>
+                      <SelectItem value="usage_count-asc">使用次数 (少→多)</SelectItem>
+                      <SelectItem value="register_time-desc">注册时间 (新→旧)</SelectItem>
+                      <SelectItem value="register_time-asc">注册时间 (旧→新)</SelectItem>
+                      <SelectItem value="record_time-desc">记录时间 (新→旧)</SelectItem>
+                      <SelectItem value="record_time-asc">记录时间 (旧→新)</SelectItem>
+                      <SelectItem value="last_used_time-desc">最后使用 (新→旧)</SelectItem>
+                      <SelectItem value="last_used_time-asc">最后使用 (旧→新)</SelectItem>
                     </SelectContent>
                   </Select>
                 </div>
@@ -397,11 +327,8 @@ export function EmojiManagementPage() {
                 <div className="space-y-2">
                   <Label>格式</Label>
                   <Select
-                    value={formatFilter}
-                    onValueChange={(value) => {
-                      setFormatFilter(value)
-                      setPage(1)
-                    }}
+                    value={list.filters.format}
+                    onValueChange={(value) => list.setFilter('format', value)}
                   >
                     <SelectTrigger>
                       <SelectValue />
@@ -420,9 +347,9 @@ export function EmojiManagementPage() {
 
               <div className="flex flex-col gap-3 border-t pt-4 sm:flex-row sm:items-center sm:justify-between">
                 <div className="flex flex-wrap items-center gap-3">
-                  {selectedIds.size > 0 && (
-                    <span className="text-sm text-muted-foreground">
-                      已选择 {selectedIds.size} 个表情包
+                  {list.selectedCount > 0 && (
+                    <span className="text-muted-foreground text-sm">
+                      已选择 {list.selectedCount} 个表情包
                     </span>
                   )}
                   <div className="flex items-center gap-2">
@@ -453,32 +380,22 @@ export function EmojiManagementPage() {
                   <Button
                     variant="outline"
                     size="icon"
-                    onClick={loadEmojiList}
-                    disabled={loading}
+                    onClick={() => list.refetch()}
+                    disabled={list.isFetching}
                     aria-label="刷新"
                     title="刷新"
                   >
-                    <RefreshCw
-                      className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`}
-                    />
+                    <RefreshCw className={`h-4 w-4 ${list.isFetching ? 'animate-spin' : ''}`} />
                   </Button>
 
-                  <Button
-                    size="sm"
-                    onClick={() => setUploadDialogOpen(true)}
-                    className="gap-2"
-                  >
+                  <Button size="sm" onClick={() => setUploadDialogOpen(true)} className="gap-2">
                     <Plus className="h-4 w-4" />
                     新增
                   </Button>
 
-                  {selectedIds.size > 0 && (
+                  {list.selectedCount > 0 && (
                     <>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        onClick={() => setSelectedIds(new Set())}
-                      >
+                      <Button variant="outline" size="sm" onClick={() => list.clearSelection()}>
                         取消选择
                       </Button>
                       <Button
@@ -486,7 +403,7 @@ export function EmojiManagementPage() {
                         size="sm"
                         onClick={() => setBatchDeleteDialogOpen(true)}
                       >
-                        <Trash2 className="h-4 w-4 mr-1" />
+                        <Trash2 className="mr-1 h-4 w-4" />
                         批量删除
                       </Button>
                     </>
@@ -494,19 +411,12 @@ export function EmojiManagementPage() {
                 </div>
 
                 <div className="flex items-center gap-2 sm:ml-auto">
-                  <Label
-                    htmlFor="emoji-page-size"
-                    className="text-sm whitespace-nowrap"
-                  >
+                  <Label htmlFor="emoji-page-size" className="text-sm whitespace-nowrap">
                     每页显示
                   </Label>
                   <Select
                     value={pageSize.toString()}
-                    onValueChange={(value) => {
-                      setPageSize(parseInt(value))
-                      setPage(1)
-                      setSelectedIds(new Set())
-                    }}
+                    onValueChange={(value) => list.setPageSize(parseInt(value))}
                   >
                     <SelectTrigger id="emoji-page-size" className="w-20">
                       <SelectValue />
@@ -520,8 +430,15 @@ export function EmojiManagementPage() {
                   </Select>
                 </div>
               </div>
-            </CardContent>
+            </CardHeader>
           </Card>
+
+          <EmojiCacheMaintenancePanel
+            onCacheChanged={() => {
+              list.invalidate()
+              void statsQuery.refetch()
+            }}
+          />
 
           {/* 表情包卡片列表 */}
           <Card>
@@ -533,25 +450,34 @@ export function EmojiManagementPage() {
               </CardDescription>
             </CardHeader>
             <CardContent>
-              <EmojiList
-                emojiList={emojiList}
-                loading={loading}
-                total={total}
-                page={page}
-                pageSize={pageSize}
-                selectedIds={selectedIds}
-                cardSize={cardSize}
-                jumpToPage={jumpToPage}
-                onPageChange={setPage}
-                onJumpToPage={handleJumpToPage}
-                onJumpToPageChange={setJumpToPage}
-                onToggleSelect={toggleSelect}
-                onEdit={handleEdit}
-                onViewDetail={handleViewDetail}
-                onRegister={handleRegister}
-                onBan={handleBan}
-                onDelete={handleDelete}
-              />
+              {list.isError ? (
+                <div className="space-y-2 py-12 text-center">
+                  <p className="text-destructive text-sm">{list.error?.message}</p>
+                  <Button variant="outline" size="sm" onClick={() => list.refetch()}>
+                    重试
+                  </Button>
+                </div>
+              ) : (
+                <EmojiList
+                  emojiList={emojiList}
+                  loading={loading}
+                  total={total}
+                  page={page}
+                  pageSize={pageSize}
+                  selectedIds={list.selectedIds}
+                  cardSize={cardSize}
+                  jumpToPage={jumpToPage}
+                  onPageChange={list.goToPage}
+                  onJumpToPage={handleJumpToPage}
+                  onJumpToPageChange={setJumpToPage}
+                  onToggleSelect={list.toggle}
+                  onEdit={handleEdit}
+                  onViewDetail={handleViewDetail}
+                  onRegister={handleRegister}
+                  onBan={handleBan}
+                  onDelete={handleDelete}
+                />
+              )}
             </CardContent>
           </Card>
 
@@ -567,42 +493,30 @@ export function EmojiManagementPage() {
             emoji={selectedEmoji}
             open={editDialogOpen}
             onOpenChange={setEditDialogOpen}
-            onSuccess={() => {
-              loadEmojiList()
-              loadStats()
-            }}
+            onSuccess={() => list.invalidate()}
           />
 
           {/* 上传对话框 */}
           <EmojiUploadDialog
             open={uploadDialogOpen}
             onOpenChange={setUploadDialogOpen}
-            onSuccess={() => {
-              loadEmojiList()
-              loadStats()
-            }}
+            onSuccess={() => list.invalidate()}
           />
         </div>
       </ScrollArea>
 
       {/* 批量删除确认对话框 */}
-      <AlertDialog
-        open={batchDeleteDialogOpen}
-        onOpenChange={setBatchDeleteDialogOpen}
-      >
+      <AlertDialog open={batchDeleteDialogOpen} onOpenChange={setBatchDeleteDialogOpen}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>确认批量删除</AlertDialogTitle>
             <AlertDialogDescription>
-              你确定要删除选中的 {selectedIds.size}{' '}
-              个表情包吗?此操作不可撤销。
+              你确定要删除选中的 {list.selectedCount} 个表情包吗?此操作不可撤销。
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>取消</AlertDialogCancel>
-            <AlertDialogAction onClick={handleBatchDelete}>
-              确认删除
-            </AlertDialogAction>
+            <AlertDialogAction onClick={handleBatchDelete}>确认删除</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
@@ -612,15 +526,10 @@ export function EmojiManagementPage() {
         <DialogContent>
           <DialogHeader>
             <DialogTitle>确认删除</DialogTitle>
-            <DialogDescription>
-              确定要删除这个表情包吗?此操作无法撤销。
-            </DialogDescription>
+            <DialogDescription>确定要删除这个表情包吗?此操作无法撤销。</DialogDescription>
           </DialogHeader>
           <DialogFooter>
-            <Button
-              variant="outline"
-              onClick={() => setDeleteDialogOpen(false)}
-            >
+            <Button variant="outline" onClick={() => setDeleteDialogOpen(false)}>
               取消
             </Button>
             <Button variant="destructive" onClick={confirmDelete}>

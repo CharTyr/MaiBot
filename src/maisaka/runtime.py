@@ -1,13 +1,12 @@
 ﻿"""Maisaka 非 CLI 运行时。"""
 
+import asyncio
+import json
+import time
 from collections import deque
 from datetime import datetime
 from math import ceil
 from typing import Any, Literal, Optional, Sequence
-
-import asyncio
-import json
-import time
 
 from src.chat.heart_flow.heartFC_utils import CycleDetail
 from src.chat.message_receive.chat_manager import BotChatSession, chat_manager
@@ -27,17 +26,12 @@ from src.config.config import global_config
 from src.core.tooling import ToolRegistry, ToolSpec
 from src.learners.behavior_learner import BehaviorLearner
 from src.learners.expression_learner import ExpressionLearner
+from src.learners.jargon_learner import JargonLearner
 from src.learners.jargon_miner import JargonMiner
 from src.llm_models.payload_content.resp_format import RespFormat
 from src.llm_models.payload_content.tool_option import ToolDefinitionInput
-from src.mcp_module import MCPManager
-from src.mcp_module.config import build_mcp_server_runtime_configs
-from src.mcp_module.host_llm_bridge import MCPHostLLMBridge
-from src.mcp_module.provider import MCPToolProvider
-from src.plugin_runtime.tool_provider import PluginToolProvider
-from src.services.message_word_frequency_service import update_high_frequency_terms_from_context_messages
-
-from .chat_loop_service import ChatResponse, MaisakaChatLoopService
+from src.maisaka.builtin_tool.provider import MaisakaBuiltinToolProvider
+from src.maisaka.context.history import drop_leading_orphan_tool_results
 from src.maisaka.context.messages import (
     AssistantMessage,
     LLMContextMessage,
@@ -49,13 +43,19 @@ from src.maisaka.context.messages import (
 from src.maisaka.display.runtime_mixin import MaisakaRuntimeDisplayMixin
 from src.maisaka.display.stage_status_board import remove_stage_status, update_stage_status
 from src.maisaka.focus import MaisakaFocusRuntimeMixin, focus_mode_manager
-from src.maisaka.context.history import drop_leading_orphan_tool_results
-from src.maisaka.monitor.events import emit_message_sent, emit_session_start
-from .reasoning_engine import MaisakaReasoningEngine
+from src.maisaka.monitor.events import emit_message_ingested, emit_message_sent, emit_message_updated, emit_session_start
 from src.maisaka.reply_effect import ReplyEffectTracker
 from src.maisaka.reply_effect.image_utils import extract_visual_attachments_from_sequence
 from src.maisaka.reply_effect.quote_utils import extract_quote_target_ids, message_id_from_context_message
-from src.maisaka.builtin_tool.provider import MaisakaBuiltinToolProvider
+from src.mcp_module import MCPManager
+from src.mcp_module.config import build_mcp_server_runtime_configs
+from src.mcp_module.host_llm_bridge import MCPHostLLMBridge
+from src.mcp_module.provider import MCPToolProvider
+from src.plugin_runtime.tool_provider import PluginToolProvider
+from src.services.message_word_frequency_service import update_high_frequency_terms_from_context_messages
+
+from .chat_loop_service import ChatResponse, MaisakaChatLoopService
+from .reasoning_engine import MaisakaReasoningEngine
 
 logger = get_logger("maisaka_runtime")
 
@@ -142,10 +142,12 @@ class MaisakaHeartFlowChatting(MaisakaFocusRuntimeMixin, MaisakaRuntimeDisplayMi
         self._trimmed_history_learning_task: Optional[asyncio.Task[None]] = None
         self._behavior_learner = BehaviorLearner(session_id)
         self._expression_learner = ExpressionLearner(session_id)
+        self._jargon_learner = JargonLearner(session_id)
         self._jargon_miner = JargonMiner(session_id, session_name=session_name)
 
         self._reasoning_engine = MaisakaReasoningEngine(self)
         self._monitor_session_start_task: Optional[asyncio.Task[None]] = None
+        self._monitor_visual_refresh_keys: set[tuple[str, str]] = set()
         self._tool_registry = ToolRegistry()
         self._reply_effect_tracker = ReplyEffectTracker(
             session_id=self.session_id,
@@ -392,12 +394,16 @@ class MaisakaHeartFlowChatting(MaisakaFocusRuntimeMixin, MaisakaRuntimeDisplayMi
         """将一条已发送成功的消息同步到 Maisaka 内部历史。"""
 
         try:
-            from src.maisaka.context.messages import SessionBackedMessage
             from src.maisaka.context.history import build_prefixed_message_sequence, build_session_message_visible_text
-            from src.maisaka.context.planner_messages import build_planner_prefix, extract_quote_ids_from_message_sequence
+            from src.maisaka.context.messages import SessionBackedMessage
+            from src.maisaka.context.planner_messages import (
+                build_planner_prefix,
+                extract_quote_ids_from_message_sequence,
+            )
 
             user_info = message.message_info.user_info
             speaker_name = user_info.user_cardname or user_info.user_nickname or user_info.user_id
+            include_chat_id = self._is_focus_mode_active_for_current_chat()
             planner_prefix = build_planner_prefix(
                 timestamp=message.timestamp,
                 user_name=speaker_name,
@@ -406,8 +412,8 @@ class MaisakaHeartFlowChatting(MaisakaFocusRuntimeMixin, MaisakaRuntimeDisplayMi
                 chat_id=message.session_id,
                 quote_ids=extract_quote_ids_from_message_sequence(message.raw_message),
                 include_message_id=not message.is_notify and bool(message.message_id),
-                is_bot_message=True,
-                bot_name=global_config.bot.nickname,
+                include_chat_id=include_chat_id,
+                is_self_message=source_kind == "guided_reply" and global_config.chat.self_message_special_mark,
             )
             history_message = SessionBackedMessage.from_session_message(
                 message,
@@ -428,8 +434,7 @@ class MaisakaHeartFlowChatting(MaisakaFocusRuntimeMixin, MaisakaRuntimeDisplayMi
             return True
         except Exception as exc:
             logger.warning(
-                f"{self.log_prefix} 同步已发送消息到 Maisaka 历史失败: "
-                f"message_id={message.message_id} error={exc}"
+                f"{self.log_prefix} 同步已发送消息到 Maisaka 历史失败: message_id={message.message_id} error={exc}"
             )
             return False
 
@@ -569,14 +574,124 @@ class MaisakaHeartFlowChatting(MaisakaFocusRuntimeMixin, MaisakaRuntimeDisplayMi
                 emit_message_sent(
                     session_id=self.session_id,
                     speaker_name=speaker_name,
-                    content=(message.processed_plain_text or "").strip(),
+                    content=self._build_monitor_message_content(message),
                     message_id=message.message_id,
                     timestamp=message.timestamp.timestamp(),
                     source_kind=source_kind,
+                    platform=message.platform,
+                    user_id=message.message_info.user_info.user_id,
+                    group_id=message.message_info.group_info.group_id if message.message_info.group_info else "",
                 )
             )
         except RuntimeError as exc:
             logger.debug(f"{self.log_prefix} 广播已发送消息到监控面板失败: {exc}")
+
+    def _build_monitor_message_content(self, message: SessionMessage) -> str:
+        """生成监控面板使用的消息可见文本，避免纯图片消息被展示为空。"""
+
+        plain_text = (message.processed_plain_text or "").strip()
+        if plain_text:
+            return plain_text
+
+        try:
+            from src.maisaka.context.message_adapter import build_visible_text_from_sequence
+            from src.maisaka.visual.chat_history_refresher import _refresh_pending_visual_components
+
+            _refresh_pending_visual_components(message.raw_message.components)
+            self._register_monitor_visual_placeholder_refresh(message)
+            return build_visible_text_from_sequence(message.raw_message).strip()
+        except Exception as exc:
+            logger.debug(
+                f"{self.log_prefix} 构造监控消息可见文本失败: "
+                f"message_id={message.message_id} error={exc}"
+            )
+            return ""
+
+    def _register_monitor_visual_placeholder_refresh(self, message: SessionMessage) -> None:
+        """登记监控面板中待识别图片的后续刷新。"""
+
+        from src.maisaka.visual.chat_history_refresher import register_monitor_image_placeholder_refresh
+
+        for image in self._collect_sent_image_components(message.raw_message.components):
+            if not image.binary_hash:
+                continue
+            if image.content.strip() not in {"", "[图片，识别中.....]"}:
+                continue
+
+            refresh_key = (message.message_id, image.binary_hash)
+            if refresh_key in self._monitor_visual_refresh_keys:
+                continue
+
+            self._monitor_visual_refresh_keys.add(refresh_key)
+            register_monitor_image_placeholder_refresh(
+                image.binary_hash,
+                lambda _image_hash, tracked_message=message, key=refresh_key: (
+                    self._schedule_monitor_visual_placeholder_refresh(tracked_message, key)
+                ),
+            )
+
+    def _schedule_monitor_visual_placeholder_refresh(
+        self,
+        message: SessionMessage,
+        refresh_key: tuple[str, str],
+    ) -> None:
+        try:
+            asyncio.create_task(self._emit_monitor_message_updated(message, refresh_key))
+        except RuntimeError as exc:
+            self._monitor_visual_refresh_keys.discard(refresh_key)
+            logger.debug(f"{self.log_prefix} 调度监控消息图片刷新失败: {exc}")
+
+    async def _emit_monitor_message_updated(
+        self,
+        message: SessionMessage,
+        refresh_key: tuple[str, str],
+    ) -> None:
+        """图片识别完成后，原地刷新监控面板中的消息内容。"""
+
+        try:
+            from src.maisaka.context.message_adapter import build_visible_text_from_sequence
+            from src.maisaka.visual.chat_history_refresher import _refresh_pending_visual_components
+
+            if not _refresh_pending_visual_components(message.raw_message.components):
+                return
+
+            user_info = message.message_info.user_info
+            group_info = message.message_info.group_info
+            speaker_name = user_info.user_cardname or user_info.user_nickname or user_info.user_id
+            await emit_message_updated(
+                session_id=self.session_id,
+                speaker_name=speaker_name,
+                content=build_visible_text_from_sequence(message.raw_message).strip(),
+                message_id=message.message_id,
+                timestamp=message.timestamp.timestamp(),
+                platform=message.platform,
+                user_id=user_info.user_id,
+                group_id=group_info.group_id if group_info else "",
+            )
+        finally:
+            self._monitor_visual_refresh_keys.discard(refresh_key)
+
+    def _emit_monitor_message_ingested(self, message: SessionMessage) -> None:
+        """异步广播收到的新消息，供 WebUI 实时展示。"""
+
+        try:
+            user_info = message.message_info.user_info
+            group_info = message.message_info.group_info
+            speaker_name = user_info.user_cardname or user_info.user_nickname or user_info.user_id
+            asyncio.create_task(
+                emit_message_ingested(
+                    session_id=self.session_id,
+                    speaker_name=speaker_name,
+                    content=self._build_monitor_message_content(message),
+                    message_id=message.message_id,
+                    timestamp=message.timestamp.timestamp(),
+                    platform=message.platform,
+                    user_id=user_info.user_id,
+                    group_id=group_info.group_id if group_info else "",
+                )
+            )
+        except RuntimeError as exc:
+            logger.debug(f"{self.log_prefix} 广播收到消息到监控面板失败: {exc}")
 
     async def register_message(self, message: SessionMessage) -> None:
         """缓存一条新消息并唤醒主循环。"""
@@ -587,10 +702,11 @@ class MaisakaHeartFlowChatting(MaisakaFocusRuntimeMixin, MaisakaRuntimeDisplayMi
         self._record_external_message_interval(message, received_at)
         self._update_message_trigger_state(message)
         self.message_cache.append(message)
+        self._emit_monitor_message_ingested(message)
         self._prune_processed_message_cache()
         if self._is_reply_effect_tracking_enabled():
             asyncio.create_task(self._reply_effect_tracker.observe_user_message(message))
-        if focus_mode_manager.is_enabled_for_chat(is_group_chat=self.chat_stream.is_group_session):
+        if self._is_focus_mode_active_for_current_chat():
             can_enter_focus = focus_mode_manager.try_enter_focus(
                 self.session_id,
                 is_group_chat=self.chat_stream.is_group_session,
@@ -639,7 +755,7 @@ class MaisakaHeartFlowChatting(MaisakaFocusRuntimeMixin, MaisakaRuntimeDisplayMi
 
     def _get_effective_reply_frequency(self) -> float:
         """返回当前会话生效的回复频率。"""
-        if focus_mode_manager.is_enabled_for_chat(is_group_chat=self.chat_stream.is_group_session):
+        if self._is_focus_mode_active_for_current_chat():
             return 1.0
 
         base_talk_value = self._get_base_reply_frequency()
@@ -759,22 +875,13 @@ class MaisakaHeartFlowChatting(MaisakaFocusRuntimeMixin, MaisakaRuntimeDisplayMi
     def _get_pending_message_count(self) -> int:
         """统计当前尚未进入内部循环的新消息数量。"""
         pending_messages = self.message_cache[self._last_processed_index :]
-        if not pending_messages:
-            return 0
-
-        seen_message_ids: set[str] = set()
-        for message in pending_messages:
-            seen_message_ids.add(message.message_id)
-        return len(seen_message_ids)
+        return len(pending_messages)
 
     def _prune_recent_external_message_intervals(self, now: Optional[float] = None) -> None:
         """仅保留最近 30 分钟内的外部消息间隔记录。"""
         current_time = time.time() if now is None else now
         expire_before = current_time - EXTERNAL_MESSAGE_INTERVAL_SAMPLE_WINDOW_SECONDS
-        while (
-            self._recent_external_message_intervals
-            and self._recent_external_message_intervals[0][0] < expire_before
-        ):
+        while self._recent_external_message_intervals and self._recent_external_message_intervals[0][0] < expire_before:
             self._recent_external_message_intervals.popleft()
 
     def _get_recent_average_external_message_interval(self) -> Optional[float]:
@@ -838,18 +945,6 @@ class MaisakaHeartFlowChatting(MaisakaFocusRuntimeMixin, MaisakaRuntimeDisplayMi
             return original_message
 
         return None
-
-    def _has_chat_history_message(self, message_id: str) -> bool:
-        """判断指定真实消息是否已经注入过 Maisaka 上下文。"""
-
-        normalized_message_id = str(message_id or "").strip()
-        if not normalized_message_id:
-            return False
-
-        return any(
-            str(getattr(history_message, "message_id", "") or "").strip() == normalized_message_id
-            for history_message in self._chat_history
-        )
 
     def _prune_processed_message_cache(self) -> None:
         """裁剪 runtime 已经消费过的旧消息。"""
@@ -963,8 +1058,7 @@ class MaisakaHeartFlowChatting(MaisakaFocusRuntimeMixin, MaisakaRuntimeDisplayMi
 
         if was_armed:
             logger.info(
-                f"{self.log_prefix} 检测到新的{trigger_reason}，刷新强制 continue 状态；"
-                f"消息编号={message.message_id}"
+                f"{self.log_prefix} 检测到新的{trigger_reason}，刷新强制 continue 状态；消息编号={message.message_id}"
             )
             return
 
@@ -982,8 +1076,7 @@ class MaisakaHeartFlowChatting(MaisakaFocusRuntimeMixin, MaisakaRuntimeDisplayMi
         trigger_reason = self._force_next_timing_reason or "@/提及消息"
         trigger_message_id = self._force_next_timing_message_id or "unknown"
         reason = (
-            f"检测到新的{trigger_reason}（消息编号={trigger_message_id}），"
-            "本轮直接跳过 Timing Gate 并视作 continue。"
+            f"检测到新的{trigger_reason}（消息编号={trigger_message_id}），本轮直接跳过 Timing Gate 并视作 continue。"
         )
         logger.info(
             f"{self.log_prefix} 已结束本次强制 continue 状态；"
@@ -1072,7 +1165,7 @@ class MaisakaHeartFlowChatting(MaisakaFocusRuntimeMixin, MaisakaRuntimeDisplayMi
     def _should_delay_for_no_action_backoff(self, pending_count: int) -> bool:
         """判断当前消息触发是否应被 no_action 退避延迟。"""
 
-        if focus_mode_manager.is_enabled_for_chat(is_group_chat=self.chat_stream.is_group_session):
+        if self._is_focus_mode_active_for_current_chat():
             self._reset_no_action_backoff()
             return False
 
@@ -1099,9 +1192,7 @@ class MaisakaHeartFlowChatting(MaisakaFocusRuntimeMixin, MaisakaRuntimeDisplayMi
 
         logger.debug(f"{self.log_prefix} no_action 退避中，延迟 {remaining_seconds:.2f} 秒后再检查")
         self._cancel_deferred_message_turn_task()
-        self._deferred_message_turn_task = asyncio.create_task(
-            self._schedule_deferred_message_turn(remaining_seconds)
-        )
+        self._deferred_message_turn_task = asyncio.create_task(self._schedule_deferred_message_turn(remaining_seconds))
         return True
 
     def _bind_planner_interrupt_flag(self, interrupt_flag: asyncio.Event) -> None:
@@ -1216,10 +1307,7 @@ class MaisakaHeartFlowChatting(MaisakaFocusRuntimeMixin, MaisakaRuntimeDisplayMi
 
         first_kept_index = 0
         dropped_context_count = 0
-        while (
-            first_kept_index < len(chat_history)
-            and dropped_context_count < drop_context_count
-        ):
+        while first_kept_index < len(chat_history) and dropped_context_count < drop_context_count:
             message = chat_history[first_kept_index]
             if message.count_in_context:
                 dropped_context_count += 1
@@ -1388,7 +1476,7 @@ class MaisakaHeartFlowChatting(MaisakaFocusRuntimeMixin, MaisakaRuntimeDisplayMi
             "以下工具当前未直接暴露给你，但可以通过 tool_search 工具发现并在后续轮次中使用：",
             *tool_lines,
             "",
-            "如需其中某个工具，请先调用 tool_search。tool_search 只负责发现工具，不直接执行业务。",
+            "如需其中某个工具，请先调用 tool_search。tool_search 只负责发现工具，不直接执行。",
             "</system-reminder>",
         ]
         return "\n".join(reminder_lines)
@@ -1503,9 +1591,7 @@ class MaisakaHeartFlowChatting(MaisakaFocusRuntimeMixin, MaisakaRuntimeDisplayMi
         idle_seconds = max(0.0, time.time() - last_external_received_at)
         delay_seconds = max(0.0, (trigger_threshold - pending_count) * average_message_interval - idle_seconds)
         self._cancel_deferred_message_turn_task()
-        self._deferred_message_turn_task = asyncio.create_task(
-            self._schedule_deferred_message_turn(delay_seconds)
-        )
+        self._deferred_message_turn_task = asyncio.create_task(self._schedule_deferred_message_turn(delay_seconds))
 
     def _collect_pending_messages(self) -> list[SessionMessage]:
         """从消息缓存中收集一批尚未处理的消息。"""
@@ -1514,23 +1600,14 @@ class MaisakaHeartFlowChatting(MaisakaFocusRuntimeMixin, MaisakaRuntimeDisplayMi
         if not pending_messages:
             return []
 
-        unique_messages: list[SessionMessage] = []
-        seen_message_ids: set[str] = set()
-        for message in pending_messages:
-            message_id = message.message_id
-            if message_id in seen_message_ids:
-                continue
-            seen_message_ids.add(message_id)
-            unique_messages.append(message)
-
         self._last_processed_index = len(self.message_cache)
-        if unique_messages:
+        if pending_messages:
             focus_mode_manager.mark_read(self.session_id)
         # logger.info(
-            # f"{self.log_prefix} 已从消息缓存区[{start_index}:{self._last_processed_index}] "
-            # f"收集 {len(unique_messages)} 条新消息"
+        # f"{self.log_prefix} 已从消息缓存区[{start_index}:{self._last_processed_index}] "
+        # f"收集 {len(pending_messages)} 条新消息"
         # )
-        return unique_messages
+        return pending_messages
 
     async def _wait_for_message_quiet_period(self) -> None:
         """等待消息静默窗口结束后，再启动由打断触发的新一轮。"""
@@ -1631,6 +1708,7 @@ class MaisakaHeartFlowChatting(MaisakaFocusRuntimeMixin, MaisakaRuntimeDisplayMi
             pending_count=pending_context_count,
             min_messages_for_extraction=min(
                 self._expression_learner.min_messages_for_extraction,
+                self._jargon_learner.min_messages_for_extraction,
                 self._behavior_learner.min_messages_for_extraction,
             ),
         ):
@@ -1666,18 +1744,23 @@ class MaisakaHeartFlowChatting(MaisakaFocusRuntimeMixin, MaisakaRuntimeDisplayMi
         enable_jargon_learning: bool,
         enable_high_frequency_learning: bool,
     ) -> None:
-        """在后台执行表达、行为、黑话与高频词学习。"""
+        """在后台并行执行表达、行为、黑话与高频词学习。"""
 
-        async def run_expression_and_jargon_learning() -> bool:
-            jargon_miner = self._jargon_miner if enable_jargon_learning else None
+        async def run_expression_learning() -> bool:
             try:
-                return await self._expression_learner.learn_from_context_messages(
+                return await self._expression_learner.learn_from_context_messages(context_messages)
+            except Exception:
+                logger.exception(f"{self.log_prefix} 裁切历史表达学习异常")
+                return False
+
+        async def run_jargon_learning() -> bool:
+            try:
+                return await self._jargon_learner.learn_from_context_messages(
                     context_messages,
-                    jargon_miner,
-                    enable_expression_learning=enable_expression_learning,
+                    self._jargon_miner,
                 )
             except Exception:
-                logger.exception(f"{self.log_prefix} 裁切历史表达/黑话学习异常")
+                logger.exception(f"{self.log_prefix} 裁切历史黑话学习异常")
                 return False
 
         async def run_behavior_learning() -> bool:
@@ -1700,8 +1783,10 @@ class MaisakaHeartFlowChatting(MaisakaFocusRuntimeMixin, MaisakaRuntimeDisplayMi
             return True
 
         learner_tasks: list[asyncio.Task[bool]] = []
-        if enable_expression_learning or enable_jargon_learning:
-            learner_tasks.append(asyncio.create_task(run_expression_and_jargon_learning()))
+        if enable_expression_learning:
+            learner_tasks.append(asyncio.create_task(run_expression_learning()))
+        if enable_jargon_learning:
+            learner_tasks.append(asyncio.create_task(run_jargon_learning()))
         if enable_behavior_learning:
             learner_tasks.append(asyncio.create_task(run_behavior_learning()))
         if enable_high_frequency_learning:

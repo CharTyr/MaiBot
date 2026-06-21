@@ -12,6 +12,19 @@
 当前检查结论：seren 已撤掉自己额外加在心流入口、planner 前缀和 reasoning engine Timing Gate 前置判断里的 @/提及必回链路；但 `origin/dev` 本身在 `src/maisaka/runtime.py` 仍保留一套 @/提及触发 `_force_next_timing_continue` 的逻辑。也就是说：这部分行为目前不是 seren 本地差异，而是跟随上游的现状。如果以后要“彻底取消 @ 必回/提及必回”，需要单独评估并处理 `src/maisaka/runtime.py` 里的上游逻辑，而不是在 rebase 时把旧 seren 三处定制恢复回来。
 
 这份文档的目标不是列出所有 diff，而是说明：
+
+## 2026-06-21 sync 说明
+
+本次 sync 合并上游 133 commits，期间 §9（Planner 消息前缀：Bot 自身发言标记）和 §10（Planner 身份锚定修复）两节描述的本地定制**全部退役**，行为全跟上游走：
+
+- 触发条件由代码层硬编码 `is_bot_message=True` 改为上游的 `is_self_message=source_kind == "guided_reply" and global_config.chat.self_message_special_mark`
+- 渲染层由 `role="bot_self"` + `(你的发言 - {bot_name})` 标签改为上游的 `is_self_message="true"` XML 属性
+- `bot_config.toml` 显式设 `self_message_special_mark = true`（默认就是 true，但显式启用避免被 upstream 改默认值坑）
+
+**为什么不保留**：上游 `reasoning_engine.py` 路径一直走 `is_self_message`（你 SEREN.md §9 §10 只覆盖了 `build_planner_prefix` 路径），所以你本地存在两套并存——这次退役是为了消除双轨制，统一行为可控。
+
+**影响**：bot 自身消息标记触发条件从「所有 bot 消息」缩窄为「guided_reply 路径 + 配置开关」，emoji 路径不再无条件标身份（仅在配置开启时标）。rendering 风格变轻量，LLM 看到的提示从中文「(你的发言 - 名字)」改为 XML 属性 `is_self_message="true"`。可读性略降但更易上游维护。
+
 - 为什么这些本地定制存在
 - 它们分别影响什么行为
 - 以后和上游同步时，遇到冲突应该优先保留什么
@@ -291,80 +304,6 @@ Mistral 等模型返回的 `tool_calls` 结构中可能省略 `type` 字段（Op
 
 ---
 
-## 9. Planner 消息前缀：Bot 自身发言标记
-
-### 问题描述
-
-Bot 自己的消息和其他群友的消息在 LLM 看来格式完全一样（都是 `role=user`，前缀格式 `<message msg_id="xxx" time="xx:xx:xx" user="东雪莲">`），LLM 只能通过 `user` 字段的名字来区分。在激烈对话场景中（如回怼模式），LLM 容易混淆自己和他人的消息边界，选择自己的消息作为 reply 目标，导致"复读"问题（bot 回复自己的消息）。
-
-### 修复方式
-
-在 `build_planner_prefix` 中新增 `is_bot_message` 参数，当消息来自 bot 自身时，在前缀后追加 `(你的发言)\n` 标记（与已有的 `(@了你)` / `(提及了你)` 标记风格一致）。所有 bot 消息进入 planner 历史的路径均已覆盖。
-
-修复后 bot 自己的消息在 LLM 看来变为：
-```
-<message msg_id="360929066" time="23:52:56" user="东雪莲">
-(你的发言)
-别在这发罕见
-```
-
-### 改动文件
-
-- `src/maisaka/context/planner_messages.py`：`build_planner_prefix` 新增 `is_bot_message` 参数；`build_planner_user_prefix_from_session_message` 通过 `is_bot_self` 自动检测；`build_session_backed_text_message` 透传参数
-- `src/maisaka/runtime.py`：`append_sent_message_to_chat_history` 传入 `is_bot_message=True`
-- `src/maisaka/builtin_tool/context.py`：`append_guided_reply_to_chat_history`、`append_sent_message_to_chat_history`、`append_sent_emoji_to_chat_history` 均传入 `is_bot_message=True` 与 `chat_id`
-
-### 行为影响
-
-- 不阻止 bot 回复自己的消息（设计上仍允许自我补充），只是让 LLM 更容易区分哪些是自己说的
-- 对所有平台统一生效
-- 不影响 replyer 生成内容，只影响 planner/analyser 的上下文感知
-
-### 冲突处理原则
-
-这是一个通用的改进，建议向上游提交。如果上游采纳则 seren 本地改动可退役。
-
----
-
-## 10. Planner 身份锚定修复（2026-05-27）
-
-### 问题描述
-
-Planner 在特定条件下（上下文窗口中没有 bot 自身消息、活跃群成员被 @ 等）会将自己误认为某个真实群成员（如"低运动藻类"），而不是配置的 bot 人格（"东雪莲"）。根本原因是 prompt 中身份描述不够强、消息前缀缺少 bot_name 标识、且无动态身份提醒机制。
-
-### 修复方式（三层加固）
-
-1. **Prompt 身份锚定**：在所有 6 个 planner prompt 模板（zh-CN/en-US/ja-JP × chat/focus）中新增【身份锚定】/[Identity Anchor]/【身分固定】段落，明确声明"你是 {bot_name}"并列出禁止行为
-2. **消息前缀增强**：`build_planner_prefix` 新增 `bot_name` 参数，bot 自身消息添加 `role="bot_self"` XML 属性和 `(你的发言 - {bot_name})` 标签
-3. **动态身份提醒**：在 `reasoning_engine.py` 中新增 `_context_has_bot_self_message()` 检测，当上下文窗口中完全没有 bot 消息时，在 injected user messages 中注入身份提醒
-
-### 改动文件
-
-- `prompts/zh-CN/maisaka_chat.prompt`
-- `prompts/zh-CN/maisaka_chat_focus.prompt`
-- `prompts/en-US/maisaka_chat.prompt`
-- `prompts/en-US/maisaka_chat_focus.prompt`
-- `prompts/ja-JP/maisaka_chat.prompt`
-- `prompts/ja-JP/maisaka_chat_focus.prompt`
-- `src/maisaka/context/planner_messages.py`
-- `src/maisaka/builtin_tool/context.py`
-- `src/maisaka/runtime.py`
-- `src/maisaka/reasoning_engine.py`
-
-### 行为影响
-
-- 正常情况下 LLM 已经能正确识别身份，此修复主要防止边缘场景下的身份混淆
-- 不影响 replyer 行为，仅影响 planner/analyser 的自我认知
-- 动态身份提醒仅在上下文无 bot 消息时触发，不会增加正常场景的 token 消耗
-
-### 冲突处理原则
-
-- prompt 文件中的【身份锚定】段落应始终保留；focus 模板同样保留与 chat 一致的【参考信息】块
-- `context/planner_messages.py` 的 `bot_name` 参数和 `role="bot_self"` 属性是通用改进，建议向上游提交
-- `reasoning_engine.py` 的动态身份提醒是 seren 特有的防护层，上游可能不需要
-
----
-
 ## 11. Planner Reasoning 传递开关 & 事实性信息自动提取（2026-05-27）
 
 ### 目标
@@ -487,7 +426,7 @@ Planner 在特定条件下（上下文窗口中没有 bot 自身消息、活跃�
 
 ---
 
-## 15. 当前建议保留的本地定制范围（更新至 2026-06-05）
+## 15. 当前建议保留的本地定制范围（更新至 2026-06-21）
 
 截至 2026-06-05，`seren` 相对 `origin/dev` 建议长期保留的差异：
 
@@ -502,13 +441,6 @@ Planner 在特定条件下（上下文窗口中没有 bot 自身消息、活跃�
 - `src/chat/replyer/maisaka_generator_base.py`（fallback 人格 + `reference_info` 传递）
 
 > 注：`maisaka_chat_merged_timing.prompt` 已随上游删除；`prompts/zh-CN/maisaka_timing_gate.prompt` 继续跟随上游，不作为 seren 本地定制。
-
-**身份锚定修复（防止 planner 身份混淆）：**
-- `prompts/*/maisaka_chat.prompt` 与 `prompts/*/maisaka_chat_focus.prompt`（【身份锚定】/【参考信息】段落）
-- `src/maisaka/context/planner_messages.py`（bot_name 参数 + role="bot_self" 属性 + bot 发言标记）
-- `src/maisaka/reasoning_engine.py`（动态身份提醒注入）
-- `src/maisaka/runtime.py`（bot_name 透传）
-- `src/maisaka/builtin_tool/context.py`（bot_name / chat_id 透传 + AT_MARKER_PATTERN 正则兼容）
 
 **功能增强：**
 - `src/config/official_configs.py`（`enable_planner_reasoning_to_replyer` 配置项）
@@ -541,31 +473,6 @@ Planner 在特定条件下（上下文窗口中没有 bot 自身消息、活跃�
 - `SEREN.md`
 - `AGENTS.md`
 
-## 16. Replyer Thought 标签清洗（2026-06-08）
-
-### 问题描述
-
-Gemini 2.5 Pro（）在 replyer 路径输出  标签包裹的思考内容。由于 replyer 的 assistant 回复会被原样写回 chat_history，后续模型看到历史中的  示例后会模仿输出，形成正反馈循环。三个不同模型（Gemini 2.5 Pro、Claude Opus 4、Gemini 3.5 Flash）均被污染。
-
-### 根因
-
-1. Gemini 2.5 Pro 配置了  且  默认为 ，thinking 内容以  标签输出在 response_text 中
-2. Replyer 后处理没有剥除该标签，thinking 内容原样发送给用户并写入 chat_history
-3. 后续模型将历史中的  作为 in-context example 学习
-
-### 修复方式
-
-1. **reply.py 正则清洗**：在  获取后、 前，用正则剥除  标签（含不配对的情况）
-2. **Gemini 配置**： 的  加 
-
-### 改动文件
-
-- （正则剥除 thought 标签）
-- （ 加 ）
-
-### 冲突处理原则
-
-正则清洗是通用防护，建议向上游提交。如果上游采纳则 seren 本地改动可退役。
 
 ## 16. Replyer Thought 标签清洗（2026-06-08）
 

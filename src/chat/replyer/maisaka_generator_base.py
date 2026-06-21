@@ -1,21 +1,15 @@
-﻿from dataclasses import dataclass, field
+﻿import json
+import random
+import re
+import time
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Literal, Optional, Tuple
 
-import json
-import random
-import re
-import time
-
-from rich.console import Group, RenderableType
-from rich.panel import Panel
-from rich.text import Text
-
 from src.chat.message_receive.chat_manager import BotChatSession
 from src.chat.message_receive.message import SessionMessage
 from src.chat.utils.utils import get_chat_type_and_target_info
-from src.cli.console import console
 from src.common.data_models.llm_service_data_models import LLMGenerationOptions
 from src.common.data_models.message_component_data_model import (
     AtComponent,
@@ -38,6 +32,7 @@ from src.config.config import global_config
 from src.config.model_configs import ModelInfo
 from src.core.types import ActionInfo
 from src.llm_models.payload_content.message import Message, MessageBuilder, RoleType
+from src.maisaka.context.message_adapter import parse_speaker_content
 from src.maisaka.context.messages import (
     AssistantMessage,
     LLMContextMessage,
@@ -46,18 +41,20 @@ from src.maisaka.context.messages import (
     ToolResultMessage,
     build_llm_message_from_context,
 )
-from src.maisaka.display.prompt_cli_renderer import PromptCLIVisualizer
-from src.maisaka.context.message_adapter import parse_speaker_content
 from src.maisaka.context.planner_messages import extract_quote_ids_from_message_sequence
+from src.maisaka.display.prompt_cli_renderer import PromptCLIVisualizer
+from src.maisaka.memory.mid_term import is_mid_term_memory_message
 from src.maisaka.visual.message_limiter import limit_latest_images_in_messages
 from src.plugin_runtime.hook_payloads import deserialize_prompt_messages, serialize_prompt_messages
 
+from .local_mai_replyer import build_local_mai_replyer_messages
 from .maisaka_expression_selector import maisaka_expression_selector
 
 logger = get_logger("replyer")
 
 DEBUG_REPLY_CACHE_DIR = Path("logs/debug_reply_cache")
 REPLYER_MAX_HOOK_RETRIES = 3
+TOOL_RESULT_MEDIA_SOURCE_KIND = "tool_result_media"
 
 
 @dataclass
@@ -112,19 +109,23 @@ class BaseMaisakaReplyGenerator:
 
     @staticmethod
     def _select_reply_style() -> str:
-        """按配置概率选择本次 replyer 使用的表达风格。"""
+        """返回 replyer 使用的基础表达风格。"""
+        return global_config.personality.reply_style
+
+    @staticmethod
+    def _select_temporary_reply_style() -> str:
+        """按配置概率选择本次回复的一次性备用表达风格。"""
         personality_config = global_config.personality
-        reply_style = personality_config.reply_style
         candidate_styles = [style.strip() for style in personality_config.multiple_reply_style if style.strip()]
 
         if not candidate_styles:
-            return reply_style
+            return ""
 
         probability = personality_config.multiple_probability
         if probability <= 0:
-            return reply_style
+            return ""
         if random.random() > probability:
-            return reply_style
+            return ""
 
         return random.choice(candidate_styles)
 
@@ -158,25 +159,37 @@ class BaseMaisakaReplyGenerator:
         user_info = reply_message.message_info.user_info
         sender_name = user_info.user_cardname or user_info.user_nickname or user_info.user_id
         target_message_id = reply_message.message_id.strip() if reply_message.message_id else "未知"
-        target_time = reply_message.timestamp.strftime("%Y-%m-%d %H:%M:%S")
+        # target_time = reply_message.timestamp.strftime("%Y-%m-%d %H:%M:%S")
         quote_ids = extract_quote_ids_from_message_sequence(reply_message.raw_message)
         target_content = self._normalize_content(self._build_target_message_content(reply_message), limit=300)
         if not target_content:
             target_content = "[无可见文本内容]"
 
+        # target_lines = [
+        #     "【本次回复目标】",
+        #     f"- msg_id：{target_message_id}",
+        # ]
+        # if quote_ids:
+        #     target_lines.append(f"- quote={','.join(quote_ids)}")
+        # target_lines.extend(
+        #     [
+        #         f"- 时间：{target_time}",
+        #         f"- 用户名：{sender_name}",
+        #         f"- 发言内容：{target_content}",
+        #         "",
+        #         "你这次要回复的就是这条目标消息，请结合整段上下文理解，但不要把其他历史消息当成当前回复对象。",
+        #     ]
+        # )
+        # return "\n".join(target_lines)
+
         target_lines = [
-            "【本次回复目标】",
-            f"- msg_id：{target_message_id}",
+            f"你想要回复的消息是 {sender_name} 发送的 msg_id为 {target_message_id} 的消息，你这次要回复的就是这条目标消息，不要把其他历史消息当成当前回复对象。",
         ]
         if quote_ids:
             target_lines.append(f"- quote={','.join(quote_ids)}")
         target_lines.extend(
             [
-                f"- 时间：{target_time}",
-                f"- 用户名：{sender_name}",
                 f"- 发言内容：{target_content}",
-                "",
-                "你这次要回复的就是这条目标消息，请结合整段上下文理解，但不要把其他历史消息当成当前回复对象。",
             ]
         )
         return "\n".join(target_lines)
@@ -277,46 +290,43 @@ class BaseMaisakaReplyGenerator:
                     "余計な内容（不要な前置きや後置き、コロン、括弧、スタンプ、通常の at や @ など）は出力せず、"
                     "発言内容だけを出力してください。"
                 )
-            return (
-                "请注意不要输出多余内容(包括不必要的前后缀，冒号，括号，表情包，@等 )，"
-                "只输出发言内容就好。"
-            )
+            return "请注意不要输出多余内容(包括不必要的前后缀，冒号，括号，表情包，@等 )，只输出发言内容就好。"
 
         if locale.startswith("en"):
             return (
                 "Only output the message fragments to send. Do not output explanations, Markdown, or code fences. "
                 "Use `<text>text</text>` for normal text; "
-                "to mention someone, use `<at msg_id=\"message id\">display name</at>`; "
+                'to mention someone, use `<at msg_id="message id">display name</at>`; '
                 "use `<emoji>emotion or sticker description</emoji>` when you want to send a sticker. "
                 "To resend an existing image from context, use "
-                "`<image msg_id=\"message id\" index=\"0\">optional description</image>`; "
-                "for tool-result media, use `media_index=\"tool_result:call_x:0\"` instead of `msg_id`. "
+                '`<image msg_id="message id" index="0">optional description</image>`; '
+                'for tool-result media, use `media_index="tool_result:call_x:0"` instead of `msg_id`. '
                 "You may combine fragments in send order, for example: "
-                "`<text>fine</text><image msg_id=\"123\" index=\"0\">that image</image>`."
+                '`<text>fine</text><image msg_id="123" index="0">that image</image>`.'
             )
 
         if locale.startswith("ja"):
             return (
                 "送信するメッセージフラグメントだけを出力してください。説明、Markdown、コードブロックは出力しないでください。"
                 "通常の文字は `<text>文字</text>` を使います；"
-                "`<at msg_id=\"メッセージID\">表示名</at>` で at できます；"
+                '`<at msg_id="メッセージID">表示名</at>` で at できます；'
                 "スタンプを送りたいときは `<emoji>感情またはスタンプ説明</emoji>` を使います。"
                 "文脈中の既存画像を送りたいときは "
-                "`<image msg_id=\"メッセージID\" index=\"0\">任意の説明</image>` を使います。"
-                "ツール結果のメディアは `msg_id` の代わりに `media_index=\"tool_result:call_x:0\"` を使います。"
+                '`<image msg_id="メッセージID" index="0">任意の説明</image>` を使います。'
+                'ツール結果のメディアは `msg_id` の代わりに `media_index="tool_result:call_x:0"` を使います。'
                 "送信順に複数のフラグメントを組み合わせてもかまいません。例："
-                "`<text>まあいいか</text><image msg_id=\"123\" index=\"0\">その画像</image>`。"
+                '`<text>まあいいか</text><image msg_id="123" index="0">その画像</image>`。'
             )
 
         return (
             "请只输出要发送的消息片段，不要输出解释、Markdown 或代码块。"
             "普通文字使用 `<text>文字</text>`；"
-            "需要 at 某人时，使用 `<at msg_id=\"消息编号\">显示名</at>`；"
+            '需要 at 某人时，使用 `<at msg_id="消息编号">显示名</at>`；'
             "想发送表情包时，使用 `<emoji>情绪或表情描述</emoji>`。"
-            "想转发上下文里已有图片时，使用 `<image msg_id=\"消息编号\" index=\"0\">可选描述</image>`。"
-            "工具返回媒体用 `media_index=\"tool_result:call_x:0\"` 代替 `msg_id`。"
+            '想转发上下文里已有图片时，使用 `<image msg_id="消息编号" index="0">可选描述</image>`。'
+            '工具返回媒体用 `media_index="tool_result:call_x:0"` 代替 `msg_id`。'
             "可以按发送顺序组合多个片段，例如："
-            "`<text>行吧</text><image msg_id=\"123\" index=\"0\">那张图</image>`。"
+            '`<text>行吧</text><image msg_id="123" index="0">那张图</image>`。'
         )
 
     @staticmethod
@@ -409,10 +419,7 @@ class BaseMaisakaReplyGenerator:
             return ""
 
         reaction_lines = "\n".join(f"- {reaction}" for reaction in matched_reactions)
-        return (
-            "【关键词反应】\n"
-            f"最新消息命中了预设反应规则，请在回复时优先参考以下要求：\n{reaction_lines}\n"
-        )
+        return f"【关键词反应】\n最新消息命中了预设反应规则，请在回复时优先参考以下要求：\n{reaction_lines}\n"
 
     def _build_system_prompt(
         self,
@@ -451,15 +458,11 @@ class BaseMaisakaReplyGenerator:
         self,
         reply_message: Optional[SessionMessage],
         reply_reason: str,
-        reference_info: str = "",
-        expression_habits: str = "",
         reply_requirements: str = "",
         keywords_reaction_prompt: str = "",
     ) -> str:
         current_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         sections: List[str] = [f"当前时间：{current_time}"]
-        if expression_habits.strip():
-            sections.append(expression_habits.strip())
         target_message_block = self._build_target_message_block(reply_message)
         if target_message_block:
             sections.append(target_message_block)
@@ -477,6 +480,13 @@ class BaseMaisakaReplyGenerator:
         sections.append(self._build_reply_instruction())
         return "\n\n".join(sections)
 
+    @staticmethod
+    def _build_temporary_reply_style_message(reply_style: str) -> str:
+        normalized_reply_style = reply_style.strip()
+        if not normalized_reply_style:
+            return ""
+        return f"你的说话风格可以尝试：\n{normalized_reply_style}"
+
     def _build_history_messages(
         self,
         chat_history: List[LLMContextMessage],
@@ -485,7 +495,7 @@ class BaseMaisakaReplyGenerator:
         messages: List[Message] = []
 
         for message in chat_history:
-            if isinstance(message, (ReferenceMessage, ToolResultMessage)):
+            if self._is_replyer_filtered_history_message(message):
                 continue
 
             if isinstance(message, SessionBackedMessage):
@@ -523,7 +533,11 @@ class BaseMaisakaReplyGenerator:
         reply_requirements: str = "",
         stream_id: Optional[str] = None,
         enable_visual_message: bool = False,
+        reply_tool_args: Optional[Dict[str, Any]] = None,
     ) -> List[Message]:
+        if global_config.debug.enable_local_mai_replyer:
+            return build_local_mai_replyer_messages(reply_reason, reply_tool_args)
+
         messages: List[Message] = []
         keywords_reaction_prompt = self._build_keyword_reaction_prompt(
             chat_history=chat_history,
@@ -539,14 +553,21 @@ class BaseMaisakaReplyGenerator:
         final_user_message = self._build_final_user_message(
             reply_message=reply_message,
             reply_reason=reply_reason,
-            reference_info=reference_info,
-            expression_habits=expression_habits,
             reply_requirements=reply_requirements,
             keywords_reaction_prompt=keywords_reaction_prompt,
         )
+        temporary_reply_style_message = self._build_temporary_reply_style_message(self._select_temporary_reply_style())
 
         messages.append(MessageBuilder().set_role(RoleType.System).add_text_content(system_prompt).build())
         messages.extend(self._build_history_messages(chat_history, enable_visual_message))
+        if expression_habits.strip():
+            messages.append(
+                MessageBuilder().set_role(RoleType.User).add_text_content(expression_habits.strip()).build()
+            )
+        if temporary_reply_style_message:
+            messages.append(
+                MessageBuilder().set_role(RoleType.User).add_text_content(temporary_reply_style_message).build()
+            )
         messages.append(MessageBuilder().set_role(RoleType.User).add_text_content(final_user_message).build())
         if enable_visual_message:
             return limit_latest_images_in_messages(
@@ -609,7 +630,9 @@ class BaseMaisakaReplyGenerator:
             return self._enable_visual_message
         if self._replyer_mode == "multimodal":
             if model_info is not None and not model_info.visual:
-                raise ValueError(f"replyer_mode=multimodal，但模型 '{model_info.name}' 未开启 visual，无法使用多模态 replyer")
+                raise ValueError(
+                    f"replyer_mode=multimodal，但模型 '{model_info.name}' 未开启 visual，无法使用多模态 replyer"
+                )
             return True
         if self._replyer_mode == "text":
             return False
@@ -736,6 +759,157 @@ class BaseMaisakaReplyGenerator:
             selected_expressions=selection_result.selected_expressions,
         )
 
+    @staticmethod
+    def _is_replyer_filtered_history_message(message: LLMContextMessage) -> bool:
+        """判断 replyer 侧需要过滤掉的非真实聊天上下文。"""
+
+        if isinstance(message, (ReferenceMessage, ToolResultMessage)):
+            return True
+        if isinstance(message, SessionBackedMessage) and message.source_kind == TOOL_RESULT_MEDIA_SOURCE_KIND:
+            return True
+        return is_mid_term_memory_message(message)
+
+    @classmethod
+    def _should_keep_replyer_history_message(cls, message: LLMContextMessage) -> bool:
+        """replyer 只接收真实聊天上下文，不接收参考、工具结果、工具媒体和中期摘要。"""
+
+        return not cls._is_replyer_filtered_history_message(message)
+
+    async def _generate_local_mai_reply_with_context(
+        self,
+        *,
+        result: ReplyGenerationResult,
+        finalize: Callable[[bool], Tuple[bool, ReplyGenerationResult]],
+        overall_started_at: float,
+        stream_id: Optional[str],
+        reply_reason: str,
+        reply_tool_args: Dict[str, Any],
+    ) -> Tuple[bool, ReplyGenerationResult]:
+        """执行本地麦麦 replyer 的极简生成流程。"""
+
+        preview_chat_id = self._resolve_session_id(stream_id)
+        result.selected_expression_ids = []
+        result.selected_expression_details = []
+
+        prompt_started_at = time.perf_counter()
+        try:
+            request_messages = build_local_mai_replyer_messages(reply_reason or "", reply_tool_args)
+        except Exception as exc:
+            result.error_message = f"构建本地麦麦 Replyer 提示词失败: {exc}"
+            result.metrics = GenerationMetrics(
+                overall_ms=round((time.perf_counter() - overall_started_at) * 1000, 2),
+            )
+            return finalize(False)
+
+        prompt_ms = round((time.perf_counter() - prompt_started_at) * 1000, 2)
+        prompt_preview = PromptCLIVisualizer._build_prompt_dump_text(request_messages)
+
+        async def message_factory(_client: object, model_info: Optional[ModelInfo] = None) -> List[Message]:
+            del _client
+            del model_info
+            return request_messages
+
+        llm_started_at = time.perf_counter()
+        try:
+            generation_result = await self.express_model.generate_response_with_messages(
+                message_factory=message_factory,
+                options=LLMGenerationOptions(),
+            )
+        except Exception as exc:
+            logger.exception("本地麦麦 Replyer 调用失败")
+            result.error_message = str(exc)
+            result.metrics = GenerationMetrics(
+                prompt_ms=prompt_ms,
+                llm_ms=round((time.perf_counter() - llm_started_at) * 1000, 2),
+                overall_ms=round((time.perf_counter() - overall_started_at) * 1000, 2),
+            )
+            return finalize(False)
+
+        llm_ms = round((time.perf_counter() - llm_started_at) * 1000, 2)
+        response_text = (generation_result.response or "").strip()
+        result.completion.request_prompt = prompt_preview
+        result.request_message_count = len(request_messages)
+        result.request_messages = PromptCLIVisualizer._build_structured_message_payload(
+            request_messages,
+            keep_base64=False,
+        )
+        self._save_debug_reply_request_body(
+            stream_id=preview_chat_id,
+            model_name=generation_result.model_name or "",
+            messages=request_messages,
+            response_body={
+                "response": generation_result.response,
+                "reasoning": generation_result.reasoning,
+                "model_name": generation_result.model_name,
+                "tool_calls": [
+                    {
+                        "id": tool_call.call_id,
+                        "name": tool_call.func_name,
+                        "arguments": tool_call.args,
+                        "extra_content": tool_call.extra_content,
+                    }
+                    for tool_call in (generation_result.tool_calls or [])
+                ],
+                "prompt_tokens": generation_result.prompt_tokens,
+                "completion_tokens": generation_result.completion_tokens,
+                "total_tokens": generation_result.total_tokens,
+                "prompt_cache_hit_tokens": getattr(generation_result, "prompt_cache_hit_tokens", 0) or 0,
+                "prompt_cache_miss_tokens": getattr(generation_result, "prompt_cache_miss_tokens", 0) or 0,
+                "replyer_retry_count": 0,
+                "local_mai_replyer": True,
+            },
+        )
+
+        result.success = bool(response_text)
+        result.completion = LLMCompletionResult(
+            request_prompt=prompt_preview,
+            response_text=response_text,
+            reasoning_text=generation_result.reasoning or "",
+            model_name=generation_result.model_name or "",
+            tool_calls=generation_result.tool_calls or [],
+            prompt_tokens=generation_result.prompt_tokens,
+            completion_tokens=generation_result.completion_tokens,
+            total_tokens=generation_result.total_tokens,
+        )
+        result.metrics = GenerationMetrics(
+            prompt_ms=prompt_ms,
+            llm_ms=llm_ms,
+            overall_ms=round((time.perf_counter() - overall_started_at) * 1000, 2),
+            stage_logs=[
+                f"prompt: {prompt_ms} ms",
+                f"llm: {llm_ms} ms",
+            ],
+        )
+        prompt_cache_hit_tokens = getattr(generation_result, "prompt_cache_hit_tokens", 0) or 0
+        prompt_cache_miss_tokens = getattr(generation_result, "prompt_cache_miss_tokens", 0) or 0
+        if prompt_cache_miss_tokens == 0 and prompt_cache_hit_tokens > 0:
+            prompt_cache_miss_tokens = max(generation_result.prompt_tokens - prompt_cache_hit_tokens, 0)
+        prompt_cache_total_tokens = prompt_cache_hit_tokens + prompt_cache_miss_tokens
+        prompt_cache_hit_rate = (
+            prompt_cache_hit_tokens / prompt_cache_total_tokens * 100 if prompt_cache_total_tokens > 0 else 0
+        )
+        result.metrics.extra["prompt_cache_hit_tokens"] = prompt_cache_hit_tokens
+        result.metrics.extra["prompt_cache_miss_tokens"] = prompt_cache_miss_tokens
+        result.metrics.extra["prompt_cache_hit_rate"] = round(prompt_cache_hit_rate, 2)
+        result.metrics.extra["replyer_retry_count"] = 0
+        result.metrics.extra["replyer_attempt_count"] = 1
+        result.metrics.extra["replyer_aggregate_prompt_tokens"] = generation_result.prompt_tokens
+        result.metrics.extra["replyer_aggregate_completion_tokens"] = generation_result.completion_tokens
+        result.metrics.extra["replyer_aggregate_total_tokens"] = generation_result.total_tokens
+        result.metrics.extra["local_mai_replyer"] = True
+
+        if not result.success:
+            result.error_message = "本地麦麦 Replyer 返回了空内容"
+            logger.warning("本地麦麦 Replyer 返回了空内容")
+            return finalize(False)
+
+        logger.info(
+            f"本地麦麦 Replyer 生成成功 文本={response_text!r} "
+            f"总耗时ms={result.metrics.overall_ms}"
+        )
+        result.text_fragments = [response_text]
+        return finalize(True)
+
     async def generate_reply_with_context(
         self,
         extra_info: str = "",
@@ -772,6 +946,22 @@ class BaseMaisakaReplyGenerator:
 
         result = ReplyGenerationResult()
         overall_started_at = time.perf_counter()
+        if self.express_model is None:
+            logger.error("回复模型未初始化")
+            result.error_message = "回复模型尚未初始化"
+            return finalize(False)
+
+        active_reply_tool_args = self._normalize_reply_tool_args(reply_tool_args)
+        if global_config.debug.enable_local_mai_replyer:
+            return await self._generate_local_mai_reply_with_context(
+                result=result,
+                finalize=finalize,
+                overall_started_at=overall_started_at,
+                stream_id=stream_id,
+                reply_reason=reply_reason,
+                reply_tool_args=active_reply_tool_args,
+            )
+
         if chat_history is None:
             result.error_message = "聊天历史为空"
             return finalize(False)
@@ -781,18 +971,7 @@ class BaseMaisakaReplyGenerator:
         #     f"历史条数={len(chat_history)} 目标ID={reply_message.message_id if reply_message else None}"
         # )
 
-        filtered_history = [
-            message
-            for message in chat_history
-            if not isinstance(message, (ReferenceMessage, ToolResultMessage))
-        ]
-
-        if self.express_model is None:
-            logger.error("回复模型未初始化")
-            result.error_message = "回复模型尚未初始化"
-            return finalize(False)
-
-        active_reply_tool_args = self._normalize_reply_tool_args(reply_tool_args)
+        filtered_history = [message for message in chat_history if self._should_keep_replyer_history_message(message)]
 
         try:
             reply_context = await self._build_reply_context(
@@ -820,19 +999,14 @@ class BaseMaisakaReplyGenerator:
             else list(reply_context.selected_expression_ids)
         )
         result.selected_expression_details = (
-            list(selected_expressions)
-            if selected_expressions is not None
-            else list(reply_context.selected_expressions)
+            list(selected_expressions) if selected_expressions is not None else list(reply_context.selected_expressions)
         )
 
         # logger.info(
         #     f"回复上下文完成 流={stream_id} 已选表达={result.selected_expression_ids!r}"
         # )
 
-        show_replyer_prompt = bool(getattr(global_config.debug, "show_replyer_prompt", False))
-        show_replyer_reasoning = bool(getattr(global_config.debug, "show_replyer_reasoning", False))
         preview_chat_id = self._resolve_session_id(stream_id)
-        replyer_prompt_section: RenderableType | None = None
         retry_constraints: List[str] = []
         retry_reasons: List[str] = []
         retry_events: List[Dict[str, Any]] = []
@@ -886,6 +1060,7 @@ class BaseMaisakaReplyGenerator:
                     expression_habits=merged_expression_habits,
                     reply_requirements=active_reply_requirements,
                     stream_id=stream_id,
+                    reply_tool_args=active_reply_tool_args,
                 )
             except Exception as exc:
                 import traceback
@@ -921,6 +1096,7 @@ class BaseMaisakaReplyGenerator:
                     reply_requirements=reply_requirements_for_attempt,
                     stream_id=stream_id,
                     enable_visual_message=self._resolve_enable_visual_message(model_info),
+                    reply_tool_args=dict(reply_tool_args_for_attempt),
                 )
                 request_messages = await self._invoke_before_model_request_hook(
                     request_messages=built_request_messages,
@@ -963,7 +1139,11 @@ class BaseMaisakaReplyGenerator:
                 return finalize(False)
 
             result.completion.request_prompt = prompt_preview
-            result.request_messages = serialize_prompt_messages(request_messages)
+            result.request_message_count = len(request_messages)
+            result.request_messages = PromptCLIVisualizer._build_structured_message_payload(
+                request_messages,
+                keep_base64=False,
+            )
             self._save_debug_reply_request_body(
                 stream_id=preview_chat_id,
                 model_name=generation_result.model_name or "",
@@ -1086,24 +1266,6 @@ class BaseMaisakaReplyGenerator:
                 )
             break
 
-        if show_replyer_prompt:
-            replyer_prompt_section = Panel(
-                PromptCLIVisualizer.build_prompt_access_panel(
-                    request_messages,
-                    category="replyer",
-                    chat_id=preview_chat_id,
-                    request_kind="replyer",
-                    selection_reason=f"ID: {preview_chat_id}",
-                    output_content=response_text,
-                    metadata={
-                        "model_name": generation_result.model_name or "",
-                        "duration_ms": llm_ms,
-                    },
-                ),
-                title="Reply Prompt",
-                border_style="bright_yellow",
-                padding=(0, 1),
-            )
         result.success = bool(response_text)
         result.completion = LLMCompletionResult(
             request_prompt=prompt_preview,
@@ -1130,9 +1292,7 @@ class BaseMaisakaReplyGenerator:
             prompt_cache_miss_tokens = max(generation_result.prompt_tokens - prompt_cache_hit_tokens, 0)
         prompt_cache_total_tokens = prompt_cache_hit_tokens + prompt_cache_miss_tokens
         prompt_cache_hit_rate = (
-            prompt_cache_hit_tokens / prompt_cache_total_tokens * 100
-            if prompt_cache_total_tokens > 0
-            else 0
+            prompt_cache_hit_tokens / prompt_cache_total_tokens * 100 if prompt_cache_total_tokens > 0 else 0
         )
         result.metrics.extra["prompt_cache_hit_tokens"] = prompt_cache_hit_tokens
         result.metrics.extra["prompt_cache_miss_tokens"] = prompt_cache_miss_tokens
@@ -1160,9 +1320,6 @@ class BaseMaisakaReplyGenerator:
             f"prompt_tokens={generation_result.prompt_tokens}"
         )
 
-        if show_replyer_reasoning and result.completion.reasoning_text:
-            logger.info(f"Maisaka 回复器思考内容:\n{result.completion.reasoning_text}")
-
         if not result.success:
             result.error_message = "回复器返回了空内容"
             logger.warning("Maisaka 回复器返回了空内容")
@@ -1178,42 +1335,6 @@ class BaseMaisakaReplyGenerator:
                 "Maisaka 回复器重生成完成: "
                 f"session={preview_chat_id} attempts={retry_count + 1} "
                 f"retry_count={retry_count} final={self._normalize_content(response_text, limit=300)!r}"
-            )
-        if show_replyer_prompt or show_replyer_reasoning:
-            summary_lines = [
-                f"流ID: {preview_chat_id or 'unknown'}",
-                f"耗时: {result.metrics.overall_ms} ms",
-            ]
-            if result.selected_expression_ids:
-                summary_lines.append(f"表达编号: {result.selected_expression_ids!r}")
-
-            renderables: List[RenderableType] = [Text("\n".join(summary_lines))]
-            if replyer_prompt_section is not None:
-                renderables.append(replyer_prompt_section)
-            if show_replyer_reasoning and result.completion.reasoning_text:
-                renderables.append(
-                    Panel(
-                        Text(result.completion.reasoning_text),
-                        title="思考内容",
-                        border_style="magenta",
-                        padding=(0, 1),
-                    )
-                )
-            renderables.append(
-                Panel(
-                    Text(response_text),
-                    title="回复结果",
-                    border_style="green",
-                    padding=(0, 1),
-                )
-            )
-            console.print(
-                Panel(
-                    Group(*renderables),
-                    title="MaiSaka 回复器",
-                    border_style="bright_yellow",
-                    padding=(0, 1),
-                )
             )
         result.text_fragments = [response_text]
         return finalize(True)
