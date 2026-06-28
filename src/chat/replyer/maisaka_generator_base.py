@@ -458,6 +458,7 @@ class BaseMaisakaReplyGenerator:
         self,
         reply_message: Optional[SessionMessage],
         reply_reason: str,
+        reference_info: str = "",
         reply_requirements: str = "",
         keywords_reaction_prompt: str = "",
     ) -> str:
@@ -553,6 +554,7 @@ class BaseMaisakaReplyGenerator:
         final_user_message = self._build_final_user_message(
             reply_message=reply_message,
             reply_reason=reply_reason,
+            reference_info=reference_info,
             reply_requirements=reply_requirements,
             keywords_reaction_prompt=keywords_reaction_prompt,
         )

@@ -13,6 +13,10 @@
 
 这份文档的目标不是列出所有 diff，而是说明：
 
+- 为什么这些本地定制存在
+- 它们分别影响什么行为
+- 以后和上游同步时，遇到冲突应该优先保留什么
+
 ## 2026-06-21 sync 说明
 
 本次 sync 合并上游 133 commits，期间 §9（Planner 消息前缀：Bot 自身发言标记）和 §10（Planner 身份锚定修复）两节描述的本地定制**全部退役**，行为全跟上游走：
@@ -25,9 +29,19 @@
 
 **影响**：bot 自身消息标记触发条件从「所有 bot 消息」缩窄为「guided_reply 路径 + 配置开关」，emoji 路径不再无条件标身份（仅在配置开启时标）。rendering 风格变轻量，LLM 看到的提示从中文「(你的发言 - 名字)」改为 XML 属性 `is_self_message="true"`。可读性略降但更易上游维护。
 
-- 为什么这些本地定制存在
-- 它们分别影响什么行为
-- 以后和上游同步时，遇到冲突应该优先保留什么
+### 2026-06-21 之后的上游进度（截至 2026-06-25 检查时）
+
+2026-06-21 sync 后 `origin/dev` 又前进 5 个 commits（`a52e3476` → `939ce4f7`），主要改动：
+
+- `feat: 新的黑话学习逻辑优化`
+- `feat: 新增 emoji 清理`
+- `feat: 修改 jargon 匹配方式，移除无用调试功能`
+- `feat: 修改中期记忆匹配方式`
+- `webui: 优化代码逻辑 移除冗余代码`
+
+这些 commits **尚未合并进 seren**，下一次 `git merge origin/dev` 时需重点评估黑话/中期记忆/jargon 链路与 §15 中 seren 本地保留项是否冲突，特别是 `src/learners/`、`src/maisaka/memory/mid_term.py`、`src/maisaka/jargon_context_matcher.py` 等区域。
+
+同步检查还发现：seren 仍保留 9 个 `prompts/{zh-CN,en-US,ja-JP}/hippo_topic_*.prompt` 与 `maidairy_knowledge_*.prompt` 文件，origin/dev 上已不存在（上游某次 PR 删除），且 `src/` 下无任何代码引用——属于过时残留，下次合并上游时直接按上游删除跟进即可。
 
 ---
 
@@ -140,11 +154,13 @@ prompt 文件是高冲突区。
 - `src/config/*`
 - `src/webui/*`
 - `src/emoji_system/emoji_manager.py`
-- `src/chat/heart_flow/heartflow_message_processor.py` 中的 @/提及必回本体检测逻辑
-- `src/maisaka/context/planner_messages.py` 中的 @/提及前缀标记逻辑
-- `src/maisaka/reasoning_engine.py` 中的 @/提及跳过 Timing Gate 逻辑
+- `src/maisaka/reasoning_engine.py` 中**仅**「@/提及跳过 Timing Gate 逻辑」一项跟随上游；该文件其余本地改动见第 18 节
 - `src/maisaka/runtime.py` 中的 @/提及强制 Timing Gate continue 逻辑当前跟随 `origin/dev`，不作为 seren 本地定制维护
 - `uv.lock`
+
+> **2026-06-25 复核澄清**：早期版本曾将 `heartflow_message_processor.py` 与 `planner_messages.py` 也列入本节「跟随上游」。经实际 diff 复核，两者在 2026-06-21 sync 后仍带 seren 本地改动，已迁移至第 15 节保留清单，不再视为「跟随上游」：
+> - `heartflow_message_processor.py`：重新启用了 `is_mentioned_bot_in_message` 调用并赋值 `message.is_mentioned/is_at`（12 行改动）。
+> - `planner_messages.py`：`build_planner_user_prefix_from_session_message` 末尾新增 `(@了你)`/`(提及了你)` 前缀追加，并自动探测 `is_bot_self`（16 行改动）。
 
 ### 原因
 
@@ -377,6 +393,7 @@ Mistral 等模型返回的 `tool_calls` 结构中可能省略 `type` 字段（Op
 | 插件目录 | 来源 |
 |---------|------|
 | `plugins/CharTyr_MaiBot_LLM2pic/` | github.com/CharTyr/MaiBot_LLM2pic |
+| `plugins/CharTyr_Mai-Soul-Engine/` | github.com/CharTyr/Mai-Soul-Engine（`main`=SDK 2.x；旧版见 `archive/legacy-sdk1-v1`） |
 | `plugins/better_expression/` | github.com/CharTyr/MaiBot-Better-Expression |
 | `plugins/skill_loader/` | github.com/CharTyr/Mai-Skill-Loader |
 | `plugins/MaiBot-Napcat-Adapter/` | github.com/Mai-with-u/MaiBot-Napcat-Adapter |
@@ -444,14 +461,18 @@ Mistral 等模型返回的 `tool_calls` 结构中可能省略 `type` 字段（Op
 
 **功能增强：**
 - `src/config/official_configs.py`（`enable_planner_reasoning_to_replyer` 配置项）
-- `src/maisaka/builtin_tool/reply.py`（planner reasoning 传递开关 + 事实性工具结果提取）
+- `src/maisaka/builtin_tool/reply.py`（planner reasoning 传递开关 + 事实性工具结果提取 + thought 标签清洗，详见第 16 节）
 - `src/maisaka/memory/heuristic_injector.py`（`merge_reference_for_replyer`）
+- `src/maisaka/context/planner_messages.py`（`build_planner_user_prefix_from_session_message` 末尾追加 `(@了你)`/`(提及了你)` 前缀；自动探测 `is_bot_self`）—— 原 §5 误标为「跟随上游」
+- `src/chat/heart_flow/heartflow_message_processor.py`（重新启用 `is_mentioned_bot_in_message` 调用，赋值 `message.is_mentioned/is_at`）—— 原 §5 误标为「跟随上游」
+- `src/maisaka/context/history.py`（新增 `reconcile_incomplete_tool_call_chains`：移除 assistant 中缺 tool 结果的 tool_calls，避免 LLM API 400 —— 见第 19 节）
 
 **A_Memorix 本地适配：**
 - `src/A_memorix/core/embedding/api_adapter.py`：支持 `extra_params.disable_dimension_control=true`，跳过 dimensions 注入（BGE-M3 等固定维度模型）
 
 **兼容性修复（建议向上游提交）：**
 - `src/llm_models/model_client/openai_client.py`（消息角色序列规范化 + tool_call type 兼容）
+- `src/llm_models/model_client/gemini_client.py`（tool response parts 聚合：连续多个 tool 结果合并为单个 `Content(role="tool")`，并在 system/user/assistant 边界 flush，修复 Gemini 多 tool 结果序列问题 —— 见第 20 节）
 - `src/chat/utils/utils.py`（媒体占位符过滤 + at 标记正则兼容）
 
 **性能优化（与上游互补）：**
@@ -468,10 +489,17 @@ Mistral 等模型返回的 `tool_calls` 结构中可能省略 `type` 字段（Op
 **测试：**
 - `pytests/test_maisaka_monitor_protocol.py`（seren 本地定制行为的测试覆盖；合并后需同步 `monitor.events`、`display.runtime_mixin` 等新路径）
 - `pytests/test_llm2pic_runtime_bridge.py`（LLM2PIC 插件集成测试）
+- `pytests/test_maisaka_tool_call_reconcile.py`（对应 `history.reconcile_incomplete_tool_call_chains` 的测试覆盖）
 
 **文档/配置：**
 - `SEREN.md`
 - `AGENTS.md`
+
+**待清理 / 待确认（非本地定制，仅记录供下次 sync 处理）：**
+- `guild1.db`（二进制 SQLite 库，192KB，疑似在 `b46a00b4` sync 时误带入仓库。AGENTS.md 未把它列为本地数据。建议 `git rm --cached guild1.db` 并加入 `.gitignore`，不应进入共享历史）
+- `.snow/settings.json`（9 行 JSON，来源不明，与 MaiBot 主程序无显式关系。下次清理时确认是否本地实验产物）
+- `prompts/{zh-CN,en-US,ja-JP}/hippo_topic_{analysis,summary}.prompt` 与 `maidairy_knowledge_{category,extract,retrieve}.prompt`（9 个文件，origin/dev 已删，seren 仍保留；`src/` 无任何代码引用。属上游已删的过时 prompt，下次合并上游时直接跟删）
+- `docs/2026-05-17-proactive-message-plugin-design.md`（615 行设计草案）与 `docs/mai-soul-engine-migration-plan.md`（404 行迁移方案）：均为本地设计文档，未见对应实现。AGENTS.md 要求功能性文档改动同步到 `mai-docs/`；这两个 docs/ 下的草案是否长期保留需由维护者决定
 
 
 ## 16. Replyer Thought 标签清洗（2026-06-08）
@@ -499,3 +527,195 @@ Gemini 2.5 Pro（char-gemini-2.5-pro）在 replyer 路径输出 thought 标签�
 ### 冲突处理原则
 
 正则清洗是通用防护，建议向上游提交。如果上游采纳则 seren 本地改动可退役。
+
+## 17. systemd 服务依赖图（2026-06-21）
+
+### QQ + OneBot 链路
+
+```
+xvfb.service  (Xvfb 虚拟显示 :99)
+       │
+       ▼
+qq.service    (Linux QQ 桌面客户端 /opt/QQ/qq)
+       │
+       ▼ (Requires + After)
+snowluma.service  (OneBot Framework / SnowLuma/index.mjs)
+```
+
+### 服务配置位置
+
+| 服务 | 配置文件 | 启动脚本 | 二进制 |
+|---|---|---|---|
+| xvfb | `/etc/systemd/system/xvfb.service` | 内置 Xvfb 命令 | `Xvfb :99` |
+| qq | `/etc/systemd/system/qq.service` | `/root/SnowLuma/start-qq.sh` | `/opt/QQ/qq` |
+| snowluma | `/etc/systemd/system/snowluma.service` | `/root/SnowLuma/node index.mjs` | `/root/SnowLuma/` |
+
+### 删除/停服务时的注意事项
+
+- 删除 `qq.service` 会导致 `snowluma.service` 陷入崩溃循环：systemd 看到 `Requires=qq.service` 不满足 → 停 snowluma → RestartSec 5s 后重启 → 再停 → 雪崩
+- 删之前先 `systemctl mask qq` 防止反向依赖启动
+- 完全删除 `qq.service` 后 SnowLuma 不会自己启动任何 QQ 进程（它只是 hook 框架），需要手动跑 `start-qq.sh`
+
+### 重装 Linux QQ
+
+当前固定版本 `linuxqq 3.2.25-45758`（NapCat-Installer 指定的稳定版本）。
+
+下载 URL：
+```
+https://dldir1.qq.com/qqfile/qq/QQNT/7516007c/linuxqq_3.2.25-45758_amd64.deb
+```
+
+安装步骤：
+```bash
+cd /tmp
+curl -L -o QQ.deb 'https://dldir1.qq.com/qqfile/qq/QQNT/7516007c/linuxqq_3.2.25-45758_amd64.deb'
+dpkg -i QQ.deb
+ls -la /opt/QQ/qq  # 应在 200MB 左右
+```
+
+安装后修改 `/root/SnowLuma/start-qq.sh`：
+```bash
+#!/bin/bash
+export DISPLAY=:99
+export HOME=/root
+export XDG_CONFIG_HOME=/root/.config
+exec /opt/QQ/qq --no-sandbox --disable-gpu
+```
+
+⚠️ **不要用** `/root/Napcat/opt/QQ/qq` 路径（Napcat 卸载后该路径失效）。
+
+### SnowLuma 升级
+
+SnowLuma 是预编译包，不在 git repo 里。升级流程：
+```bash
+# 1. 停服务
+systemctl stop snowluma qq
+
+# 2. 备份 config + data + start-qq.sh + logs
+cp -r /root/SnowLuma/config /root/SnowLuma_config_backup_$(date +%Y%m%d)
+cp -r /root/SnowLuma/data /root/SnowLuma_data_backup_$(date +%Y%m%d)
+cp /root/SnowLuma/start-qq.sh /tmp/start-qq.sh.bak
+
+# 3. 下载新版
+curl -L -o /tmp/SnowLuma-new.tar.gz \
+  "https://github.com/SnowLuma/SnowLuma/releases/download/vX.Y.Z/SnowLuma-vX.Y.Z-linux-x64.tar.gz"
+
+# 4. 解包替换（保留 config/data/start-qq.sh/logs）
+mkdir /tmp/snowluma_new && cd /tmp/snowluma_new && tar xzf /tmp/SnowLuma-new.tar.gz
+cp -a /root/SnowLuma/config /root/SnowLuma/data /root/SnowLuma/start-qq.sh /tmp/snowluma_new/
+mv /root/SnowLuma /root/SnowLuma_v$(date +%Y%m%d)_backup
+mv /tmp/snowluma_new /root/SnowLuma
+
+# 5. 启动
+systemctl start qq snowluma
+systemctl status qq snowluma
+```
+
+### 排错命令
+
+```bash
+# 看 QQ 进程是否在跑
+ps -ef | grep '/opt/QQ/qq' | grep -v grep
+
+# 看 SnowLuma 是否 hook 到 QQ
+tail -20 /root/SnowLuma/logs/snowluma-$(date +%Y-%m-%d).log | grep -E "Hook|OneBot|session"
+
+# 看 systemd 服务状态
+systemctl status xvfb qq snowluma --no-pager
+
+# 看 xvfb DISPLAY 99 是否监听
+ss -tlnp | grep :99
+
+# 重启链路（顺序：xvfb → qq → snowluma）
+systemctl restart xvfb && systemctl restart qq && sleep 3 && systemctl restart snowluma
+```
+
+### 已知前端坑
+
+- SnowLuma v1.9.13 WebUI 在某些浏览器路由下会报 `router-xEpHV8vx.js _nonReactive` 错误，**导致"实例运行中"列表渲染不出来**。但后端正常（看日志确认 hook + session + 收消息都正常）。遇到这个问题时硬刷新（Ctrl+Shift+R）或换无痕模式。
+
+## 18. Reasoning Engine 本地重构（2026-06-25 复核新增）
+
+### 背景
+
+2026-06-21 sync 后对 `src/maisaka/reasoning_engine.py` 做 diff 复核发现：该文件相对 `origin/dev` 有约 65 行本地差异。§5 早期只声明「@/提及跳过 Timing Gate 逻辑」跟随上游，未覆盖其余本地改动；本次复核将差异显式归档。
+
+### 改动文件
+
+- `src/maisaka/reasoning_engine.py`
+
+### 具体改动
+
+seren 版本相对 origin/dev 的本地差异包括（截至 2026-06-25 检查时）：
+
+- 删除了上游版本中的几个 `@dataclass`：`CycleEnd`、`TurnStartContext`、`CycleRuntimeState`、`PlannerInterruptResult`（上游已把它们提取到独立模块或内联处理）
+- 新增模块级常量：`TIMING_GATE_CONTEXT_DROP_HEAD_RATIO`、`TIMING_GATE_MAX_ATTEMPTS`、`TIMING_GATE_TOOL_NAMES`、`PLANNER_NO_TOOL_FINISH_THRESHOLD`、`PLANNER_NO_TOOL_HINT_DISPLAY_PREFIX`、`HISTORY_SILENT_TOOL_NAMES`、`TOOL_RESULT_MEDIA_SOURCE_KIND`
+- 新增 `TIMING_GATE_INVALID_TOOL_HINT_SOURCE`（从 `src.maisaka.context.messages` 导入）
+- 新增 `MaisakaReasoningEngine._get_runtime_manager()` 静态方法（用作插件运行时管理器入口的便捷访问器）
+- 调整 monitor 事件导入：引入 `emit_cycle_end`、`emit_cycle_start`、`emit_timing_gate_result`（与上游 `emit_planner_finalized` 并存）
+- 调整辅助导入：`get_timing_tools`、`build_prefixed_message_sequence`、`build_session_message_visible_text`、`heuristic_memory_injector`、`build_mid_term_memory_message`、`insert_mid_term_memory_message`、`build_person_profile_injection_messages` 等
+
+### 行为影响
+
+- Timing Gate 的吞头比例、最大重试次数、工具名集合都由本地常量驱动；上游若改了默认值，seren 不会自动跟随
+- 静默 tool 名集合（`HISTORY_SILENT_TOOL_NAMES = {"finish", "wait"}`）由本地定义，影响历史中哪些 tool 调用被视为静默
+- `_get_runtime_manager` 是 seren 引入的便捷访问器，若上游后续重构 plugin runtime 接口，此处需同步
+- monitor 事件链路与上游的分发函数命名 / 事件粒度可能不一致，合并上游时需对齐
+
+### 冲突处理原则
+
+- 上游进一步重构 reasoning_engine.py 时（特别是 dataclass 拆分、monitor 事件 consolidation），seren 这批本地常量与方法保留 **优先级低于上游结构性改动**：先跟上游结构，再把必须保留的常量嵌回去。
+- 若本节描述的差异在后续 sync 中与上游趋同（上游也引入了类似常量、dataclass 拆除），可以用「退役」标注，与上游对齐后删除本节。
+- @/提及跳过 Timing Gate 的部分**继续跟随上游**，不在本节范围。
+
+## 19. Tool Call 链路完整性修正（2026-06-25 复核新增）
+
+### 问题描述
+
+Planner 路径在被打断或历史折叠后，可能在 assistant 消息中保留某个 `tool_calls`，但历史中没有对应的 `tool` 结果消息。许多 LLM API（OpenAI 兼容、Gemini 等）要求 `tool_calls` 必须配 `tool` 结果，缺失会导致 400 错误。
+
+### 改动文件
+
+- `src/maisaka/context/history.py`：新增 `reconcile_incomplete_tool_call_chains()` 与私有 `_collect_tool_result_call_ids()`
+- `pytests/test_maisaka_tool_call_reconcile.py`：覆盖典型场景的测试
+
+### 修复方式
+
+- 扫描 chat history，收集所有 `ToolResultMessage.tool_call_id`
+- 对每条 `AssistantMessage.tool_calls`，过滤掉 `call_id` 不在结果集合中的项
+- 若过滤后 `tool_calls` 为空但 `content` 非空，则保留为普通 assistant 消息；若 `content` 也为空则整条丢弃
+- 计入 `changed_count` 上报监控
+
+### 冲突处理原则
+
+- 通用兼容性修复，建议向上游提交；上游采纳后 seren 本地改动可退役
+- 与上游 `drop_orphan_tool_results` / `drop_leading_orphan_tool_results` 同属 history 卫生层，应一起维护
+
+## 20. Gemini Client：连续 tool 结果聚合（2026-06-25 复核新增）
+
+### 问题描述
+
+Gemini API 要求 `Content(role="tool")` 内部的 parts 通常是**同一 function call 的多个 part**，相邻的多条 tool 结果如果逐条 push 为独立的 `Content(role="tool")`，部分 Gemini 版本会拒绝请求（400 / "function response must be a single Part"）。原 `src/llm_models/model_client/gemini_client.py` 在 `_convert_messages` 中对每条 `ToolResultMessage` 都 `contents.append(Content(role="tool", parts=[...]))`，未做合并。
+
+### 修复方式
+
+引入 `pending_tool_response_parts` 缓冲区：
+
+- 遇到 `ToolResultMessage`：把对应 `FunctionResponsePart` 追加到 `pending_tool_response_parts`，**不立即 push**
+- 遇到 `System` / `User` / `Assistant` 角色消息：先调 `_flush_tool_response_parts()` 把累积的 tool results 作为一个 `Content(role="tool")` 整体 push，再处理当前消息
+- 循环结束再 flush 一次
+
+### 改动文件
+
+- `src/llm_models/model_client/gemini_client.py`（14 行）
+
+### 行为影响
+
+- 连续多个 tool 结果合并为单条 `Content(role="tool")`，符合 Gemini 期望的形态
+- 在 system/user/assistant 边界确保 tool 块被 flush，避免跨角色污染
+- 对原本就只有单条 tool 结果的链路无影响
+
+### 冲突处理原则
+
+- 属通用兼容性修复，建议向上游提交。上游采纳后 seren 本地改动可退役
+- 与第 7、8 节（openai_client 的 role 序列规范化 / tool_call type 兼容）属同一类兼容性补丁，应配套维护
