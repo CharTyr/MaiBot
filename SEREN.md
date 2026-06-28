@@ -29,19 +29,39 @@
 
 **影响**：bot 自身消息标记触发条件从「所有 bot 消息」缩窄为「guided_reply 路径 + 配置开关」，emoji 路径不再无条件标身份（仅在配置开启时标）。rendering 风格变轻量，LLM 看到的提示从中文「(你的发言 - 名字)」改为 XML 属性 `is_self_message="true"`。可读性略降但更易上游维护。
 
-### 2026-06-21 之后的上游进度（截至 2026-06-25 检查时）
+### 2026-06-21 之后的上游进度（已由 2026-06-28 sync 合入）
 
-2026-06-21 sync 后 `origin/dev` 又前进 5 个 commits（`a52e3476` → `939ce4f7`），主要改动：
+2026-06-21 sync 后至 2026-06-28 前，`origin/dev` 累计前进 **85 commits**（`939ce4f7` → `7eb9fe35`）。其中包含 2026-06-25 检查时记录的 5 个 commit（黑话/emoji/jargon/中期记忆/webui），以及后续长期记忆双池、Maisaka 新控制、WebUI 记忆修正等。**上述内容已于 2026-06-28 全部 merge 进 seren**，当前 `git rev-list HEAD..origin/dev` 应为 0。
 
-- `feat: 新的黑话学习逻辑优化`
-- `feat: 新增 emoji 清理`
-- `feat: 修改 jargon 匹配方式，移除无用调试功能`
-- `feat: 修改中期记忆匹配方式`
-- `webui: 优化代码逻辑 移除冗余代码`
+## 2026-06-28 sync 说明
 
-这些 commits **尚未合并进 seren**，下一次 `git merge origin/dev` 时需重点评估黑话/中期记忆/jargon 链路与 §15 中 seren 本地保留项是否冲突，特别是 `src/learners/`、`src/maisaka/memory/mid_term.py`、`src/maisaka/jargon_context_matcher.py` 等区域。
+- **提交链**：`0f72e3f7`（SEREN 6-25 复核文档 + replyer `reference_info` 接线）→ merge `origin/dev` → `c54b5783`、`ebef3efe`（reply import 去重）→ `3f814522`（删除过时 prompt）
+- **合并规模**：约 85 commits，339 文件量级 diff
+- **Dashboard**：`dashboard/` 内 `npm ci` + `npm run build`，`dist/` 已复制到 `.venv/lib/python3.13/site-packages/maibot_dashboard/dist/`（合并后需用户自行重启 MaiBot 生效）
 
-同步检查还发现：seren 仍保留 9 个 `prompts/{zh-CN,en-US,ja-JP}/hippo_topic_*.prompt` 与 `maidairy_knowledge_*.prompt` 文件，origin/dev 上已不存在（上游某次 PR 删除），且 `src/` 下无任何代码引用——属于过时残留，下次合并上游时直接按上游删除跟进即可。
+### 合入后的主要行为变化（跟随上游）
+
+- **Maisaka 控制**：Planner 主循环以 `_run_planner_request` 为中心；上游已移除旧版 `no_action`/`finish` 编排与 seren 曾维护的 Timing Gate 大块内联逻辑
+- **长期记忆（A_Memorix）**：双池迁移默认启用、向量模型指纹校验、记忆修正/模糊修改 API 与 WebUI
+- **黑话 / 中期记忆 / 表达**：匹配与学习链路优化（`mid_term.py`、`jargon`、表达选取等）
+- **配置**：群聊/私聊提示与引用回复等迁入 `chat.reply_style.*`；新增 `reply_trigger_mode`、no_action 退避等字段
+
+### 本次 merge 冲突处理摘要
+
+| 取向 | 文件 / 内容 |
+|------|-------------|
+| take upstream | `reasoning_engine.py` 主架构与常量（如 `HISTORY_DEFERRED_TOOL_RESULT_NAMES`）；`official_configs.py` 主体 |
+| 嵌回 seren | `official_configs` 插回 `enable_planner_reasoning_to_replyer`；`reply.py` 事实工具 `reference_info` + thought 清洗 + `reply_style.enable_reply_quote`；`context.py` 格式化回复与 `at[msg_id:…]` 正则；`reasoning_engine` 保留 `_context_has_bot_self_message` 与【身份提醒】注入 |
+| 自动 merge 保留 | `maisaka_generator_base`：东雪莲 fallback、`reference_info` 进 `_build_final_user_message`；`planner_messages`：`(@了你)`/`(提及了你)` |
+
+### 本次明确不再恢复（退役）
+
+- seren 旧 `reasoning_engine` 内：**Timing Gate 内联循环**、**@/提及跳过 Timing Gate**、`TIMING_GATE_*` / `HISTORY_SILENT_TOOL_NAMES` 等常量集、`_trim_unexecuted_tool_calls` / `_append_timing_gate_execution_result` 等——与 2026-06-21 §9§10 退役同一原则，**跟上游新架构**
+- §18 描述的 dataclass/常量差异：合并后大量已与上游趋同；若再 sync 以实际 `git diff origin/dev` 为准，勿按旧 §18 盲目恢复 HEAD
+
+### 仓库清理（已完成）
+
+- **`3f814522`**：删除 15 个 `hippo_topic_*` / `maidairy_knowledge_*` prompt（上游分别于 `daef71b7` 2026-04-09、`a5e4ac85` 2026-05-05 移除）
 
 ---
 
@@ -443,7 +463,7 @@ Mistral 等模型返回的 `tool_calls` 结构中可能省略 `type` 字段（Op
 
 ---
 
-## 15. 当前建议保留的本地定制范围（更新至 2026-06-21）
+## 15. 当前建议保留的本地定制范围（更新至 2026-06-28）
 
 截至 2026-06-05，`seren` 相对 `origin/dev` 建议长期保留的差异：
 
@@ -498,7 +518,6 @@ Mistral 等模型返回的 `tool_calls` 结构中可能省略 `type` 字段（Op
 **待清理 / 待确认（非本地定制，仅记录供下次 sync 处理）：**
 - `guild1.db`（二进制 SQLite 库，192KB，疑似在 `b46a00b4` sync 时误带入仓库。AGENTS.md 未把它列为本地数据。建议 `git rm --cached guild1.db` 并加入 `.gitignore`，不应进入共享历史）
 - `.snow/settings.json`（9 行 JSON，来源不明，与 MaiBot 主程序无显式关系。下次清理时确认是否本地实验产物）
-- `prompts/{zh-CN,en-US,ja-JP}/hippo_topic_{analysis,summary}.prompt` 与 `maidairy_knowledge_{category,extract,retrieve}.prompt`（9 个文件，origin/dev 已删，seren 仍保留；`src/` 无任何代码引用。属上游已删的过时 prompt，下次合并上游时直接跟删）
 - `docs/2026-05-17-proactive-message-plugin-design.md`（615 行设计草案）与 `docs/mai-soul-engine-migration-plan.md`（404 行迁移方案）：均为本地设计文档，未见对应实现。AGENTS.md 要求功能性文档改动同步到 `mai-docs/`；这两个 docs/ 下的草案是否长期保留需由维护者决定
 
 
@@ -635,6 +654,8 @@ systemctl restart xvfb && systemctl restart qq && sleep 3 && systemctl restart s
 - SnowLuma v1.9.13 WebUI 在某些浏览器路由下会报 `router-xEpHV8vx.js _nonReactive` 错误，**导致"实例运行中"列表渲染不出来**。但后端正常（看日志确认 hook + session + 收消息都正常）。遇到这个问题时硬刷新（Ctrl+Shift+R）或换无痕模式。
 
 ## 18. Reasoning Engine 本地重构（2026-06-25 复核新增）
+
+> **2026-06-28 注**：本次 merge 已 take 上游 `reasoning_engine` 主结构；本节所列差异多数已收敛或仅余【身份提醒】/_context_has_bot_self 等嵌回项。后续 sync 请先 `git diff origin/dev -- src/maisaka/reasoning_engine.py` 再决定是否保留。
 
 ### 背景
 
