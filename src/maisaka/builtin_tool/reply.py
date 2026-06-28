@@ -3,9 +3,6 @@
 from typing import Any, List, Optional
 
 import re
-import traceback
-from typing import Any, Optional
-import traceback
 
 from src.chat.replyer.replyer_manager import replyer_manager
 from src.cli.maisaka_cli_sender import CLI_PLATFORM_NAME, render_cli_message
