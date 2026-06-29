@@ -556,19 +556,6 @@ class ChatReplyTimingConfig(ConfigBase):
     )
     """控制新消息何时进入 Planner。"""
 
-    enable_planner_reasoning_to_replyer: bool = Field(
-        default=False,
-        json_schema_extra={
-            "label": {
-                "zh_CN": "Planner推理传递给Replyer",
-                "en_US": "Pass planner reasoning to replyer",
-            },
-            "x-widget": "switch",
-            "x-icon": "brain",
-            "advanced": True,
-        },
-    )
-    """是否将planner的推理结果传递给replyer作为回复参考"""
 
 
     planner_interrupt_max_consecutive_count: int = Field(
@@ -889,6 +876,20 @@ class ChatConfig(ConfigBase):
 
     reply_style: ChatReplyStyleConfig = Field(default_factory=ChatReplyStyleConfig)
     """如何回复、引用回复与聊天 Prompt 配置。"""
+
+    enable_planner_reasoning_to_replyer: bool = Field(
+        default=False,
+        json_schema_extra={
+            "label": {
+                "zh_CN": "Planner推理传递给Replyer",
+                "en_US": "Pass planner reasoning to replyer",
+            },
+            "x-widget": "switch",
+            "x-icon": "brain",
+            "advanced": True,
+        },
+    )
+    """是否将planner的推理结果传递给replyer作为回复参考"""
 
 
 class ExperimentalConfig(ConfigBase):
