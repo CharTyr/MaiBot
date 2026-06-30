@@ -65,6 +65,28 @@
 
 ---
 
+## 2026-06-30 sync 说明
+
+- **提交**：`7ba472a0` merge `origin/dev` into seren（13 commits，`7eb9fe35` → `a87c767c`）
+- **冲突**：无（ort 自动合并）；merge 前本地 `uv.lock` 有未提交改动，已 `git stash` 为 `stash@{0}: pre-merge seren`，未 pop（以 merge 带入的 `uv.lock` 为准）
+- **Dashboard**：`dashboard/` 内 `npm ci` + `npm run build`，`dist/` 已 rsync 到 `.venv/lib/python3.13/site-packages/maibot_dashboard/dist/`
+- **同步后**：`git rev-list --count HEAD..origin/dev` = **0**
+
+### 合入后的主要行为变化（跟随上游）
+
+- **Maisaka 上下文恢复**：重启后注入 `ReferenceMessageType.CONTEXT_RESTORE`，按离线间隔生成「短暂重启 / 离线 / 沉睡」提示；`chat_loop_service` 选历史时始终保留该类参考消息
+- **A_Memorix**：双池自动迁移 **stage + 进度** 上报（WebUI 知识库页展示）
+- **WebUI**：Focus 路由、麦麦陪伴/VRM、模型测试与 callback、`src/webui/routers/model.py` 扩展
+
+### 本次未动 seren 本地差
+
+- `enable_planner_reasoning_to_replyer`、`reasoning_engine` 身份提醒等仍仅见于 `git diff origin/dev` 的 seren 增量；merge 未覆盖
+
+### 生效
+
+合并与 dashboard 拷贝完成后需**用户自行重启 MaiBot**（screen `mai`）。
+
+
 ## 1. Prompt 群友化改写
 
 ### 目标
