@@ -7,6 +7,7 @@ from typing import Any, Callable, Coroutine, Dict, Iterable, List, Optional, Seq
 
 from json_repair import repair_json
 import asyncio
+import copy
 import json
 import numpy as np
 import pickle
@@ -100,6 +101,14 @@ class _KernelRuntimeFacade:
         executor: Callable[[], Coroutine[Any, Any, Dict[str, Any]]],
     ) -> tuple[bool, Dict[str, Any]]:
         return await self._kernel.execute_request_with_dedup(request_key, executor)
+
+    async def apply_retrieval_tuning_profile(
+        self,
+        profile: Dict[str, Any],
+        *,
+        validate: bool = True,
+    ) -> Dict[str, Any]:
+        return await self._kernel.apply_retrieval_tuning_profile(profile, validate=validate)
 
     @property
     def vector_store(self) -> Optional[VectorStore]:
@@ -235,7 +244,22 @@ class SDKMemoryKernel:
 
     def _cfg(self, key: str, default: Any = None) -> Any:
         current: Any = self.config
-        if key in {"storage", "embedding", "retrieval", "graph", "episode", "web", "advanced", "threshold", "summarization"} and isinstance(current, dict):
+        if (
+            key
+            in {
+                "storage",
+                "embedding",
+                "retrieval",
+                "graph",
+                "episode",
+                "web",
+                "advanced",
+                "threshold",
+                "summarization",
+                "person_profile",
+            }
+            and isinstance(current, dict)
+        ):
             return current.get(key, default)
         for part in key.split("."):
             if isinstance(current, dict) and part in current:
@@ -257,8 +281,8 @@ class SDKMemoryKernel:
             current = next_value
         current[parts[-1]] = value
 
-    def _build_runtime_config(self) -> Dict[str, Any]:
-        runtime_config = dict(self.config)
+    def _build_runtime_config(self, base_config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        runtime_config = dict(base_config if isinstance(base_config, dict) else self.config)
         runtime_cfg = runtime_config.get("runtime")
         runtime_config["runtime"] = dict(runtime_cfg) if isinstance(runtime_cfg, dict) else {}
         runtime_config["runtime"]["vector_pools_ready"] = self._dual_vector_pools_enabled()
@@ -276,6 +300,66 @@ class SDKMemoryKernel:
             }
         )
         return runtime_config
+
+    @staticmethod
+    def _merge_runtime_config_patch(base: Dict[str, Any], patch: Dict[str, Any]) -> Dict[str, Any]:
+        merged = copy.deepcopy(base)
+        for key, value in (patch or {}).items():
+            if isinstance(value, dict) and isinstance(merged.get(key), dict):
+                merged[key] = SDKMemoryKernel._merge_runtime_config_patch(merged[key], value)
+            else:
+                merged[key] = copy.deepcopy(value)
+        return merged
+
+    async def apply_retrieval_tuning_profile(
+        self,
+        profile: Dict[str, Any],
+        *,
+        validate: bool = True,
+    ) -> Dict[str, Any]:
+        if not isinstance(profile, dict):
+            return {
+                "success": False,
+                "runtime_rebuilt": False,
+                "validation_passed": False,
+                "error": "profile 必须是字典",
+            }
+
+        next_config = self._merge_runtime_config_patch(self.config, profile)
+        runtime_bundle = build_search_runtime(
+            plugin_config=self._build_runtime_config(next_config),
+            logger_obj=logger,
+            owner_tag="sdk_kernel_tuning_apply",
+            log_prefix="[sdk]",
+        )
+        if validate and not runtime_bundle.ready:
+            return {
+                "success": False,
+                "runtime_rebuilt": False,
+                "validation_passed": False,
+                "error": runtime_bundle.error or "检索运行时热重建失败",
+            }
+        if runtime_bundle.ready:
+            self.config.clear()
+            self.config.update(next_config)
+            self._runtime_bundle = runtime_bundle
+            self.retriever = runtime_bundle.retriever
+            self.threshold_filter = runtime_bundle.threshold_filter
+            self.sparse_index = runtime_bundle.sparse_index or self.sparse_index
+            self._refresh_runtime_dependents(preserve_managers=True)
+            self._apply_runtime_sparse_mode()
+            return {
+                "success": True,
+                "runtime_rebuilt": True,
+                "validation_passed": True,
+                "error": "",
+            }
+        return {
+            "success": False,
+            "runtime_rebuilt": False,
+            "validation_passed": False,
+            "error": runtime_bundle.error or "检索运行时热重建失败",
+        }
 
     def is_runtime_ready(self) -> bool:
         return bool(
@@ -408,13 +492,32 @@ class SDKMemoryKernel:
         payload["hash"] = hash_value
         return payload
 
-    def _current_embedding_fingerprint(self) -> Optional[Dict[str, Any]]:
+    def _current_embedding_status_dimension(self) -> int:
+        manager = self.embedding_manager
+        getter = getattr(manager, "get_requested_dimension", None)
+        if callable(getter):
+            try:
+                requested_dimension = int(getter())
+            except Exception:
+                requested_dimension = 0
+            if requested_dimension > 0:
+                return requested_dimension
+        try:
+            default_dimension = int(getattr(manager, "default_dimension", 0) or 0)
+        except Exception:
+            default_dimension = 0
+        if default_dimension > 0:
+            return default_dimension
+        return max(1, int(self._cfg("embedding.dimension", self.embedding_dimension) or self.embedding_dimension))
+
+    def _current_embedding_fingerprint(self, *, dimension: Optional[int] = None) -> Optional[Dict[str, Any]]:
         manager = self.embedding_manager
         getter = getattr(manager, "get_embedding_fingerprint", None)
         if not callable(getter):
             return None
         try:
-            return self._normalize_embedding_fingerprint(getter(dimension=int(self.embedding_dimension)))
+            effective_dimension = int(dimension or self._current_embedding_status_dimension())
+            return self._normalize_embedding_fingerprint(getter(dimension=effective_dimension))
         except Exception as exc:
             logger.warning(f"生成 embedding 指纹失败: {exc}")
             return None
@@ -450,9 +553,10 @@ class SDKMemoryKernel:
         if store is None:
             return False
         stored_dimension = self._stored_vector_dimension(store)
-        if stored_dimension is None or int(stored_dimension) != int(self.embedding_dimension):
+        current_dimension = self._current_embedding_status_dimension()
+        if stored_dimension is None or int(stored_dimension) != int(current_dimension):
             return False
-        current_fingerprint = self._current_embedding_fingerprint()
+        current_fingerprint = self._current_embedding_fingerprint(dimension=current_dimension)
         if current_fingerprint is None:
             return False
         stored_fingerprint = self._stored_embedding_fingerprint(store)
@@ -509,7 +613,7 @@ class SDKMemoryKernel:
         stored_dimension = self._stored_vector_dimension()
         if self._vector_persist_blocked_until_rebuild and self._vector_rebuild_source_dimension is not None:
             stored_dimension = int(self._vector_rebuild_source_dimension)
-        current_dimension = int(self.embedding_dimension)
+        current_dimension = self._current_embedding_status_dimension()
         dimension_rebuild_required = stored_dimension is not None and stored_dimension != current_dimension
         current_fingerprint = self._current_embedding_fingerprint()
         stored_fingerprint = self._stored_embedding_fingerprint()
@@ -601,7 +705,7 @@ class SDKMemoryKernel:
         manifest = self._read_dual_vector_ready_manifest()
         if not manifest or manifest.get("status") != "ready":
             return False
-        dimension = int(expected_dimension or self.embedding_dimension or 0)
+        dimension = int(expected_dimension or self._current_embedding_status_dimension() or 0)
         manifest_dimension = int(manifest.get("dimension", 0) or 0)
         if dimension > 0 and manifest_dimension not in {0, dimension}:
             logger.warning(
@@ -633,12 +737,13 @@ class SDKMemoryKernel:
         stats: Dict[str, Dict[str, int]],
         migration_stats: Dict[str, Dict[str, int]],
     ) -> None:
-        embedding_fingerprint = self._current_embedding_fingerprint()
+        current_dimension = self._current_embedding_status_dimension()
+        embedding_fingerprint = self._current_embedding_fingerprint(dimension=current_dimension)
         payload = {
             "status": "ready",
             "version": 1,
             "mode": "dual",
-            "dimension": int(self.embedding_dimension),
+            "dimension": int(current_dimension),
             "created_at": time.time(),
             "paragraph_vectors": int(stats.get("paragraphs", {}).get("done", 0) or 0),
             "graph_vectors": int(stats.get("entities", {}).get("done", 0) or 0)
@@ -759,9 +864,10 @@ class SDKMemoryKernel:
         store.save(embedding_fingerprint=self._current_embedding_fingerprint())
 
     def _reload_dual_vector_stores_from_disk(self) -> bool:
-        if not self._dual_vector_ready(expected_dimension=self.embedding_dimension):
+        current_dimension = self._current_embedding_status_dimension()
+        if not self._dual_vector_ready(expected_dimension=current_dimension):
             self._try_recover_dual_ready_manifest()
-        if not self._dual_vector_ready(expected_dimension=self.embedding_dimension):
+        if not self._dual_vector_ready(expected_dimension=current_dimension):
             self.paragraph_vector_store = self._make_vector_store(self._paragraph_vector_dir())
             self.graph_vector_store = self._make_vector_store(self._graph_vector_dir())
             self._dual_vector_pools_ready = False
@@ -977,7 +1083,7 @@ class SDKMemoryKernel:
             1,
             int(self._cfg("embedding.dimension", self.embedding_dimension) or self.embedding_dimension),
         )
-        requested_dimension = int(self.embedding_dimension)
+        requested_dimension = self._current_embedding_status_dimension()
         vector_store_dimension = int(getattr(self.vector_store, "dimension", 0) or 0)
         degraded = self._embedding_degraded_snapshot()
         is_degraded = bool(degraded.get("active", False))
@@ -1680,6 +1786,9 @@ class SDKMemoryKernel:
 
         started = time.time()
         safe_batch_size = max(1, int(batch_size or self._cfg("embedding.batch_size", 32) or 32))
+        detected_dimension = await self._detect_current_embedding_dimension_for_rebuild()
+        if detected_dimension > 0:
+            self.embedding_dimension = int(detected_dimension)
         self._set_embedding_degraded(
             active=True,
             reason="正在重建全部向量，检索临时降级",
@@ -2026,6 +2135,17 @@ class SDKMemoryKernel:
             **self._vector_rebuild_status(),
         }
 
+    async def _detect_current_embedding_dimension_for_rebuild(self) -> int:
+        if self.embedding_manager is None:
+            raise RuntimeError("embedding_manager_missing")
+        detector = getattr(self.embedding_manager, "_detect_dimension", None)
+        if not callable(detector):
+            return max(1, int(self._cfg("embedding.dimension", self.embedding_dimension) or self.embedding_dimension))
+        detected_dimension = int(await detector())
+        if detected_dimension <= 0:
+            raise ValueError(f"embedding 维度检测结果非法: {detected_dimension}")
+        return detected_dimension
+
     async def _recover_embedding_once(self, *, sample_text: str = "A_Memorix runtime self check") -> Dict[str, Any]:
         report = await self._refresh_runtime_self_check(sample_text=sample_text)
         checked_at = float(report.get("checked_at") or time.time())
@@ -2258,9 +2378,10 @@ class SDKMemoryKernel:
             if not paragraph_hash:
                 raise RuntimeError("聊天摘要导入成功但未返回 paragraph_hash，无法执行 Episode 增量入队")
             assert self.metadata_store is not None
-            self.metadata_store.enqueue_episode_pending(paragraph_hash, source=source)
+            if self._should_auto_enqueue_episode(source_type="chat_summary"):
+                self.metadata_store.enqueue_episode_pending(paragraph_hash, source=source)
+                episode_pending_ids.append(paragraph_hash)
             stored_ids.append(paragraph_hash)
-            episode_pending_ids.append(paragraph_hash)
             self._persist()
         payload = {"success": success, "detail": detail}
         if stored_ids:
@@ -2446,15 +2567,12 @@ class SDKMemoryKernel:
             source_type=source_type,
             metadata={"chat_id": chat_id, "person_ids": person_tokens},
         )
-        self.metadata_store.enqueue_episode_pending(paragraph_hash, source=source)
+        if self._should_auto_enqueue_episode(source_type=source_type):
+            self.metadata_store.enqueue_episode_pending(paragraph_hash, source=source)
         self._persist()
-        await self.process_episode_pending_batch(
-            limit=max(1, int(self._cfg("episode.pending_batch_size", 50))),
-            max_retry=max(1, int(self._cfg("episode.pending_max_retry", 3))),
-        )
         for person_id in person_tokens:
             self._mark_person_active(person_id)
-            await self.refresh_person_profile(person_id)
+            self._enqueue_person_profile_refresh(person_id, reason=str(source_type or "ingest_text"))
         payload = {"stored_ids": [paragraph_hash, *stored_relations], "skipped_ids": []}
         if warnings:
             payload["warnings"] = warnings
@@ -2571,7 +2689,12 @@ class SDKMemoryKernel:
             hits = self._filter_episode_hits([self._episode_hit(row) for row in rows])
             hits = self._filter_hits_by_chat_scope(hits, request.chat_id, shared_chat_ids)
             if request.respect_filter:
-                hits = self._filter_hits_by_retrieval_type_scope(hits)
+                hits = self._filter_hits_by_retrieval_type_scope(
+                    hits,
+                    current_stream_id=request.chat_id,
+                    current_group_id=request.group_id,
+                    current_user_id=request.user_id,
+                )
             hits = hits[:limit]
             return {"summary": self._summary(hits), "hits": hits}
 
@@ -2594,7 +2717,12 @@ class SDKMemoryKernel:
             filtered = self._filter_user_visible_hits(filtered)
             filtered = self._filter_hits_by_chat_scope(filtered, request.chat_id, shared_chat_ids)
             if request.respect_filter:
-                filtered = self._filter_hits_by_retrieval_type_scope(filtered)
+                filtered = self._filter_hits_by_retrieval_type_scope(
+                    filtered,
+                    current_stream_id=request.chat_id,
+                    current_group_id=request.group_id,
+                    current_user_id=request.user_id,
+                )
             filtered = filtered[:limit]
             return {"summary": self._summary(filtered), "hits": filtered}
 
@@ -2621,7 +2749,12 @@ class SDKMemoryKernel:
         filtered = self._filter_user_visible_hits(filtered)
         filtered = self._filter_hits_by_chat_scope(filtered, request.chat_id, shared_chat_ids)
         if request.respect_filter:
-            filtered = self._filter_hits_by_retrieval_type_scope(filtered)
+            filtered = self._filter_hits_by_retrieval_type_scope(
+                filtered,
+                current_stream_id=request.chat_id,
+                current_group_id=request.group_id,
+                current_user_id=request.user_id,
+            )
         filtered = filtered[:limit]
         return {"summary": self._summary(filtered), "hits": filtered}
 
@@ -3400,7 +3533,7 @@ class SDKMemoryKernel:
                 "success": True,
                 "config": self.config,
                 "data_dir": str(self.data_dir),
-                "embedding_dimension": int(self.embedding_dimension),
+                "embedding_dimension": int(rebuild_status["embedding_dimension"]),
                 "stored_vector_dimension": int(rebuild_status["stored_vector_dimension"]),
                 "vector_rebuild_required": bool(rebuild_status["vector_rebuild_required"]),
                 "vector_rebuild_message": str(rebuild_status["message"]),
@@ -3546,7 +3679,14 @@ class SDKMemoryKernel:
             return {"success": True, "settings": manager.get_runtime_settings()}
         if act == "get_profile":
             profile = manager.get_profile_snapshot()
-            return {"success": True, "profile": profile, "toml": manager.export_toml_snippet(profile)}
+            persistable_profile = manager.get_persistable_profile(profile)
+            return {
+                "success": True,
+                "profile": profile,
+                "runtime_profile": profile,
+                "persistable_profile": persistable_profile,
+                "toml": manager.export_toml_snippet(persistable_profile),
+            }
         if act == "apply_profile":
             profile_raw = kwargs.get("profile")
             if isinstance(profile_raw, dict):
@@ -3562,13 +3702,21 @@ class SDKMemoryKernel:
                 **await manager.apply_profile(
                     profile_payload,
                     reason=str(kwargs.get("reason", "manual") or "manual"),
+                    validate=bool(kwargs.get("validate", True)),
                 ),
             }
         if act == "rollback_profile":
             return {"success": True, **await manager.rollback_profile()}
         if act == "export_profile":
             profile = manager.get_profile_snapshot()
-            return {"success": True, "profile": profile, "toml": manager.export_toml_snippet(profile)}
+            persistable_profile = manager.get_persistable_profile(profile)
+            return {
+                "success": True,
+                "profile": profile,
+                "runtime_profile": profile,
+                "persistable_profile": persistable_profile,
+                "toml": manager.export_toml_snippet(persistable_profile),
+            }
         if act == "create_task":
             payload = kwargs.get("payload") if isinstance(kwargs.get("payload"), dict) else kwargs
             return {"success": True, "task": await manager.create_task(payload)}
@@ -3592,7 +3740,13 @@ class SDKMemoryKernel:
             task = await manager.cancel_task(str(kwargs.get("task_id", "") or ""))
             return {"success": task is not None, "task": task, "error": "" if task is not None else "任务不存在"}
         if act == "apply_best":
-            return {"success": True, **await manager.apply_best(str(kwargs.get("task_id", "") or ""))}
+            return {
+                "success": True,
+                **await manager.apply_best(
+                    str(kwargs.get("task_id", "") or ""),
+                    validate=bool(kwargs.get("validate", True)),
+                ),
+            }
         if act == "get_report":
             report = await manager.get_report(str(kwargs.get("task_id", "") or ""), fmt=str(kwargs.get("format", "md") or "md"))
             return {"success": report is not None, "report": report, "error": "" if report is not None else "任务不存在"}
@@ -3849,6 +4003,7 @@ class SDKMemoryKernel:
             self._ensure_background_task("paragraph_vector_backfill", self._paragraph_vector_backfill_loop)
             self._ensure_background_task("memory_maintenance", self._memory_maintenance_loop)
             self._ensure_background_task("person_profile_refresh", self._person_profile_refresh_loop)
+            self._ensure_background_task("person_profile_refresh_queue", self._person_profile_refresh_queue_loop)
             self._ensure_background_task("feedback_correction", self._feedback_correction_loop)
             self._ensure_background_task("feedback_correction_reconcile", self._feedback_correction_reconcile_loop)
             if self._should_start_dual_vector_auto_migration():
@@ -4123,6 +4278,8 @@ class SDKMemoryKernel:
                 ][:max_refresh]
                 for person_id in candidates:
                     try:
+                        if self._has_pending_person_profile_refresh(person_id):
+                            continue
                         await self.refresh_person_profile(person_id, limit=max(4, int(self._cfg("person_profile.top_k_evidence", 12) or 12)), mark_active=False)
                     except Exception as exc:
                         logger.warning(f"刷新人物画像失败: {exc}")
@@ -4130,6 +4287,22 @@ class SDKMemoryKernel:
             raise
         except Exception as exc:
             logger.warning(f"person_profile_refresh loop 异常: {exc}")
+
+    async def _person_profile_refresh_queue_loop(self) -> None:
+        try:
+            while not self._background_stopping:
+                await asyncio.sleep(self._person_profile_refresh_queue_interval_seconds())
+                if self._background_stopping:
+                    break
+                if not bool(self._cfg("person_profile.enabled", True)):
+                    continue
+                await self._process_person_profile_refresh_queue_batch(
+                    limit=self._person_profile_refresh_queue_batch_size()
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(f"person_profile_refresh_queue loop 异常: {exc}")
 
     @staticmethod
     def _relation_status_is_inactive(status: Optional[Dict[str, Any]]) -> bool:
@@ -4762,13 +4935,22 @@ class SDKMemoryKernel:
                 "task": self._build_feedback_task_detail(final_task or running_task),
             }
 
-    async def _process_feedback_profile_refresh_batch(self, *, limit: int) -> Dict[str, Any]:
+    async def _process_feedback_profile_refresh_batch(
+        self,
+        *,
+        limit: int,
+        debounce_seconds: float = 0.0,
+        retry_backoff_seconds: float = 0.0,
+        max_retry: Optional[int] = None,
+    ) -> Dict[str, Any]:
         if self.metadata_store is None or self.person_profile_service is None:
             return {"processed": 0, "refreshed": 0, "failed": 0, "items": [], "failures": []}
 
         rows = self.metadata_store.fetch_person_profile_refresh_batch(
             limit=max(1, int(limit or 1)),
-            max_retry=max(1, int(self._cfg("person_profile.max_retry", 3) or 3)),
+            max_retry=self._person_profile_refresh_max_retry() if max_retry is None else max(0, int(max_retry)),
+            debounce_seconds=max(0.0, float(debounce_seconds or 0.0)),
+            retry_backoff_seconds=max(0.0, float(retry_backoff_seconds or 0.0)),
         )
         items: List[Dict[str, Any]] = []
         failures: List[Dict[str, Any]] = []
@@ -4855,7 +5037,7 @@ class SDKMemoryKernel:
                     continue
                 batch_size = self._feedback_cfg_reconcile_batch_size()
                 if self._feedback_cfg_profile_refresh_enabled():
-                    await self._process_feedback_profile_refresh_batch(limit=batch_size)
+                    await self._process_person_profile_refresh_queue_batch(limit=batch_size)
                 if self._feedback_cfg_episode_rebuild_enabled():
                     await self._process_feedback_episode_rebuild_batch(limit=batch_size)
         except asyncio.CancelledError:
@@ -5017,6 +5199,64 @@ class SDKMemoryKernel:
     def _feedback_cfg_reconcile_batch_size() -> int:
         memory_cfg = global_config.a_memorix.integration
         return max(1, int(getattr(memory_cfg, "feedback_correction_reconcile_batch_size", 20) or 20))
+
+    def _should_auto_enqueue_episode(self, *, source_type: str) -> bool:
+        if not bool(self._cfg("episode.enabled", True)):
+            return False
+        if not bool(self._cfg("episode.generation_enabled", True)):
+            return False
+
+        normalized_source_type = str(source_type or "").strip().lower()
+        disabled_types = {
+            str(item or "").strip().lower()
+            for item in self._argument_tokens(self._cfg("episode.disabled_source_types", ["person_fact"]))
+        }
+        return normalized_source_type not in disabled_types
+
+    def _person_profile_refresh_queue_interval_seconds(self) -> float:
+        return max(1.0, float(self._cfg("person_profile.refresh_queue_interval_seconds", 60) or 60))
+
+    def _person_profile_refresh_queue_batch_size(self) -> int:
+        return max(1, int(self._cfg("person_profile.refresh_queue_batch_size", 10) or 10))
+
+    def _person_profile_refresh_debounce_seconds(self) -> float:
+        return max(0.0, float(self._cfg("person_profile.refresh_debounce_seconds", 120) or 0))
+
+    def _person_profile_refresh_retry_backoff_seconds(self) -> float:
+        return max(0.0, float(self._cfg("person_profile.refresh_retry_backoff_seconds", 300) or 0))
+
+    def _person_profile_refresh_max_retry(self) -> int:
+        return max(0, int(self._cfg("person_profile.max_retry", 3) or 0))
+
+    def _enqueue_person_profile_refresh(self, person_id: str, *, reason: str = "") -> bool:
+        if self.metadata_store is None or not bool(self._cfg("person_profile.enabled", True)):
+            return False
+        payload = self.metadata_store.enqueue_person_profile_refresh(
+            person_id=person_id,
+            reason=str(reason or "").strip() or "memory_ingest",
+        )
+        return isinstance(payload, dict)
+
+    def _has_pending_person_profile_refresh(self, person_id: str) -> bool:
+        if self.metadata_store is None:
+            return False
+        request = self.metadata_store.get_person_profile_refresh_request(person_id)
+        if not isinstance(request, dict):
+            return False
+        status = str(request.get("status", "") or "").strip().lower()
+        if status in {"pending", "running"}:
+            return True
+        if status != "failed":
+            return False
+        return int(request.get("retry_count", 0) or 0) < self._person_profile_refresh_max_retry()
+
+    async def _process_person_profile_refresh_queue_batch(self, *, limit: int) -> Dict[str, Any]:
+        return await self._process_feedback_profile_refresh_batch(
+            limit=limit,
+            debounce_seconds=self._person_profile_refresh_debounce_seconds(),
+            retry_backoff_seconds=self._person_profile_refresh_retry_backoff_seconds(),
+            max_retry=self._person_profile_refresh_max_retry(),
+        )
 
     @classmethod
     def _feedback_cfg_window_label(cls) -> str:
@@ -7216,8 +7456,7 @@ class SDKMemoryKernel:
             return True
 
         metadata = coerce_metadata_dict(paragraph.get("metadata"))
-        paragraph_chat_id = str(metadata.get("chat_id", "") or "").strip()
-        if paragraph_chat_id and paragraph_chat_id in allowed_chat_ids:
+        if cls._metadata_chat_scope_ids(metadata) & allowed_chat_ids:
             return True
 
         source = str(paragraph.get("source", "") or metadata.get("source", "") or "").strip()
@@ -7230,9 +7469,13 @@ class SDKMemoryKernel:
 
         metadata = coerce_metadata_dict(hit.get("metadata"))
         hit_type = str(hit.get("type", "") or "").strip()
-        metadata_chat_id = str(metadata.get("chat_id", "") or "").strip()
-        if metadata_chat_id:
-            return metadata_chat_id in allowed_chat_ids
+        metadata_chat_ids = cls._metadata_chat_scope_ids(metadata)
+        if metadata_chat_ids:
+            if metadata_chat_ids & allowed_chat_ids:
+                return True
+            if hit_type in {"paragraph", "relation"}:
+                return None
+            return False
 
         source = str(metadata.get("source", "") or hit.get("source", "") or "").strip()
         chat_sources = {str(cls._chat_source(allowed_chat_id) or "") for allowed_chat_id in allowed_chat_ids}
@@ -7241,6 +7484,24 @@ class SDKMemoryKernel:
         if source.startswith("chat_summary:"):
             return source in chat_sources
         return None
+
+    @staticmethod
+    def _extend_chat_scope_ids(tokens: set[str], value: Any) -> None:
+        if isinstance(value, (list, tuple, set)):
+            for item in value:
+                SDKMemoryKernel._extend_chat_scope_ids(tokens, item)
+            return
+
+        token = str(value or "").strip()
+        if token:
+            tokens.add(token)
+
+    @classmethod
+    def _metadata_chat_scope_ids(cls, metadata: Dict[str, Any]) -> set[str]:
+        tokens: set[str] = set()
+        for key in ("chat_id", "session_id", "stream_id", "chat_ids", "session_ids", "stream_ids"):
+            cls._extend_chat_scope_ids(tokens, metadata.get(key))
+        return tokens
 
     def _filter_hits_by_chat_scope(
         self,
@@ -7292,11 +7553,23 @@ class SDKMemoryKernel:
 
         return [dict(hit) for index, hit in enumerate(hits) if index in allowed_indexes]
 
-    def _filter_hits_by_retrieval_type_scope(self, hits: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """按检索结果类型应用可选聊天过滤，不改变写入和全局入口过滤。"""
+    def _filter_hits_by_retrieval_type_scope(
+        self,
+        hits: List[Dict[str, Any]],
+        *,
+        current_stream_id: str = "",
+        current_group_id: str = "",
+        current_user_id: str = "",
+    ) -> List[Dict[str, Any]]:
+        """按检索结果类型应用跨聊天流过滤，不改变本聊天流读取自身记忆。"""
 
         if not hits or not self._has_enabled_retrieval_type_filter():
             return hits
+        current_context = self._current_retrieval_filter_context(
+            stream_id=current_stream_id,
+            group_id=current_group_id,
+            user_id=current_user_id,
+        )
 
         paragraph_hashes: List[str] = []
         relation_hashes: List[str] = []
@@ -7323,6 +7596,12 @@ class SDKMemoryKernel:
                 paragraph_map=paragraph_map,
                 relation_paragraph_map=relation_paragraph_map,
             )
+            if any(
+                self._retrieval_filter_context_is_current_source(context, current_context)
+                for context in contexts
+            ):
+                filtered.append(dict(item))
+                continue
             if any(self._retrieval_filter_context_allowed(context) for context in contexts):
                 filtered.append(dict(item))
         return filtered
@@ -7436,6 +7715,39 @@ class SDKMemoryKernel:
             "group_id": group_id,
             "user_id": user_id,
         }
+
+    def _current_retrieval_filter_context(
+        self,
+        *,
+        stream_id: str,
+        group_id: str,
+        user_id: str,
+    ) -> Dict[str, str]:
+        resolved_context = self._retrieval_filter_context(kind="", stream_id=stream_id)
+        resolved_context["group_id"] = str(group_id or "").strip() or resolved_context["group_id"]
+        resolved_context["user_id"] = str(user_id or "").strip() or resolved_context["user_id"]
+        return resolved_context
+
+    @staticmethod
+    def _retrieval_filter_context_is_current_source(
+        context: Dict[str, str],
+        current_context: Dict[str, str],
+    ) -> bool:
+        current_stream_id = str(current_context.get("stream_id", "") or "").strip()
+        source_stream_id = str(context.get("stream_id", "") or "").strip()
+        if current_stream_id and source_stream_id and current_stream_id == source_stream_id:
+            return True
+
+        current_group_id = str(current_context.get("group_id", "") or "").strip()
+        source_group_id = str(context.get("group_id", "") or "").strip()
+        if current_group_id and source_group_id and current_group_id == source_group_id:
+            return True
+
+        current_user_id = str(current_context.get("user_id", "") or "").strip()
+        source_user_id = str(context.get("user_id", "") or "").strip()
+        current_is_private = bool(current_user_id) and not current_group_id
+        source_is_private = bool(source_user_id) and not source_group_id
+        return current_is_private and source_is_private and current_user_id == source_user_id
 
     def _retrieval_filter_context_allowed(self, context: Dict[str, str]) -> bool:
         kind = str(context.get("kind", "") or "").strip()

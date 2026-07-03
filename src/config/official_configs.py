@@ -1,5 +1,6 @@
+from typing import List, Literal, Optional
+
 import re
-from typing import Literal, Optional
 
 from .config_base import ConfigBase, Field
 
@@ -913,6 +914,20 @@ class ExperimentalConfig(ConfigBase):
     )
     """让麦麦从聊天中学习什么时候该怎么回应的经验。"""
 
+    enable_rich_reply: bool = Field(
+        default=False,
+        json_schema_extra={
+            "label": {
+                "zh_CN": "丰富回复能力",
+                "en_US": "Rich reply ability",
+                "ja_JP": "豊かな返信能力",
+            },
+            "x-widget": "switch",
+            "x-icon": "sparkles",
+        },
+    )
+    """开启后，replyer 生成文本后会由检查器决定是否插入图片、表情包或 at。"""
+
     behavior_learning_list: list["LearningItem"] = Field(
         default_factory=lambda: [
             LearningItem(
@@ -939,7 +954,7 @@ class ExperimentalConfig(ConfigBase):
         default_factory=list,
         json_schema_extra={
             "label": {
-                "zh_CN": "行为互通组",
+                "zh_CN": "行为共享组",
                 "en_US": "Behavior sharing groups",
                 "ja_JP": "行動共有グループ",
             },
@@ -995,7 +1010,7 @@ class ExperimentalConfig(ConfigBase):
         default_factory=list,
         json_schema_extra={
             "label": {
-                "zh_CN": "Focus 互通组",
+                "zh_CN": "Focus 共享组",
                 "en_US": "Focus sharing groups",
                 "ja_JP": "Focus 共有グループ",
             },
@@ -1115,6 +1130,24 @@ class TargetItem(ConfigBase):
     """聊天流类型，group（群聊）或private（私聊）"""
 
 
+class ChatStreamGroup(ConfigBase):
+    """聊天流共享组配置类"""
+
+    targets: list[TargetItem] = Field(
+        default_factory=lambda: [],
+        json_schema_extra={
+            "label": {
+                "zh_CN": "共享聊天流",
+                "en_US": "Shared chat streams",
+                "ja_JP": "共有チャットストリーム",
+            },
+            "x-widget": "custom",
+            "x-icon": "users",
+        },
+    )
+    """_wrap_这个组里的聊天流会共享对应的学习内容。"""
+
+
 class AMemorixIntegrationConfig(ConfigBase):
     """记忆在聊天中的使用"""
 
@@ -1140,9 +1173,9 @@ class AMemorixIntegrationConfig(ConfigBase):
         le=20,
         json_schema_extra={
             "label": {
-                "zh_CN": "默认检索条数",
+                "zh_CN": "回忆记忆条数",
                 "en_US": "Default memory result count",
-                "ja_JP": "既定の記憶検索件数",
+                "ja_JP": "記憶検索件数",
             },
             "x-widget": "input",
             "x-icon": "hash",
@@ -1684,7 +1717,7 @@ class AMemorixIntegrationConfig(ConfigBase):
 
 
 class AMemorixPluginConfig(ConfigBase):
-    """记忆系统"""
+    """记忆系统  A-Memorix"""
 
     enabled: bool = Field(
         default=False,
@@ -2002,6 +2035,95 @@ class AMemorixSparseRetrievalConfig(ConfigBase):
         },
     )
     """关系候选数"""
+
+
+class AMemorixSmartFallbackConfig(ConfigBase):
+    """A_Memorix 智能兜底检索配置"""
+
+    enabled: bool = Field(
+        default=True,
+        json_schema_extra={
+            "label": {
+                "zh_CN": "启用智能兜底",
+                "en_US": "Enable smart fallback",
+                "ja_JP": "スマートフォールバックを有効化",
+            },
+        },
+    )
+    """是否启用智能兜底检索"""
+
+
+class AMemorixRetrievalSearchConfig(ConfigBase):
+    """A_Memorix 搜索后处理配置"""
+
+    smart_fallback: AMemorixSmartFallbackConfig = Field(
+        default_factory=AMemorixSmartFallbackConfig,
+        json_schema_extra={
+            "label": {
+                "zh_CN": "智能兜底",
+                "en_US": "Smart fallback",
+                "ja_JP": "スマートフォールバック",
+            },
+        },
+    )
+    """智能兜底检索配置"""
+
+
+class AMemorixFusionRetrievalConfig(ConfigBase):
+    """A_Memorix 检索融合配置"""
+
+    method: Literal["weighted_rrf", "alpha_legacy"] = Field(
+        default="weighted_rrf",
+        json_schema_extra={
+            "label": {
+                "zh_CN": "融合方法",
+                "en_US": "Fusion method",
+                "ja_JP": "融合方式",
+            },
+        },
+    )
+    """检索融合方法"""
+
+    rrf_k: int = Field(
+        default=60,
+        ge=1,
+        json_schema_extra={
+            "label": {
+                "zh_CN": "RRF K",
+                "en_US": "RRF K",
+                "ja_JP": "RRF K",
+            },
+        },
+    )
+    """RRF 融合参数"""
+
+    vector_weight: float = Field(
+        default=0.7,
+        ge=0.0,
+        le=1.0,
+        json_schema_extra={
+            "label": {
+                "zh_CN": "向量权重",
+                "en_US": "Vector weight",
+                "ja_JP": "ベクトル重み",
+            },
+        },
+    )
+    """向量检索权重"""
+
+    bm25_weight: float = Field(
+        default=0.3,
+        ge=0.0,
+        le=1.0,
+        json_schema_extra={
+            "label": {
+                "zh_CN": "BM25 权重",
+                "en_US": "BM25 weight",
+                "ja_JP": "BM25 重み",
+            },
+        },
+    )
+    """BM25 稀疏检索权重"""
 
 
 class AMemorixRelationVectorizationConfig(ConfigBase):
@@ -2390,6 +2512,30 @@ class AMemorixRetrievalConfig(ConfigBase):
     )
     """是否启用并行检索"""
 
+    search: AMemorixRetrievalSearchConfig = Field(
+        default_factory=AMemorixRetrievalSearchConfig,
+        json_schema_extra={
+            "label": {
+                "zh_CN": "搜索后处理",
+                "en_US": "Search post-processing",
+                "ja_JP": "検索後処理",
+            },
+        },
+    )
+    """搜索后处理配置"""
+
+    fusion: AMemorixFusionRetrievalConfig = Field(
+        default_factory=AMemorixFusionRetrievalConfig,
+        json_schema_extra={
+            "label": {
+                "zh_CN": "检索融合",
+                "en_US": "Retrieval fusion",
+                "ja_JP": "検索融合",
+            },
+        },
+    )
+    """检索融合配置"""
+
     relation_vectorization: AMemorixRelationVectorizationConfig = Field(
         default_factory=AMemorixRelationVectorizationConfig,
         json_schema_extra={
@@ -2499,19 +2645,19 @@ class AMemorixThresholdConfig(ConfigBase):
 
 
 class AMemorixRetrievalSubtypeFilterConfig(ConfigBase):
-    """A_Memorix 检索结果分类型聊天过滤配置"""
+    """A_Memorix 跨聊天流检索结果分类型过滤配置"""
 
     enabled: bool = Field(
         default=False,
         json_schema_extra={
             "label": {
-                "zh_CN": "启用结果过滤",
-                "en_US": "Enable result filter",
-                "ja_JP": "結果フィルターを有効化",
+                "zh_CN": "启用跨聊天流过滤",
+                "en_US": "Enable cross-chat filter",
+                "ja_JP": "チャット横断フィルターを有効化",
             },
         },
     )
-    """是否启用当前检索结果类型的聊天过滤"""
+    """是否启用当前检索结果类型的跨聊天流过滤"""
 
     mode: Literal["blacklist", "whitelist"] = Field(
         default="blacklist",
@@ -2539,7 +2685,7 @@ class AMemorixRetrievalSubtypeFilterConfig(ConfigBase):
 
 
 class AMemorixRetrievalFilterConfig(ConfigBase):
-    """A_Memorix 检索结果后置聊天过滤配置"""
+    """A_Memorix 跨聊天流检索结果后置过滤配置"""
 
     chat_stream: AMemorixRetrievalSubtypeFilterConfig = Field(
         default_factory=AMemorixRetrievalSubtypeFilterConfig,
@@ -2552,7 +2698,7 @@ class AMemorixRetrievalFilterConfig(ConfigBase):
             "x-collapsed-by-default": True,
         },
     )
-    """普通 paragraph/relation 命中的检索后置过滤"""
+    """普通 paragraph/relation 命中的跨聊天流检索后置过滤"""
 
     chat_summary: AMemorixRetrievalSubtypeFilterConfig = Field(
         default_factory=AMemorixRetrievalSubtypeFilterConfig,
@@ -2565,7 +2711,7 @@ class AMemorixRetrievalFilterConfig(ConfigBase):
             "x-collapsed-by-default": True,
         },
     )
-    """聊天总结命中的检索后置过滤"""
+    """聊天总结命中的跨聊天流检索后置过滤"""
 
     episode: AMemorixRetrievalSubtypeFilterConfig = Field(
         default_factory=AMemorixRetrievalSubtypeFilterConfig,
@@ -2578,11 +2724,11 @@ class AMemorixRetrievalFilterConfig(ConfigBase):
             "x-collapsed-by-default": True,
         },
     )
-    """Episode 命中的检索后置过滤"""
+    """Episode 命中的跨聊天流检索后置过滤"""
 
 
 class AMemorixFilterConfig(ConfigBase):
-    """A_Memorix 聊天过滤配置"""
+    """聊天过滤配置"""
 
     enabled: bool = Field(
         default=True,
@@ -2624,32 +2770,14 @@ class AMemorixFilterConfig(ConfigBase):
         default_factory=AMemorixRetrievalFilterConfig,
         json_schema_extra={
             "label": {
-                "zh_CN": "检索结果过滤",
-                "en_US": "Retrieval result filter",
-                "ja_JP": "検索結果フィルター",
+                "zh_CN": "跨聊天流检索结果过滤",
+                "en_US": "Cross-chat retrieval result filter",
+                "ja_JP": "チャット横断検索結果フィルター",
             },
             "x-collapsed-by-default": True,
         },
     )
-    """仅对检索结果生效的分类型聊天过滤，不影响写入和后台生成"""
-
-
-class AMemorixSharedMemoryGroupConfig(ConfigBase):
-    """A_Memorix 共享记忆聊天流组配置"""
-
-    targets: list[TargetItem] = Field(
-        default_factory=list,
-        json_schema_extra={
-            "label": {
-                "zh_CN": "共享聊天流",
-                "en_US": "Shared chat streams",
-                "ja_JP": "共有チャットストリーム",
-            },
-            "x-widget": "custom",
-            "x-icon": "users",
-        },
-    )
-    """同组聊天会在回忆长期记忆时互相参考，新内容仍记在原来的聊天中"""
+    """仅对跨聊天流检索结果生效的分类型过滤，不影响本聊天流读取自身记忆、写入和后台生成"""
 
 
 class AMemorixEpisodeConfig(ConfigBase):
@@ -2756,9 +2884,22 @@ class AMemorixEpisodeConfig(ConfigBase):
     )
     """分段模型选择"""
 
+    disabled_source_types: List[str] = Field(
+        default_factory=lambda: ["person_fact"],
+        json_schema_extra={
+            "label": {
+                "zh_CN": "跳过来源类型",
+                "en_US": "Disabled source types",
+                "ja_JP": "スキップするソース種別",
+            },
+            "advanced": True,
+        },
+    )
+    """自动生成 Episode 时跳过的来源类型"""
+
 
 class AMemorixPersonProfileConfig(ConfigBase):
-    """A_Memorix 人物画像配置"""
+    """人物画像配置"""
 
     enabled: bool = Field(
         default=True,
@@ -2810,6 +2951,76 @@ class AMemorixPersonProfileConfig(ConfigBase):
         },
     )
     """单轮最大刷新数"""
+
+    refresh_debounce_seconds: int = Field(
+        default=120,
+        ge=0,
+        json_schema_extra={
+            "label": {
+                "zh_CN": "刷新静默期",
+                "en_US": "Refresh debounce",
+                "ja_JP": "更新デバウンス",
+            },
+            "advanced": True,
+        },
+    )
+    """写入触发画像刷新前等待的静默秒数"""
+
+    refresh_queue_interval_seconds: int = Field(
+        default=60,
+        ge=1,
+        json_schema_extra={
+            "label": {
+                "zh_CN": "刷新队列间隔",
+                "en_US": "Refresh queue interval",
+                "ja_JP": "更新キュー間隔",
+            },
+            "advanced": True,
+        },
+    )
+    """画像刷新队列扫描间隔秒数"""
+
+    refresh_queue_batch_size: int = Field(
+        default=10,
+        ge=1,
+        json_schema_extra={
+            "label": {
+                "zh_CN": "刷新队列批量",
+                "en_US": "Refresh queue batch size",
+                "ja_JP": "更新キューバッチサイズ",
+            },
+            "advanced": True,
+        },
+    )
+    """画像刷新队列单轮处理人数"""
+
+    refresh_retry_backoff_seconds: int = Field(
+        default=300,
+        ge=0,
+        json_schema_extra={
+            "label": {
+                "zh_CN": "刷新重试等待",
+                "en_US": "Refresh retry backoff",
+                "ja_JP": "更新リトライ待機",
+            },
+            "advanced": True,
+        },
+    )
+    """画像刷新失败后再次重试前等待的秒数"""
+
+    max_retry: int = Field(
+        default=3,
+        ge=0,
+        json_schema_extra={
+            "label": {
+                "zh_CN": "刷新最大重试",
+                "en_US": "Refresh max retries",
+                "ja_JP": "更新最大リトライ",
+            },
+            "advanced": True,
+        },
+    )
+    """画像刷新队列最大重试次数"""
 
     top_k_evidence: int = Field(
         default=12,
@@ -3391,7 +3602,21 @@ class AMemorixConfig(ConfigBase):
     )
     """聊天过滤配置"""
 
-    shared_memory_groups: list[AMemorixSharedMemoryGroupConfig] = Field(
+    global_memory_sharing_enabled: bool = Field(
+        default=False,
+        json_schema_extra={
+            "label": {
+                "zh_CN": "全局共享记忆",
+                "en_US": "Global memory sharing",
+                "ja_JP": "記憶のグローバル共有",
+            },
+            "x-widget": "switch",
+            "x-icon": "globe-2",
+        },
+    )
+    """是否让普通记忆查询在所有聊天流范围内检索"""
+
+    shared_memory_groups: list[ChatStreamGroup] = Field(
         default_factory=list,
         json_schema_extra={
             "label": {
@@ -3540,24 +3765,6 @@ class LearningItem(ConfigBase):
     """是否从这个聊天里继续学习新内容。"""
 
 
-class ChatStreamGroup(ConfigBase):
-    """聊天流互通组配置类"""
-
-    targets: list[TargetItem] = Field(
-        default_factory=lambda: [],
-        json_schema_extra={
-            "label": {
-                "zh_CN": "互通聊天流",
-                "en_US": "Shared chat streams",
-                "ja_JP": "共有チャットストリーム",
-            },
-            "x-widget": "custom",
-            "x-icon": "users",
-        },
-    )
-    """_wrap_这个组里的聊天流会共享对应的学习内容。"""
-
-
 ExperimentalConfig.model_rebuild()
 
 
@@ -3698,7 +3905,7 @@ class ExpressionConfig(ConfigBase):
         default_factory=list,
         json_schema_extra={
             "label": {
-                "zh_CN": "表达互通组",
+                "zh_CN": "共享共享组",
                 "en_US": "Expression sharing groups",
                 "ja_JP": "表現共有グループ",
             },
@@ -3742,7 +3949,7 @@ class JargonConfig(ConfigBase):
         default_factory=list,
         json_schema_extra={
             "label": {
-                "zh_CN": "黑话互通组",
+                "zh_CN": "黑话共享组",
                 "en_US": "Jargon sharing groups",
                 "ja_JP": "隠語共有グループ",
             },

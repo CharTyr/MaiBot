@@ -183,6 +183,12 @@ class MemoryRawConfigUpdateRequest(BaseModel):
 class TuningApplyProfileRequest(BaseModel):
     profile: dict[str, Any] = Field(default_factory=dict)
     reason: str = "manual"
+    validate_result: bool = Field(default=True, alias="validate")
+
+
+class TuningApplyBestRequest(BaseModel):
+    persist: bool = False
+    validate_result: bool = Field(default=True, alias="validate")
 
 
 class V5ActionRequest(BaseModel):
@@ -581,12 +587,29 @@ def _decode_json_payload(raw: Any, fallback: Any) -> Any:
     return fallback
 
 
+def _extend_metadata_chat_tokens(tokens: set[str], value: Any) -> None:
+    if isinstance(value, (list, tuple, set)):
+        for item in value:
+            _extend_metadata_chat_tokens(tokens, item)
+        return
+
+    token = str(value or "").strip()
+    if token:
+        tokens.add(token)
+
+
+def _metadata_chat_tokens(metadata: dict[str, Any]) -> set[str]:
+    tokens: set[str] = set()
+    for key in ("chat_id", "session_id", "stream_id", "chat_ids", "session_ids", "stream_ids"):
+        _extend_metadata_chat_tokens(tokens, metadata.get(key))
+    return tokens
+
+
 def _metadata_matches_chat(metadata: dict[str, Any], chat_id: str) -> bool:
     token = str(chat_id or "").strip()
     if not token:
         return False
-    direct_keys = ("chat_id", "session_id", "stream_id")
-    if any(str(metadata.get(key) or "").strip() == token for key in direct_keys):
+    if token in _metadata_chat_tokens(metadata):
         return True
     nested_candidates = [
         metadata.get("chat"),
@@ -595,7 +618,7 @@ def _metadata_matches_chat(metadata: dict[str, Any], chat_id: str) -> bool:
         metadata.get("import_context"),
     ]
     for candidate in nested_candidates:
-        if isinstance(candidate, dict) and any(str(candidate.get(key) or "").strip() == token for key in direct_keys):
+        if isinstance(candidate, dict) and token in _metadata_chat_tokens(candidate):
             return True
     return False
 
@@ -2270,7 +2293,12 @@ async def _tuning_profile() -> dict:
 
 
 async def _tuning_apply_profile(payload: TuningApplyProfileRequest) -> dict:
-    return await memory_service.tuning_admin(action="apply_profile", profile=payload.profile, reason=payload.reason)
+    return await memory_service.tuning_admin(
+        action="apply_profile",
+        profile=payload.profile,
+        reason=payload.reason,
+        validate=payload.validate_result,
+    )
 
 
 async def _tuning_rollback_profile() -> dict:
@@ -2301,8 +2329,35 @@ async def _tuning_cancel(task_id: str) -> dict:
     return await memory_service.tuning_admin(action="cancel", task_id=task_id)
 
 
-async def _tuning_apply_best(task_id: str) -> dict:
-    return await memory_service.tuning_admin(action="apply_best", task_id=task_id)
+async def _tuning_apply_best(task_id: str, payload: TuningApplyBestRequest | None = None) -> dict:
+    body = payload or TuningApplyBestRequest()
+    result = await memory_service.tuning_admin(
+        action="apply_best",
+        task_id=task_id,
+        validate=body.validate_result,
+    )
+    if not isinstance(result, dict):
+        return {"success": False, "error": "invalid_payload", "persisted": False}
+    result.setdefault("persisted", False)
+    if not bool(result.get("success", False)) or not body.persist:
+        return result
+
+    runtime_payload = await memory_service.runtime_admin(action="get_config")
+    runtime_config = runtime_payload.get("config") if isinstance(runtime_payload, dict) else None
+    if not isinstance(runtime_config, dict):
+        result["persisted"] = False
+        result["persist_error"] = "runtime_config_unavailable"
+        return result
+
+    try:
+        persist_payload = await a_memorix_host_service.update_config(runtime_config)
+    except Exception as exc:
+        result["persisted"] = False
+        result["persist_error"] = f"persist_failed: {exc}"
+        return result
+    result["persisted"] = bool(isinstance(persist_payload, dict) and persist_payload.get("success", False))
+    result["persist_result"] = persist_payload
+    return result
 
 
 async def _tuning_report(task_id: str, fmt: str) -> dict:
@@ -2982,8 +3037,11 @@ async def cancel_memory_tuning_task(task_id: str):
 
 
 @router.post("/retrieval_tuning/tasks/{task_id}/apply-best")
-async def apply_best_memory_tuning_profile(task_id: str):
-    return await _tuning_apply_best(task_id)
+async def apply_best_memory_tuning_profile(
+    task_id: str,
+    payload: TuningApplyBestRequest = Body(default_factory=TuningApplyBestRequest),
+):
+    return await _tuning_apply_best(task_id, payload)
 
 
 @router.get("/retrieval_tuning/tasks/{task_id}/report")
@@ -3432,13 +3490,19 @@ async def compat_cancel_tuning_task(task_id: str):
 
 
 @compat_router.post("/retrieval_tuning/tasks/{task_id}/apply_best")
-async def compat_apply_best_tuning_profile(task_id: str):
-    return await _tuning_apply_best(task_id)
+async def compat_apply_best_tuning_profile(
+    task_id: str,
+    payload: TuningApplyBestRequest = Body(default_factory=TuningApplyBestRequest),
+):
+    return await _tuning_apply_best(task_id, payload)
 
 
 @compat_router.post("/retrieval_tuning/tasks/{task_id}/apply-best")
-async def compat_apply_best_tuning_profile_kebab(task_id: str):
-    return await _tuning_apply_best(task_id)
+async def compat_apply_best_tuning_profile_kebab(
+    task_id: str,
+    payload: TuningApplyBestRequest = Body(default_factory=TuningApplyBestRequest),
+):
+    return await _tuning_apply_best(task_id, payload)
 
 
 @compat_router.get("/retrieval_tuning/tasks/{task_id}/report")

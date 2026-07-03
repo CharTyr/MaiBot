@@ -833,3 +833,14 @@ for f in sorted(glob.glob('logs/maisaka_prompt/planner/qq_group_*/*.json'))[-5:]
 - 上游若重构 `_handle_planner_response_actions` 的 else 分支结构，本定制的插入点需要重新定位
 - `PLANNER_TOOL_HINT` 枚举和 `_clear_planner_no_tool_hints` 是上游已有的，不会因 sync 冲突
 - 本定制适合作为 upstream PR 提交（选择性复活重试 + 精准意图检测），上游采纳后本地改动可退役
+
+## 22. 上游 sync（2026-07-03）
+
+- **范围**：`git merge origin/dev`（约 73 commits，tip `b0d6a1af`）
+- **冲突解决**：
+  - `maisaka_generator_base.py`：上游 `reply_guide` + 丰富回复文案；**保留 seren** `reference_info` → `【参考信息】`（§11）
+  - `builtin_tool/reply.py`：上游丰富回复 checker 全量 + **保留 seren** `<thought>` 剥除（§16）
+  - `uv.lock`：take upstream（theirs）
+- **未动**：`reasoning_engine.py` §21 工具意图检测（自动 merge）
+- **Dashboard**：`npm ci && npm run build`，dist 已 rsync 至 venv `maibot_dashboard/dist/`
+- **重启**：由用户自行重启 MaiBot
