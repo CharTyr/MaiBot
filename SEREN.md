@@ -762,3 +762,74 @@ Gemini API 要求 `Content(role="tool")` 内部的 parts 通常是**同一 funct
 
 - 属通用兼容性修复，建议向上游提交。上游采纳后 seren 本地改动可退役
 - 与第 7、8 节（openai_client 的 role 序列规范化 / tool_call type 兼容）属同一类兼容性补丁，应配套维护
+
+## 21. Planner 工具意图检测与重试（2026-07-01 新增）
+
+### 问题描述
+
+Planner 模型在分析文本（content）中明确表达了要调用某个工具（如 reply、web_search），但实际 `tool_calls` 为空时，现有逻辑（1.0.8+ 移除 no_action/finish 后）直接 `planner_no_tool_end` 结束本轮，导致「说了要做但没做」，用户感知为 @ 不回复、说搜不搜。
+
+1.0.8 之前的老版本有泛化的无工具重试（`_insert_planner_no_tool_hint` + `_build_planner_no_tool_hint`），但因「无脑重试所有 no-tool 场景」浪费 token 被移除。本定制**选择性复活**重试机制，但触发条件从「无工具就重试」收窄到「检测到工具意图但未执行才重试」。
+
+### 改动文件
+
+- `src/maisaka/reasoning_engine.py`（仅此文件）
+
+### 改动内容
+
+1. **`import re`**（文件头）
+2. **常量** `_TOOL_INTENT_RETRIES_FRACTION = 0.2`：重试上限按 `_max_internal_rounds` 比例算（10 轮 → 2 次）
+3. **`_detect_unfulfilled_tool_intent(response)`**：从 `_runtime._current_action_tool_names` 动态拿当前可见工具名，正则扫描 `response.content`（不扫 `reasoning`）匹配 `工具名(` 或 `调用/下一步/先 + 工具名`；额外检测 `[TOOL_CALL]` 假格式
+4. **`_inject_tool_intent_hint(...)`**：构造 `ReferenceMessage(PLANNER_TOOL_HINT, remaining_uses_value=None)`，内容动态包含被提及的工具名 + 假格式提醒 + 重试计数
+5. **else 分支插入**：在 `_handle_planner_no_tool_retry` 调用之前，检测意图 → 有意图且未超限 → 清旧 hint → 注入新 hint → `CycleEnd("tool_intent_retry")` → `return False`（continue）；无意图或超限 → fallthrough 到原有逻辑
+
+### 设计要点
+
+- **`remaining_uses_value=None`**：hint 不被 `_post_process_chat_history_after_cycle` 的 `consume_once()` 移除，能活到下一轮被 Planner 看到。清理靠现有三个出口：模型真调工具时（if 分支 `_clear_planner_no_tool_hints`）、重试前清旧（本代码）、重试耗尽（`_end_planner_no_tool_cycle` → `_clear_planner_no_tool_hints`）
+- **工具名动态获取**：不硬编码，从 `_current_action_tool_names` 拿，覆盖内置 + 插件 + deferred tools
+- **只扫 content**：不扫 `reasoning_content`（多模型/多语言不可靠）
+- **按比例重试**：`max(1, int(_max_internal_rounds * 0.2))`，跟着用户 config 走
+- **复用现有基建**：`PLANNER_TOOL_HINT` 枚举、`_clear_planner_no_tool_hints`、`ReferenceMessage` 全部复用，不新增类型
+
+### 行为影响
+
+- 模型合理判断「不需要回复」且无工具意图 → 无信号 → 正常结束（和现在一样）
+- 模型说「下一步 reply」但没调 → 检测命中 → 注入针对性 hint → 重试一轮
+- 模型输出 `[TOOL_CALL] web_search` → fake=True → 检测命中 → 重试
+- 连续重试到上限仍不调 → fallthrough 到 `_handle_planner_no_tool_retry` → 正常结束（不死循环）
+- 模型调了工具（任何工具） → 不进 else 分支 → 不受影响
+
+### 验证命令
+
+```bash
+# 看检测触发
+grep "工具意图检测" /root/seren/rdev-Maibot/logs/app_*.log.jsonl | tail -20
+
+# 看 planner prompt json 里 hint 有没有注入
+cd /root/seren/rdev-Maibot
+python3 -c "
+import json,glob
+for f in sorted(glob.glob('logs/maisaka_prompt/planner/qq_group_*/*.json'))[-5:]:
+    d=json.load(open(f))
+    for m in d.get('messages',[]):
+        c=str(m.get('content',''))
+        if '系统提醒' in c or 'tool_calls' in c and '实际调用' in c:
+            print(f, c[:200])
+            break
+"
+```
+
+### 验收计划
+
+- **观察期**：重启后运行 3-7 天
+- **指标 1**：`grep -c "工具意图检测" logs/app_*.log.jsonl` — 检测触发次数（预期每天 5-20 次）
+- **指标 2**：触发后模型在重试轮真调了工具的比例（看 `tool_intent_retry` 后面是否跟着 `tool_continue`）— 目标 >70%
+- **指标 3**：@ 不回复体感改善（用户主观反馈）
+- **指标 4**：无异常日志（无 `tool_intent_retry` 相关报错/死循环）
+
+### 冲突处理原则
+
+- 上游若重新引入泛化的 no-tool 重试机制（复活 `_insert_planner_no_tool_hint`），本定制可与上游合并：上游的泛化 hint + 本定制的精准检测可以共存，精准检测优先触发，泛化作为兜底
+- 上游若重构 `_handle_planner_response_actions` 的 else 分支结构，本定制的插入点需要重新定位
+- `PLANNER_TOOL_HINT` 枚举和 `_clear_planner_no_tool_hints` 是上游已有的，不会因 sync 冲突
+- 本定制适合作为 upstream PR 提交（选择性复活重试 + 精准意图检测），上游采纳后本地改动可退役

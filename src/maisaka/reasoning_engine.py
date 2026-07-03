@@ -11,6 +11,7 @@ from rich.panel import Panel
 
 import asyncio
 import difflib
+import re
 import time
 
 from src.chat.heart_flow.heartFC_utils import CycleDetail
@@ -141,6 +142,9 @@ class PlannerInterruptResult:
     extra_lines: list[str]
     retry_messages: list[SessionMessage]
 
+
+# Planner 无工具调用时，意图检测重试占 max_internal_rounds 的比例
+_TOOL_INTENT_RETRIES_FRACTION = 0.2
 
 class MaisakaReasoningEngine:
     """负责内部思考、推理与工具执行。"""
@@ -625,6 +629,81 @@ class MaisakaReasoningEngine:
             if not self._is_planner_no_tool_hint_message(message)
         ]
 
+    def _detect_unfulfilled_tool_intent(
+        self,
+        response: ChatResponse,
+    ) -> tuple[list[str], bool]:
+        """检测 content 中是否提到工具名但未实际调用，或用了假调用格式。
+
+        只扫 content（模型最终分析文本），不扫 reasoning（思考链太噪）。
+        工具名从 _runtime._current_action_tool_names 动态拿，覆盖内置+插件+deferred。
+
+        Returns:
+            mentioned_but_not_called: 被提及但未调用的工具名列表
+            has_fake_format: 是否包含 [TOOL_CALL] 等假格式
+        """
+        content_text = (response.content or "").strip()
+        if not content_text:
+            return [], False
+
+        called = {tc.func_name for tc in (response.tool_calls or [])}
+        visible = self._runtime._current_action_tool_names
+        if not visible:
+            return [], bool(re.search(r"\[TOOL_CALL\]", content_text, re.IGNORECASE))
+
+        mentioned = []
+        for name in visible:
+            pat = re.compile(
+                rf"\b{re.escape(name)}\s*\(|"
+                rf"(?:调用|下一步|先|去|直接来)\s*{re.escape(name)}\b",
+                re.IGNORECASE,
+            )
+            if pat.search(content_text) and name not in called:
+                mentioned.append(name)
+
+        has_fake = bool(re.search(r"\[TOOL_CALL\]", content_text, re.IGNORECASE))
+        return mentioned, has_fake
+
+    def _inject_tool_intent_hint(
+        self,
+        *,
+        mentioned_tools: list[str],
+        has_fake: bool,
+        retry_count: int,
+        max_retries: int,
+    ) -> None:
+        """注入 PLANNER_TOOL_HINT 参考消息，提醒模型用 tool_calls 执行。"""
+        parts: list[str] = []
+        if mentioned_tools:
+            parts.append(
+                f"你在分析中提到了工具（{', '.join(mentioned_tools)}），"
+                f"但没有通过 tool_calls 实际调用。请用 API function tool_calls 发出对应调用。"
+            )
+        if has_fake:
+            parts.append(
+                "检测到 [TOOL_CALL] 格式的文字模拟调用，这不会被执行。"
+                "请改用 API function tool_calls。"
+            )
+        if not parts:
+            return
+        parts.append(
+            "仅在分析中写「下一步 reply」「先搜」等文字而不发出 tool_calls 是无效输出。"
+            f"（第 {retry_count}/{max_retries} 次提醒，超出后将结束本轮思考）"
+        )
+        hint = ReferenceMessage(
+            content="\n".join(parts),
+            timestamp=datetime.now(),
+            reference_type=ReferenceMessageType.PLANNER_TOOL_HINT,
+            remaining_uses_value=None,
+            display_prefix="[系统提醒]",
+        )
+        self._runtime._chat_history.append(hint)
+        logger.info(
+            f"{self._runtime.log_prefix} 工具意图检测: "
+            f"missing={mentioned_tools} fake={has_fake} "
+            f"retry={retry_count}/{max_retries}"
+        )
+
     def _handle_planner_no_tool_retry(
         self,
         planner_no_tool_count: int,
@@ -699,6 +778,29 @@ class MaisakaReasoningEngine:
             state.cycle_end = CycleEnd("tool_continue", "Planner 工具执行完成，继续下一轮内部思考。")
             return planner_no_tool_count, False
 
+        # === 工具意图检测 ===
+        max_retries = max(1, int(self._runtime._max_internal_rounds * _TOOL_INTENT_RETRIES_FRACTION))
+        mentioned, fake = self._detect_unfulfilled_tool_intent(response)
+
+        if (mentioned or fake) and planner_no_tool_count < max_retries:
+            self._clear_planner_no_tool_hints()
+            self._inject_tool_intent_hint(
+                mentioned_tools=mentioned,
+                has_fake=fake,
+                retry_count=planner_no_tool_count + 1,
+                max_retries=max_retries,
+            )
+            planner_no_tool_count += 1
+            state.cycle_end = CycleEnd(
+                "tool_intent_retry",
+                f"Planner 表达了工具意图但未调用，"
+                f"注入提示第 {planner_no_tool_count}/{max_retries} 次重试",
+            )
+            state.tool_result_summaries = []
+            state.tool_monitor_results = []
+            return planner_no_tool_count, False  # continue
+
+        # 重试耗尽或无意图 -> 原有逻辑
         planner_no_tool_count, cycle_end, should_end_after_no_tool = self._handle_planner_no_tool_retry(
             planner_no_tool_count,
             planner_extra_lines,
@@ -1680,6 +1782,46 @@ class MaisakaReasoningEngine:
         self._append_tool_result_media_messages(tool_call, result)
         if append_post_history:
             self._append_tool_post_history_messages(result.post_history_messages)
+
+
+    def _trim_unexecuted_tool_calls_from_history(self, unexecuted_tool_calls: list[ToolCall]) -> None:
+        """从最近的 AssistantMessage 中移除未执行的工具调用，保持 history 一致性。
+
+        当 pause_execution 中断工具批量执行时，部分 tool_call 已写入 AssistantMessage
+        但没有对应的 ToolResultMessage。LLM 看到悬空 tool_call 会报错或行为异常，
+        所以需要从 AssistantMessage.tool_calls 中移除这些未执行的调用。
+
+        Args:
+            unexecuted_tool_calls: 未执行的工具调用列表。
+        """
+        if not unexecuted_tool_calls:
+            return
+
+        unexecuted_call_ids = {
+            str(tc.call_id).strip()
+            for tc in unexecuted_tool_calls
+            if str(tc.call_id).strip()
+        }
+        if not unexecuted_call_ids:
+            return
+
+        # 从 history 末尾往前找最近的 AssistantMessage
+        for message in reversed(self._runtime._chat_history):
+            if not isinstance(message, AssistantMessage):
+                continue
+            if not message.tool_calls:
+                return
+            original_count = len(message.tool_calls)
+            message.tool_calls = [
+                tc for tc in message.tool_calls
+                if str(tc.call_id).strip() not in unexecuted_call_ids
+            ]
+            trimmed_count = original_count - len(message.tool_calls)
+            if trimmed_count > 0:
+                logger.info(
+                    f"{self._runtime.log_prefix} 已从 AssistantMessage 中移除 {trimmed_count} 个未执行的工具调用"
+                )
+            return
 
     def _append_tool_post_history_messages(self, messages: list[Any]) -> None:
         """Append tool-provided normal user messages after tool results."""
