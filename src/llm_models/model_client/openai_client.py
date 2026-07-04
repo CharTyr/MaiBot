@@ -1125,11 +1125,6 @@ class _OpenAIStreamAccumulator:
         response.raw_data = {"model": self.model_name} if self.model_name else None
         _apply_xml_tool_call_fallback(response, self.tool_argument_parse_mode, response.raw_data)
 
-        # Fallback for grok-composer: content empty but reasoning present
-        if (not response.content and response.reasoning_content
-                and self.model_name and "grok-composer" in self.model_name):
-            response.content = response.reasoning_content
-
         if not response.content and not response.tool_calls:
             raise EmptyResponseException(response.raw_data)
 
@@ -1277,12 +1272,6 @@ def _default_normal_response_parser(
     finish_reason = getattr(resp.choices[0], "finish_reason", None)
     _log_length_truncation(finish_reason, getattr(resp, "model", None))
     _apply_xml_tool_call_fallback(api_response, tool_argument_parse_mode, resp)
-
-    # Fallback for grok-composer: content empty but reasoning present
-    model_name = getattr(resp, "model", None) or ""
-    if (not api_response.content and api_response.reasoning_content
-            and "grok-composer" in model_name):
-        api_response.content = api_response.reasoning_content
 
     if not api_response.content and not api_response.tool_calls:
         raise EmptyResponseException(resp)
