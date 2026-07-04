@@ -444,11 +444,9 @@ class BaseMaisakaReplyGenerator:
         reply_reference_lines: List[str] = []
         latest_thought = reply_reason.strip() or reply_guide.strip()
         if latest_thought:
-            reply_reference_lines.append(f"你的最新想法：
-{latest_thought}")
+            reply_reference_lines.append(f"你的最新想法：\n{latest_thought}")
         if reference_info.strip():
-            reply_reference_lines.append(f"【参考信息】
-{reference_info.strip()}")
+            reply_reference_lines.append(f"【参考信息】\n{reference_info.strip()}")
         if reply_reference_lines:
             sections.append("【回复信息参考】\n" + "\n\n".join(reply_reference_lines))
         if reply_requirements.strip():
