@@ -152,6 +152,7 @@ class MaisakaReasoningEngine:
     def __init__(self, runtime: "MaisakaHeartFlowChatting") -> None:
         self._runtime = runtime
         self._last_reasoning_content: str = ""
+        self._tool_intent_pending_tools: set[str] = set()
 
     @property
     def last_reasoning_content(self) -> str:
@@ -633,9 +634,10 @@ class MaisakaReasoningEngine:
         self,
         response: ChatResponse,
     ) -> tuple[list[str], bool]:
-        """检测 content 中是否提到工具名但未实际调用，或用了假调用格式。
+        """检测 content 或 reasoning 中是否提到工具名但未实际调用，或用了假调用格式。
 
-        只扫 content（模型最终分析文本），不扫 reasoning（思考链太噪）。
+        扫描 content（模型最终分析文本）+ reasoning（思考链），
+        覆盖 grok-build / deepseek 等在 thinking 里表达工具意图的模型。
         工具名从 _runtime._current_action_tool_names 动态拿，覆盖内置+插件+deferred。
 
         Returns:
@@ -643,13 +645,15 @@ class MaisakaReasoningEngine:
             has_fake_format: 是否包含 [TOOL_CALL] 等假格式
         """
         content_text = (response.content or "").strip()
-        if not content_text:
+        reasoning_text = (response.reasoning or "").strip()
+        combined_text = f"{content_text}\n{reasoning_text}" if reasoning_text else content_text
+        if not combined_text:
             return [], False
 
         called = {tc.func_name for tc in (response.tool_calls or [])}
         visible = self._runtime._current_action_tool_names
         if not visible:
-            return [], bool(re.search(r"\[TOOL_CALL\]", content_text, re.IGNORECASE))
+            return [], bool(re.search(r"\[TOOL_CALL\]", combined_text, re.IGNORECASE))
 
         mentioned = []
         for name in visible:
@@ -658,10 +662,10 @@ class MaisakaReasoningEngine:
                 rf"(?:调用|下一步|先|去|直接来)\s*{re.escape(name)}\b",
                 re.IGNORECASE,
             )
-            if pat.search(content_text) and name not in called:
+            if pat.search(combined_text) and name not in called:
                 mentioned.append(name)
 
-        has_fake = bool(re.search(r"\[TOOL_CALL\]", content_text, re.IGNORECASE))
+        has_fake = bool(re.search(r"\[TOOL_CALL\]", combined_text, re.IGNORECASE))
         return mentioned, has_fake
 
     def _inject_tool_intent_hint(
@@ -757,6 +761,27 @@ class MaisakaReasoningEngine:
         self._runtime._chat_history.append(response.raw_message)
 
         if response.tool_calls:
+            called_now = {tc.func_name for tc in response.tool_calls}
+            if self._tool_intent_pending_tools:
+                resolved = self._tool_intent_pending_tools & called_now
+                still_missing = self._tool_intent_pending_tools - called_now
+                if resolved and not still_missing:
+                    logger.info(
+                        f"{self._runtime.log_prefix} 工具意图重试成功: "
+                        f"已调用 {sorted(resolved)}"
+                    )
+                elif resolved:
+                    logger.info(
+                        f"{self._runtime.log_prefix} 工具意图重试部分成功: "
+                        f"已调用 {sorted(resolved)}, 仍缺 {sorted(still_missing)}"
+                    )
+                else:
+                    logger.info(
+                        f"{self._runtime.log_prefix} 工具意图重试结果: "
+                        f"调用了其他工具 {sorted(called_now)}, "
+                        f"仍缺 {sorted(still_missing)}"
+                    )
+                self._tool_intent_pending_tools.clear()
             planner_no_tool_count = 0
             self._clear_planner_no_tool_hints()
             tool_started_at = time.time()
@@ -784,6 +809,7 @@ class MaisakaReasoningEngine:
 
         if (mentioned or fake) and planner_no_tool_count < max_retries:
             self._clear_planner_no_tool_hints()
+            self._tool_intent_pending_tools = set(mentioned)
             self._inject_tool_intent_hint(
                 mentioned_tools=mentioned,
                 has_fake=fake,
@@ -801,6 +827,12 @@ class MaisakaReasoningEngine:
             return planner_no_tool_count, False  # continue
 
         # 重试耗尽或无意图 -> 原有逻辑
+        if self._tool_intent_pending_tools:
+            logger.info(
+                f"{self._runtime.log_prefix} 工具意图重试失败: "
+                f"重试耗尽仍未调用 {sorted(self._tool_intent_pending_tools)}"
+            )
+            self._tool_intent_pending_tools.clear()
         planner_no_tool_count, cycle_end, should_end_after_no_tool = self._handle_planner_no_tool_retry(
             planner_no_tool_count,
             planner_extra_lines,

@@ -817,6 +817,9 @@ for f in sorted(glob.glob('logs/maisaka_prompt/planner/qq_group_*/*.json'))[-5:]
             print(f, c[:200])
             break
 "
+
+# 看闭环日志（2026-07-05 新增）
+grep "工具意图重试" /root/seren/rdev-Maibot/logs/app_*.log.jsonl | tail -20
 ```
 
 ### 验收计划
