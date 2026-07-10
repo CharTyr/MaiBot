@@ -847,3 +847,18 @@ grep "工具意图重试" /root/seren/rdev-Maibot/logs/app_*.log.jsonl | tail -2
 - **未动**：`reasoning_engine.py` §21 工具意图检测（自动 merge）
 - **Dashboard**：`npm ci && npm run build`，dist 已 rsync 至 venv `maibot_dashboard/dist/`
 - **重启**：由用户自行重启 MaiBot
+
+## 23. 上游 sync（2026-07-10）
+
+- **范围**：`git merge origin/dev`（43 commits，tip `66f086915`）
+- **工作区清理**：合并前先把残留 `uv.lock` UU 收回 HEAD，并删除 `EOF` / `*.bak` 垃圾文件
+- **冲突解决**：
+  - `prompts/{zh-CN,en-US,ja-JP}/maisaka_chat*.prompt`（5 个冲突）：**格式/决策措辞 take upstream**；保留 seren 身份锚定与【参考信息】/`{identity}` 块（focus 中文 + en/ja chat）
+  - `maisaka_generator_base.py`：上游 `_build_reply_reference_lines` + 重复回复提醒；**保留** `reference_info` 形参接线，并兼容 `reply_tool_args["reference_info"]`；fallback 仍为 `你是东雪莲。`
+  - `builtin_tool/reply.py`：上游 rich-reply / `invocation_arguments` / 重复目标回复提醒 **+** seren §11（`enable_planner_reasoning_to_replyer` / 事实提取 / heuristic merge）**+** §16 `<thought>` 剥除
+- **自动 merge（无冲突标记）**：`reasoning_engine.py` §21 工具意图检测保留；`official_configs.py` 中 `enable_planner_reasoning_to_replyer` 仍在 `ChatConfig`
+- **上游新能力摘要**：注意力漂移、实验性情感设定/观察稳定性、丰富性回复重构、planner→replyer 信息传递优化、多重回复优化、模型配置多份、数据/黑话导入导出、适配器放行、消息索引、focus @ 死锁修复、embedding 模型测试修复
+- **import 验证副作用**：首次加载配置时自动完成数据库迁移 **v34→v36**（观察事件账本 + 消息复合索引）；`bot_config.toml` 自动升级 **8.14.26 → 8.14.28**，新增 `emotion_trait` / `attention_drift` / `import_config`
+- **Dashboard**：`dashboard/` 内 `npm ci && npm run build`，dist 同步到 venv `maibot_dashboard/dist/`
+- **重启**：由用户自行重启 MaiBot（screen `mai`）
+
