@@ -306,10 +306,25 @@ async def test_llm2pic_direct_pic_converts_natural_language_to_danbooru(monkeypa
                 "response": '{"version":3,"format":"single","intent":"normal","continuity":"new","global":["solo","1girl","cat ears"],"people":[]}',
             }
 
-    async def _fake_run_generation_and_send(**kwargs: Any) -> None:
-        calls["request"] = kwargs["request"]
+    async def _fake_run_draw_pipeline(ctx: Any) -> bool:
+        # /pic 已迁到 pipeline；拦截出图，只验证 prompt 生成与上下文透传
+        result = await ctx.proxy._generate_prompt_with_style(
+            user_request=ctx.user_request or "根据聊天内容生成一张合适的图片",
+            chat_messages=ctx.chat_messages,
+            persona=ctx.persona,
+            selfie_mode=ctx.selfie_mode,
+            nsfw_allowed=ctx.nsfw_allowed,
+            custom_system_prompt=ctx.custom_system_prompt,
+        )
+        calls["prompt_result"] = result
+        calls["ctx"] = ctx
+        return True
 
-    monkeypatch.setattr(plugin, "_run_generation_and_send", _fake_run_generation_and_send)
+    # PluginLoader 以 _maibot_plugin_<id> 加载，必须 patch 实例所在模块
+    import sys
+
+    plugin_module = sys.modules[plugin.__class__.__module__]
+    monkeypatch.setattr(plugin_module, "run_draw_pipeline", _fake_run_draw_pipeline)
     monkeypatch.setattr(plugin, "_try_acquire_generation_lock", lambda *_args, **_kwargs: True)
     plugin._set_context(
         SimpleNamespace(
@@ -333,8 +348,10 @@ async def test_llm2pic_direct_pic_converts_natural_language_to_danbooru(monkeypa
     )
 
     assert "画一只猫耳少女" in calls["llm_prompt"]
-    assert calls["request"].prompt == "solo, 1girl, cat ears"
-    assert calls["request"].manual_style == "anime"
+    assert calls["prompt_result"].success is True
+    assert calls["prompt_result"].prompt == "solo, 1girl, cat ears"
+    assert calls["ctx"].manual_style == "anime"
+    assert calls["ctx"].source == "direct_pic"
 
 
 @pytest.mark.asyncio
@@ -352,10 +369,25 @@ async def test_llm2pic_direct_pic_nsfw_uses_nsfw_template(monkeypatch: pytest.Mo
                 "response": '{"version":3,"format":"single","intent":"normal","continuity":"new","global":["nsfw","solo","1girl"],"people":[]}',
             }
 
-    async def _fake_run_generation_and_send(**kwargs: Any) -> None:
-        calls["request"] = kwargs["request"]
+    async def _fake_run_draw_pipeline(ctx: Any) -> bool:
+        result = await ctx.proxy._generate_prompt_with_style(
+            user_request=ctx.user_request or "根据聊天内容生成一张合适的图片",
+            chat_messages=ctx.chat_messages,
+            persona=ctx.persona,
+            selfie_mode=ctx.selfie_mode,
+            nsfw_allowed=ctx.nsfw_allowed,
+            custom_system_prompt=ctx.custom_system_prompt,
+        )
+        calls["prompt_result"] = result
+        calls["ctx"] = ctx
+        return True
 
-    monkeypatch.setattr(plugin, "_run_generation_and_send", _fake_run_generation_and_send)
+    # PluginLoader 以 _maibot_plugin_<id> 加载，必须 patch 实例所在模块
+    import sys
+
+    plugin_module = sys.modules[plugin.__class__.__module__]
+    monkeypatch.setattr(plugin_module, "run_draw_pipeline", _fake_run_draw_pipeline)
+    monkeypatch.setattr(plugin, "_try_acquire_generation_lock", lambda *_args, **_kwargs: True)
     plugin._set_context(
         SimpleNamespace(
             llm=_FakeLLM(),
@@ -379,7 +411,9 @@ async def test_llm2pic_direct_pic_nsfw_uses_nsfw_template(monkeypatch: pytest.Mo
 
     assert "NSFW 处理能力" in calls["llm_prompt"]
     assert "SFW 模式限制" not in calls["llm_prompt"]
-    assert calls["request"].prompt == "nsfw, solo, 1girl"
+    assert calls["prompt_result"].success is True
+    assert calls["prompt_result"].prompt == "nsfw, solo, 1girl"
+    assert calls["ctx"].nsfw_allowed is True
 
 
 @pytest.mark.asyncio
