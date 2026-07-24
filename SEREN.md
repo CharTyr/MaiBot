@@ -1077,3 +1077,17 @@ grep -n 'x_search' src/maisaka/builtin_tool/reply.py
 
 - 插件 README：`plugins/CharTyr_X_Search/README.md`
 - Vision 二次识图：§27、`plugins/CharTyr_VisionTool/README.md`
+
+## 29. 上游 sync（2026-07-24）
+
+- **范围**：`git merge origin/dev`（103 commits，tip `940ef2e2d` → seren `7ce796895`）
+- **合并前**：先 commit 未提交的 seren 宿主定制（§24 工具身份/`anchor_message`、§25 busy_timeout、§27 `llm.generate_for_image`、§28 `x_search` factual、embedding `disable_dimension_control` strip）
+- **冲突解决**：
+  - `prompts/{en-US,ja-JP}/maisaka_chat*.prompt` + `prompts/zh-CN/maisaka_chat_focus.prompt`（5 个冲突）：**保留** seren 身份锚定 / 参考信息；**并入**上游 `{behavior_style}` 行为风格块
+  - `prompts/zh-CN/maisaka_chat.prompt`：自动 merge 丢了 `{identity}` → **补回**【参考信息】人设块，同时保留上游 `behavior_style`
+  - `uv.lock`：take upstream
+- **自动 merge（无冲突标记）**：`reasoning_engine.py` §21 工具意图 + §24 anchor_message；`reply.py` §11/§16/`x_search`；`component_query` §24；`generator_base` fallback `你是东雪莲。` + `reference_info`；`official_configs` `enable_planner_reasoning_to_replyer`
+- **上游新能力摘要**：A_Memorix 多处修复（孤立关联迁移、摘要回写、向量误重建）、WebUI AI 搜索与版本兼容提示、插件按加载状态分组、跨日时间提示打断工具链修复、expression/依赖更新
+- **Dashboard**：`npm ci && npm run build` + rsync dist 至 venv `maibot_dashboard/dist/`
+- **重启**：由用户自行重启 MaiBot（screen `mai`）
+
