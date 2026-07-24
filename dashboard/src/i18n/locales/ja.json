@@ -404,6 +404,8 @@
       "confirmRerunSetup": "再構成を確認",
       "confirmRerunSetupDesc": "初回設定ウィザードに戻ります。システムの基本設定を再設定できます。続けますか？",
       "devToolsDesc": "以下の機能は開発・デバッグ目的のみです。クラッシュや異常動作を引き起こす可能性があります。",
+      "alwaysShowUpdateNotice": "更新ログを常に表示",
+      "alwaysShowUpdateNoticeDesc": "有効にすると、WebUI を開くたびに更新内容とプラグイン互換性通知が順番に表示されます。ページ更新後に反映されます。",
       "triggerError": "テストエラーを発生させる",
       "confirmTriggerError": "エラーの発生を確認",
       "confirmTriggerErrorDesc": "React エラーを手動で発生させ、エラーボーダーコンポーネントをテストします。ページを更新するかホームに戻ることで復元できます。",
@@ -751,6 +753,29 @@
       }
     }
   },
+  "versionCompatibility": {
+    "checking": "本体と WebUI のバージョンを確認しています...",
+    "eyebrow": "バージョン互換性の警告",
+    "mainProgramVersion": "本体バージョン",
+    "webuiVersion": "現在の WebUI バージョン",
+    "requiredWebuiVersion": "本体が必要とする WebUI バージョン",
+    "updateTargetLabel": "更新が必要：{{target}}",
+    "riskWarning": "一致しないバージョンを使い続けると、画面の異常、API の利用不能、設定エラーが発生する可能性があります。更新後に続行してください。",
+    "countdownHint": "上記の警告を確認してください。{{seconds}} 秒後にこの画面を閉じられます。",
+    "confirmHint": "リスクを確認して続行できます。",
+    "countdownButton": "{{seconds}} 秒後に確認",
+    "confirmButton": "警告を閉じて続行",
+    "webuiOutdated": {
+      "title": "WebUI のバージョンが古すぎます",
+      "description": "現在の WebUI v{{currentVersion}} は、本体が必要とする v{{requiredVersion}} より古いバージョンです。WebUI の静的リソースパッケージを更新してください。",
+      "updateTarget": "WebUI"
+    },
+    "mainProgramOutdated": {
+      "title": "本体のバージョンが古すぎます",
+      "description": "本体 v{{mainVersion}} は WebUI v{{requiredVersion}} を想定していますが、WebUI v{{webuiVersion}} が動作しています。MaiBot 本体を更新してください。",
+      "updateTarget": "MaiBot 本体"
+    }
+  },
   "common": {
     "loading": "読み込み中...",
     "error": "エラー",
@@ -796,14 +821,43 @@
     "copyError": "エラー情報をコピー"
   },
   "search": {
-    "placeholder": "ページを検索...",
+    "placeholder": "ページ、設定、または解決したい問題を検索...",
     "title": "検索",
-    "noResults": "一致するページが見つかりません",
+    "noResults": "一致するページまたは設定項目が見つかりません",
     "startSearch": "キーワードを入力して検索を開始",
     "recent": "最近",
     "navigate": "ナビゲート",
     "select": "選択",
     "close": "閉じる",
+    "aiSearch": "AI 検索",
+    "aiSearching": "AI が解析中",
+    "aiHint": "「MaiBot が話しすぎる」のように、調整したい結果を説明できます",
+    "progressTitle": "検索プロセス",
+    "progressExpand": "検索プロセスを展開",
+    "progressCollapse": "検索プロセスを折りたたむ",
+    "progressStart": "質問を分析しています",
+    "progressPlanning": "第 {{round}} ラウンド：検索を計画",
+    "progressSearchWebui": "ページと設定を検索",
+    "progressReadWebui": "ページと設定の説明を読む",
+    "progressSearchDocs": "公式ドキュメントを検索",
+    "progressReadDocs": "公式ドキュメントを読む",
+    "progressTool": "検索操作を実行",
+    "progressCompleted": "{{action}}完了（{{count}} 件）",
+    "progressFailed": "{{action}}失敗",
+    "progressFinalizing": "閲覧した資料から回答を整理",
+    "progressCorrecting": "根拠不足を検出したため、回答を再整理しています",
+    "progressCacheHit": "同じ質問のキャッシュ結果を使用",
+    "progressAnswerCompleted": "回答の生成が完了しました",
+    "progressAnswerFailed": "回答の生成に失敗しました",
+    "aiShortcut": "Ctrl + Enter",
+    "aiRecommendation": "AI のおすすめ",
+    "aiAnswer": "AI の回答",
+    "aiSuggestions": "提案",
+    "aiSources": "公式ドキュメント",
+    "aiUnderstood": "AI の解釈：{{terms}}",
+    "aiNoResults": "十分に関連するページまたは設定項目が見つかりませんでした",
+    "aiFailed": "AI 検索に失敗しました",
+    "indexLoading": "設定検索インデックスを読み込み中…",
     "categories": {
       "overview": "概要",
       "config": "設定",
@@ -988,8 +1042,7 @@
         "threshold_percentile": "動的しきい値の分位",
         "threshold_min_results": "最小返却数",
         "threshold_min_threshold": "最小しきい値",
-        "threshold_max_threshold": "最大しきい値",
-        "threshold_enable_auto_adjust": "しきい値の自動調整"
+        "threshold_max_threshold": "最大しきい値"
       }
     }
   },
