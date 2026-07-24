@@ -55,6 +55,7 @@ _FACTUAL_TOOL_NAMES = frozenset({
     "query_person_profile",
     "web_search",
     "search_web",
+    "x_search",
 })
 
 

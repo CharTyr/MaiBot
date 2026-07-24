@@ -742,6 +742,7 @@ class MaisakaReasoningEngine:
         self,
         *,
         response: ChatResponse,
+        anchor_message: SessionMessage,
         cycle_detail: CycleDetail,
         state: CycleRuntimeState,
         planner_no_tool_count: int,
@@ -793,6 +794,7 @@ class MaisakaReasoningEngine:
             ) = await self._handle_tool_calls(
                 response.tool_calls,
                 reasoning_content,
+                anchor_message,
             )
             cycle_detail.time_records["tool_calls"] = time.time() - tool_started_at
             state.tool_result_summaries = tool_result_summaries
@@ -1206,6 +1208,7 @@ class MaisakaReasoningEngine:
                             # )
                             planner_no_tool_count, should_break_after_action = await self._handle_planner_response_actions(
                                 response=state.response,
+                                anchor_message=trigger_message,
                                 cycle_detail=cycle_detail,
                                 state=state,
                                 planner_no_tool_count=planner_no_tool_count,
@@ -1681,11 +1684,13 @@ class MaisakaReasoningEngine:
     def _build_tool_execution_context(
         self,
         latest_thought: str,
+        anchor_message: SessionMessage,
     ) -> ToolExecutionContext:
         """构造统一工具执行上下文。
 
         Args:
             latest_thought: 当前轮的最新思考文本。
+            anchor_message: 触发当前 Planner 轮次的可信消息。
 
         Returns:
             ToolExecutionContext: 统一工具执行上下文。
@@ -1700,6 +1705,7 @@ class MaisakaReasoningEngine:
             group_id=str(getattr(chat_stream, "group_id", "") or "").strip(),
             user_id=str(getattr(chat_stream, "user_id", "") or "").strip(),
             platform=str(getattr(chat_stream, "platform", "") or "").strip(),
+            metadata={"anchor_message": anchor_message},
         )
 
     @staticmethod
@@ -2215,12 +2221,14 @@ class MaisakaReasoningEngine:
         self,
         tool_calls: list[ToolCall],
         latest_thought: str,
+        anchor_message: SessionMessage,
     ) -> tuple[bool, str, list[str], list[dict[str, Any]]]:
         """执行一批统一工具调用。
 
         Args:
             tool_calls: 模型返回的工具调用列表。
             latest_thought: 当前轮的最新思考文本。
+            anchor_message: 触发当前 Planner 轮次的可信消息。
 
         Returns:
             tuple[bool, str, list[str], list[dict[str, Any]]]: 是否需要暂停当前思考循环、
@@ -2254,7 +2262,10 @@ class MaisakaReasoningEngine:
                 )
             return False, "", tool_result_summaries, tool_monitor_results
 
-        execution_context = self._build_tool_execution_context(latest_thought)
+        execution_context = self._build_tool_execution_context(
+            latest_thought,
+            anchor_message,
+        )
         availability_context = self._build_tool_availability_context()
         tool_spec_map = {
             tool_spec.name: tool_spec

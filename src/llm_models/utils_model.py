@@ -661,10 +661,15 @@ class LLMOrchestrator:
         Returns:
             EmbeddingRequest: 统一嵌入请求对象。
         """
+        # 本地控制字段不得外发。BGE-M3 等固定维度模型会在 model_config 里
+        # 配 disable_dimension_control=true；若原样塞进 extra_body，SiliconFlow
+        # 会 400（2026-07-16 expression.selection.index_batch 实锤）。
+        extra_params = dict(model_info.extra_params)
+        extra_params.pop("disable_dimension_control", None)
         return EmbeddingRequest(
             model_info=model_info,
             embedding_input=embedding_input,
-            extra_params=dict(model_info.extra_params),
+            extra_params=extra_params,
         )
 
     @staticmethod

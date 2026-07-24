@@ -197,6 +197,8 @@ class EmbeddingAPIAdapter:
         sanitized = dict(extra_params or {})
         sanitized.pop("dimensions", None)
         sanitized.pop("output_dimensionality", None)
+        # 本地控制字段，绝不能作为上游 API body 外发
+        sanitized.pop("disable_dimension_control", None)
         return sanitized
 
     def _build_request_extra_params(
@@ -210,6 +212,8 @@ class EmbeddingAPIAdapter:
         extra_params = self._strip_dimension_control_keys(base_extra_params)
         # 2026-06-02 added: 允许模型通过 extra_params.disable_dimension_control=true
         # 声明禁用维度控制字段,用于 BGE-M3 等固定维度模型(吃不下 dimensions 参数).
+        # 2026-07-16: 短路后返回的 extra_params 已 strip 掉该本地字段，避免被
+        # split_openai_request_overrides 塞进 extra_body 触发上游 400。
         if base_extra_params.get("disable_dimension_control"):
             return extra_params
         if not include_dimension or requested_dimension is None:

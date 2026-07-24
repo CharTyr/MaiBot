@@ -31,6 +31,7 @@ _DB_FILE = _DB_DIR / "MaiBot.db"
 # 确保数据库目录存在
 _DB_DIR.mkdir(parents=True, exist_ok=True)
 DATABASE_URL = f"sqlite:///{_DB_FILE}"
+_SQLITE_BUSY_TIMEOUT_MS = 30000
 
 
 @event.listens_for(Engine, "connect")
@@ -43,7 +44,8 @@ def set_sqlite_pragma(dbapi_connection: "SQLite3Connection", connection_record):
     cursor.execute("PRAGMA cache_size=-64000")  # 负值表示KB,64000KB = 64MB
     cursor.execute("PRAGMA foreign_keys=ON")
     cursor.execute("PRAGMA synchronous=NORMAL")
-    cursor.execute("PRAGMA busy_timeout=1000")  # 1秒超时
+    # 启动期缓存清理与消息写入可能短暂竞争写锁，等待后重试可避免直接丢消息。
+    cursor.execute(f"PRAGMA busy_timeout={_SQLITE_BUSY_TIMEOUT_MS}")
     cursor.close()
 
 

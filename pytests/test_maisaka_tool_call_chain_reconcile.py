@@ -194,3 +194,22 @@ def test_timing_gate_wait_without_content_drops_empty_assistant() -> None:
 
     assert runtime._chat_history == []
 
+
+def test_tool_execution_context_keeps_anchor_message_for_host_identity() -> None:
+    chat_stream = SimpleNamespace(
+        is_group_session=True,
+        group_id="real-group",
+        user_id="",
+        platform="qq",
+    )
+    runtime = SimpleNamespace(session_id="real-stream", chat_stream=chat_stream)
+    anchor_message = SimpleNamespace()
+    engine = MaisakaReasoningEngine(runtime)  # type: ignore[arg-type]
+
+    context = engine._build_tool_execution_context(  # type: ignore[arg-type]
+        "需要检索旧对话",
+        anchor_message,
+    )
+
+    assert context.user_id == ""
+    assert context.metadata["anchor_message"] is anchor_message

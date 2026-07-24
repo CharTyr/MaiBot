@@ -245,7 +245,11 @@ class ComponentQueryService:
             dict[str, Any] | None: 规范化后的对象级参数 Schema。
         """
         normalized_option = normalize_tool_option(ComponentQueryService._build_tool_definition(entry))
-        return normalized_option.parameters_schema
+        schema = deepcopy(normalized_option.parameters_schema)
+        if isinstance(schema, dict):
+            # 模型侧先拒绝未声明参数；Host 执行路径仍会做独立校验。
+            schema["additionalProperties"] = False
+        return schema
 
     @staticmethod
     def _build_tool_info(entry: "ToolEntry") -> ToolInfo:
@@ -797,8 +801,25 @@ class ComponentQueryService:
             Dict[str, Any]: 发往 Runner 的参数字典。
         """
 
-        payload = dict(invocation.arguments)
+        raw_arguments = dict(invocation.arguments)
+        parameter_schema = ComponentQueryService._build_tool_parameters_schema(entry) or {}
+        properties = parameter_schema.get("properties")
+        allowed_parameters = set(properties) if isinstance(properties, dict) else set()
+        unknown_parameters = sorted(set(raw_arguments) - allowed_parameters)
+        if unknown_parameters:
+            raise ValueError(
+                "插件工具包含未声明参数: " + ", ".join(unknown_parameters)
+            )
+
+        payload = {
+            key: value
+            for key, value in raw_arguments.items()
+            if key in allowed_parameters
+        }
         context_payload = ComponentQueryService._build_tool_context_payload(context)
+        protected_context_fields = {
+            "stream_id", "chat_id", "group_id", "user_id", "platform"
+        } - allowed_parameters
         if entry.invoke_method == "plugin.invoke_action":
             stream_id = str(
                 context_payload.get("stream_id")
@@ -817,7 +838,7 @@ class ComponentQueryService:
             return payload
 
         for key, value in context_payload.items():
-            if key not in payload or not payload.get(key):
+            if key in protected_context_fields or key not in payload or not payload.get(key):
                 payload[key] = value
         return payload
 

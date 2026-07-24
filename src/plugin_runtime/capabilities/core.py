@@ -1,4 +1,4 @@
-﻿from datetime import datetime
+from datetime import datetime
 from typing import Any, Dict, List
 
 import base64
@@ -648,6 +648,72 @@ class RuntimeCoreCapabilityMixin:
             }
         except Exception as exc:
             logger.error(f"[cap.llm.embed] 执行失败: {exc}", exc_info=True)
+            return {"success": False, "error": str(exc)}
+
+    async def _cap_llm_generate_for_image(self, plugin_id: str, capability: str, args: Dict[str, Any]) -> Any:
+        """执行视觉/识图生成能力。
+
+        供插件对单张图片发起带自定义 prompt 的 VLM 请求。
+        默认走 vlm 任务组；可通过 model / task_name 覆盖。
+        """
+
+        del capability
+        from src.services.llm_service import LLMServiceClient, resolve_task_name
+
+        try:
+            prompt = str(args.get("prompt") or args.get("question") or "").strip()
+            image_base64 = str(
+                args.get("image_base64")
+                or args.get("image")
+                or args.get("binary_data_base64")
+                or ""
+            ).strip()
+            if image_base64.lower().startswith("data:") and "," in image_base64:
+                image_base64 = image_base64.split(",", 1)[1].strip()
+            image_format = str(args.get("image_format") or args.get("format") or "png").strip().lower() or "png"
+            if image_format.startswith("."):
+                image_format = image_format[1:]
+            if image_format == "jpg":
+                image_format = "jpeg"
+
+            if not image_base64:
+                return {"success": False, "error": "缺少必要参数 image_base64"}
+            if not prompt:
+                return {"success": False, "error": "缺少必要参数 prompt"}
+
+            task_name = resolve_task_name(
+                str(
+                    args.get("task_name", "")
+                    or args.get("model", "")
+                    or args.get("model_name", "")
+                    or "vlm"
+                )
+            )
+            client = LLMServiceClient(
+                task_name=task_name,
+                request_type=f"plugin.{plugin_id}.vlm",
+            )
+            result = await client.generate_response_for_image(
+                prompt=prompt,
+                image_base64=image_base64,
+                image_format=image_format,
+            )
+            # LLMResponseResult 本身不一定带 success；兼容 to_capability_payload / 直接字段
+            if hasattr(result, "to_capability_payload"):
+                payload = result.to_capability_payload()
+                if isinstance(payload, dict):
+                    payload.setdefault("success", True)
+                    return payload
+            response_text = str(getattr(result, "response", "") or "")
+            return {
+                "success": bool(response_text),
+                "response": response_text,
+                "content": response_text,
+                "reasoning": str(getattr(result, "reasoning", "") or ""),
+                "model_name": str(getattr(result, "model_name", "") or ""),
+            }
+        except Exception as exc:
+            logger.error(f"[cap.llm.generate_for_image] 执行失败: {exc}", exc_info=True)
             return {"success": False, "error": str(exc)}
 
     async def _cap_llm_transcribe_audio(self, plugin_id: str, capability: str, args: Dict[str, Any]) -> Any:

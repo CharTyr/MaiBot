@@ -372,7 +372,7 @@ Mistral 等模型返回的 `tool_calls` 结构中可能省略 `type` 字段（Op
 
 - `src/config/official_configs.py`：`enable_planner_reasoning_to_replyer` 配置项（默认 False）
 - `src/maisaka/builtin_tool/reply.py`：
-  - 新增 `_FACTUAL_TOOL_NAMES` 信息类工具白名单（query_memory、query_jargon、query_person_profile、web_search、search_web）
+  - 新增 `_FACTUAL_TOOL_NAMES` 信息类工具白名单（query_memory、query_jargon、query_person_profile、web_search、search_web；**seren 本地追加 `x_search`**，见 §28）
   - 新增 `_extract_factual_tool_results()` 函数，从聊天历史尾部自动提取信息类工具的原始返回结果
   - `handle_tool()` 根据开关决定传递给 replyer 的内容
 - `src/chat/replyer/maisaka_generator_base.py`：保留 `reference_info` 参数，写入 replyer 的【回复信息参考】
@@ -429,6 +429,9 @@ Mistral 等模型返回的 `tool_calls` 结构中可能省略 `type` 字段（Op
 | `plugins/MaiAgent/` | MaiAgent | Agent Skills 插件，基于 ReAct 多轮执行的动态 Tool 扩展 |
 | `plugins/tts_voice_plugin/` | 统一 TTS 语音合成插件 | 整合多种后端引擎的语音合成 |
 | `plugins/hello_world_plugin/` | Hello World 示例插件 | SDK 示例 |
+| `plugins/CharTyr_Mai-History-Search/` | Mai-History-Search | 受 Host 身份上下文保护的跨会话原始聊天记录检索，向 Planner 暴露 1 个 Tool |
+| `plugins/CharTyr_VisionTool/` | VisionTool | Planner 定向二次识图 `analyze_image`；依赖宿主 `llm.generate_for_image`（§27） |
+| `plugins/CharTyr_X_Search/` | Mai-X-Search | Planner `x_search`：X 搜索 / 事件速览 / 说法核查；独立 SuperGrok OAuth（§28） |
 
 以下插件来自第三方仓库（有独立 .git）：
 
@@ -527,6 +530,7 @@ Mistral 等模型返回的 `tool_calls` 结构中可能省略 `type` 字段（Op
 - `plugins/file_crud_plugin/`
 - `plugins/MaiAgent/`
 - `plugins/tts_voice_plugin/`
+- `plugins/CharTyr_Mai-History-Search/`
 
 **测试：**
 - `pytests/test_maisaka_monitor_protocol.py`（seren 本地定制行为的测试覆盖；合并后需同步 `monitor.events`、`display.runtime_mixin` 等新路径）
@@ -862,3 +866,214 @@ grep "工具意图重试" /root/seren/rdev-Maibot/logs/app_*.log.jsonl | tail -2
 - **Dashboard**：`dashboard/` 内 `npm ci && npm run build`，dist 同步到 venv `maibot_dashboard/dist/`
 - **重启**：由用户自行重启 MaiBot（screen `mai`）
 
+## 24. Plugin Runtime：工具身份上下文保护（2026-07-14）
+
+### 问题描述
+
+Host 构造插件 Tool 调用参数时，原先先信任 Planner 生成的 `invocation.arguments`，仅在字段缺失或值为空时补入真实会话上下文。模型即使没有在 Tool Schema 中声明 `user_id`、`stream_id` 等字段，也可能额外生成这些参数；非空伪造值会覆盖 Host 上下文，使依赖调用者身份做权限隔离的插件无法区分参数来源。
+
+该问题会直接影响 `Mai-History-Search` 一类跨会话检索插件：插件需要使用真实用户和聊天流身份限制私聊、群聊及跨流搜索范围，不能把 Planner 可控参数当作授权依据。
+
+### 修复方式
+
+在 `src/plugin_runtime/component_query.py` 中增加两层校验：
+
+1. Host 发给模型的对象级 Tool Schema 显式设置 `additionalProperties = false`，减少模型生成未声明参数。
+2. Tool 实际执行前根据 Schema 的 `properties` 重新校验参数，发现未声明字段立即抛出 `ValueError`；未由工具显式声明的 `stream_id`、`chat_id`、`group_id`、`user_id`、`platform` 只能由 Host 会话上下文注入。
+
+2026-07-15 补全群聊身份链路：真实自然聊天测试中，Planner 已主动调用 `search_chat_history`，但群聊 `chat_stream.user_id` 为空，两次调用均被插件以 `missing_identity` 拒绝。`src/maisaka/reasoning_engine.py` 现将触发当前 Planner 轮次的可信 `SessionMessage` 写入 `ToolExecutionContext.metadata["anchor_message"]`，`component_query.py` 再从该消息的 `message_info.user_info` 和 `group_info` 提取真实 `user_id` / `group_id`。Planner 参数仍不能覆盖这些身份字段。
+
+### 改动文件
+
+- `src/plugin_runtime/component_query.py`
+- `src/maisaka/reasoning_engine.py`
+- `pytests/plugin_runtime/test_component_query_tool_context.py`
+- `pytests/test_maisaka_tool_call_chain_reconcile.py`
+
+### 行为影响
+
+- Planner 只可传递 Tool Schema 中明确声明的业务参数。
+- 插件仍会收到 Host 注入的会话上下文字段，但不能通过未声明参数伪造身份。
+- 群聊中的 Planner Tool 调用会使用本轮真实触发消息的发言者身份，不再依赖没有用户归属的群聊流对象。
+- 过去依赖模型传入未声明参数的插件调用会显式失败；这类插件应补全自身 Schema，而不是依赖 Host 宽松透传。
+- 修改只影响后续启动的 Host 进程，不触发插件数据迁移或配置升级。
+
+### 冲突处理原则
+
+- 该修复属于 Plugin Runtime 通用安全边界，适合作为 upstream PR 提交。
+- 上游若引入等价的严格 Schema 校验和可信上下文覆盖，本地实现可退役，优先采用上游版本。
+- 合并上游时重点复核 `_build_tool_parameters_schema()`、`_build_tool_invocation_payload()` 和 `_build_tool_execution_context()`，不得恢复为“Planner 参数优先、Host 仅补空值”的行为，也不得丢失 `anchor_message` 传递。
+
+### 生效
+
+由用户自行重启 MaiBot；未重启前，当前运行进程仍使用旧 Host 代码。
+
+## 25. SQLite 主库启动期写锁等待（2026-07-14）
+
+### 问题描述
+
+MaiBot 启动后会立即并行运行图片缓存清理和表情包缓存清理，两者都会批量写入主库 `images` 表；同一时间收到的聊天消息也需要写入 `mai_messages`。SQLite WAL 允许读写并发，但同一时刻仍只有一个写事务，原连接级 `PRAGMA busy_timeout=1000` 只等待 1 秒，启动清理提交稍慢时会导致其他写入直接报 `database is locked`。
+
+2026-07-14 23:47:47 的现场只出现两次锁错误：表情缓存删除和消息插入同时失败，随后数据库继续正常写入。历史搜索插件当时因缺少 SDK 工厂函数尚未加载，不是本次主库锁的来源。
+
+### 修复方式
+
+- 在 `src/common/database/database.py` 中把 SQLite 连接级写锁等待统一提高到 30000ms。
+- 保持 WAL、`synchronous=NORMAL` 和现有事务边界不变；瞬时竞争会等待锁释放，永久锁定超过 30 秒仍会完整抛错。
+- 用 `pytests/test_database_pragmas.py` 验证每个新连接实际获得 30000ms `busy_timeout`。
+
+### 行为影响
+
+- 启动清理与实时消息写入竞争时，写入会等待而不是在 1 秒后丢失。
+- 正常无竞争写入没有额外延迟。
+- 本修改不迁移数据库、不修改数据，也不自动执行 WAL checkpoint。
+
+### 冲突处理原则
+
+- 上游若提高全局 `busy_timeout` 或引入统一写入队列，本地常量可以退役，优先采用上游等价实现。
+- 合并上游时不得无意恢复为 1000ms，除非启动清理任务已经被串行化且实时消息写入具备独立重试。
+
+### 生效
+
+由用户自行重启 MaiBot；当前运行进程的既有连接仍保持启动时设置的旧超时。
+
+## 26. Mai-History-Search：SDK 工厂修正（2026-07-14）
+
+首次随 Host 重启加载时，插件入口虽然定义了 `MaiHistorySearchPlugin`，但遗漏 Runner 必需的 `create_plugin()` 工厂，因此 Loader 明确拒绝加载。现已在 `plugins/CharTyr_Mai-History-Search/plugin.py` 补齐标准工厂，并通过当前分支的真实 `PluginLoader` 验证返回 `MaiHistorySearchPlugin` 实例；该问题与第 25 节的主库写锁无关。
+
+同日修正 `history_status` / `history_reindex` 命令回执：当前 Host 只记录 Command 返回的响应文本，不会自动发送给聊天流，插件命令必须自行调用 `ctx.send.text()`。原重建命令实际执行成功但用户侧无反馈；现已统一通过 `_send_command_response()` 主动发送结果，并增加测试锁定真实 `stream_id` 回执。
+
+2026-07-15 补充修正：调用 `ctx.send.text()` 时，插件还必须在 `_manifest.json` 的 `capabilities` 中显式声明 `send.text`。遗漏声明会导致命令处理阶段抛出 `E_CAPABILITY_DENIED`，随后原命令消息可能继续进入普通对话链路，看起来像“命令没有回应”。Mai-History-Search 已补齐该能力并增加清单回归测试；`send.text` 仅是 Host 调用权限，不会增加 Planner 可见 Tool，Planner 仍只暴露 `search_chat_history`。
+
+## 27. Plugin Runtime：llm.generate_for_image + VisionTool（2026-07-16）
+
+### 问题描述
+
+收图自动识图只会产生固定 prompt 的 `[图片：描述]`，且对 Planner 不可主动重问。
+Planner 池里大量纯文本模型无法像 Hermes `vision_analyze` 那样，对聊天中**指定消息**的图片带自定义问题做二次确认（OCR、局部细节、是否某人某物）。
+
+### 修复方式
+
+**主程序（seren 本地定制，2 文件，纯增量）：**
+
+- `src/plugin_runtime/capabilities/registry.py`
+  - 注册 `llm.generate_for_image` → `manager._cap_llm_generate_for_image`
+- `src/plugin_runtime/capabilities/core.py`
+  - 新增 `_cap_llm_generate_for_image`
+  - 入参：`prompt` / `image_base64` / `image_format`（可选 `model`/`task_name`，默认 `vlm`）
+  - 实现：`LLMServiceClient(task_name=resolve_task_name(...), request_type=f"plugin.{plugin_id}.vlm").generate_response_for_image(...)`
+  - 返回：`success` + `response`（兼容 `to_capability_payload`）
+
+**插件（不改主程序业务）：**
+
+- 目录：`plugins/CharTyr_VisionTool/`
+- 插件 ID：`chartyr.vision-tool`
+- `@Tool("analyze_image")`：`msg_id` + `question`（可选 `stream_id`）
+  - `message.get_by_id(include_binary_data=True)` 取图
+  - 调 `llm.generate_for_image`
+  - `get_components()` 强制 `visibility=visible`
+- `@Command("/vision_status")`：探测 capability 是否注册（需 `send.text`）
+- 配置：`data/plugins/chartyr.vision-tool/config.toml`（与源目录 config 镜像）
+
+### 行为影响
+
+- 自动 `image_manager` 识图链路**不变**。
+- Planner 可在描述不够用时主动二次识图；闲聊/已有描述够用时应靠 tool description 抑制滥调。
+- 识图默认走 `model_task_config.vlm`，不绑定 Planner 自身模型。
+- **改 capability 必须重启 MaiBot 才生效**；仅改插件 `.py` 可热重载。
+
+### 冲突处理原则
+
+- 上游若合入等价 `llm.generate_for_image` capability，本地实现可退役，优先上游。
+- merge 时锚点：`registry.py` 的 LLM 注册块；`core.py` 中 `_cap_llm_transcribe_audio` 之前的 `_cap_llm_generate_for_image`。
+- **不得**删掉该 capability 却保留 VisionTool，否则工具会统一报「宿主未注册」。
+- 插件业务逻辑保持在 `plugins/CharTyr_VisionTool/`，不要把 analyze_image 写回 builtin_tool。
+
+### 生效
+
+由用户自行重启 MaiBot。重启前 Host 进程仍无 `llm.generate_for_image`；插件可能已热加载但 capability 调用会失败。
+
+### 运维检查
+
+```bash
+# capability 是否在源码
+grep -n 'generate_for_image' src/plugin_runtime/capabilities/registry.py src/plugin_runtime/capabilities/core.py
+
+# 插件是否在位
+ls plugins/CharTyr_VisionTool/
+ls data/plugins/chartyr.vision-tool/config.toml
+
+# 运行时
+# 用户侧：/vision_status
+# 日志：grep VisionTool / analyze_image / generate_for_image
+```
+
+## 28. Mai-X-Search：独立 X 搜索 / 事件速览 / 说法核查（2026-07-16~17）
+
+### 目标
+
+让 MaiBot Planner 具备接近 Hermes / Grok 的 X 实时能力：
+
+1. 普通 X 搜索与账号锁定
+2. 自然语言「最近发生了什么」→ 类似 `/whathappened` 的事件速览
+3. 自然语言「这是真的吗 / is that true」→ 类似 `@grok is that true?` 的说法核查
+4. 成功结果在 `enable_planner_reasoning_to_replyer=false` 时仍能进入 replyer
+
+### 改动文件
+
+**插件（不改主程序业务）：**
+
+- 目录：`plugins/CharTyr_X_Search/`
+- 插件 ID：`char-tyr.mai-x-search`
+- 数据：`data/plugins/char-tyr.mai-x-search/`（`config.toml` + `auth.json`）
+- `@Tool("x_search")`：visible；模式自动分流 `factcheck > event > search`
+- `@Command`：`/x_login` `/x_logout` `/x_status`（必须带 `pattern`）
+- 鉴权：SuperGrok OAuth device code 优先，可选 `auth.api_key` 兜底；**独立 token，不读 Hermes auth.json**
+- factcheck：同一次 xAI Responses 请求挂载 `x_search` + `web_search`，默认开图理解
+- 返回：中文摘要卡 + 来源列表（factcheck 最多 15 条）；`max_answer_chars` 默认 3200
+
+**主程序（seren 本地一行级定制）：**
+
+- `src/maisaka/builtin_tool/reply.py`
+  - `_FACTUAL_TOOL_NAMES` 追加 `"x_search"`
+  - 使事实抽取路径覆盖 X 搜索结果
+
+### 行为影响
+
+- 用户**无需**新 slash 指令；自然语言触发模式。
+- factcheck 会多耗 xAI `web_search` 额度；event/search 默认不挂 web。
+- OAuth access 过期会自动 refresh；`/x_status` 与插件内测活可验证。
+- `degraded`：无任何可点来源时标记；factcheck 下网页链接也算有效来源。
+- 与官方 X 站内 `@grok` **不等价**（无站内 reply 锚定协议），API 侧尽量贴近。
+
+### 冲突处理原则
+
+- 上游若自带等价 X 搜索插件/工具，评估后可退役本插件；**白名单 `x_search` 名称需与实际上具名一致**。
+- merge `reply.py` 时保留 `_FACTUAL_TOOL_NAMES` 中的 `x_search`，否则嘴吃不到搜索卡。
+- 插件业务逻辑保持在 `plugins/CharTyr_X_Search/`，不要写回 builtin_tool。
+
+### 生效
+
+- 插件 `.py` / config：热重载或重启均可。
+- `reply.py` 白名单改动：**需重启 MaiBot**。
+
+### 运维检查
+
+```bash
+# 插件
+ls plugins/CharTyr_X_Search/
+ls data/plugins/char-tyr.mai-x-search/{config.toml,auth.json}
+grep -a 'Mai-X-Search\|mai-x-search' logs/app_*.log.jsonl | tail
+
+# 白名单
+grep -n 'x_search' src/maisaka/builtin_tool/reply.py
+
+# 用户侧
+# /x_status
+# 自然语言：马斯克最近发了啥 / 最近发生了什么 / 这是真的吗
+```
+
+### 相关文档
+
+- 插件 README：`plugins/CharTyr_X_Search/README.md`
+- Vision 二次识图：§27、`plugins/CharTyr_VisionTool/README.md`
