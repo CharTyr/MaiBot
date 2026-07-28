@@ -1091,3 +1091,16 @@ grep -n 'x_search' src/maisaka/builtin_tool/reply.py
 - **Dashboard**：`npm ci && npm run build` + rsync dist 至 venv `maibot_dashboard/dist/`
 - **重启**：由用户自行重启 MaiBot（screen `mai`）
 
+
+## 30. 上游 sync（2026-07-28）
+
+- **范围**：`git merge origin/dev`（36 commits，tip `71fa225c8` → seren `0e0299a46`）
+- **冲突文件**：2 个
+  - `src/chat/utils/statistic.py`：**取上游** `fetch_model_duration_aggregates_since`（seren §6 本地 `fetch_model_usage_duration_aggregates` 退役——上游已实现等价 SQL 端聚合）
+  - `src/llm_models/utils_model.py`：**保留双方**——seren `disable_dimension_control` pop（§embedding）+ 上游新增 `trace_context` 参数
+- **自动 merge（无冲突）**：`reasoning_engine.py` §21、`reply.py` §11/§16/§28、`component_query.py` §24、`capabilities/core.py` §27、`official_configs.py` §11、`heuristic_injector.py` §11、`history.py` §19、`planner_messages.py`、`openai_client.py` §7/§8、`gemini_client.py` §20、`generator_base.py` fallback、`statistics_service.py` §6 column-based select
+- **上游新内容**：MCP 模块全线重写（`service.py` +299 行）、`request_snapshot.py` +475 行（LLM 请求异常可在 WebUI 浏览）、`statistics_service.py` 统计重构（内存占用修复）、WebUI 首页卡片优化 + Vitest 测试大规模补充（294→1168）、Dashboard dev 依赖更新
+- **§6 更新**：上游现在也有 `fetch_model_duration_aggregates_since` SQL 端聚合，seren 本地的 `fetch_model_usage_duration_aggregates` 可退役。但 `fetch_model_usage_since` column-based select 和 `fetch_messages_since`/`fetch_tool_records_since` 字典返回仍保留（seren `statistic.py` 依赖字典格式）
+- **identity 占位符修复**：merge 前发现 `data/custom_prompts/zh-CN/maisaka_chat.prompt` 自定义版有 `{identity}` 占位符但 `build_prompt_template_context` 从未传此参数（上游 prompt 模板用 `{behavior_style}`，无 `{identity}`）。已将自定义 prompt 改为上游写法 `{behavior_style}`，修复 53 次/日志的 `缺少占位符 identity` error。§29 记录的「补回 `{identity}`」做法不再适用——上游结构已不带 `{identity}`
+- **Dashboard**：`npm ci && npm run build` + rsync dist
+- **重启**：由用户自行重启 MaiBot（screen `mai`）
