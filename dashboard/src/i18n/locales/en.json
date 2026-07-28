@@ -23,7 +23,7 @@
       "overview": "Overview",
       "botConfig": "Bot Configuration",
       "botResources": "Bot Resources",
-      "extensionsMonitor": "Plugins & Extensions",
+      "extensionsMonitor": "Extensions & Maintenance",
       "system": "System"
     },
     "menu": {
@@ -45,6 +45,7 @@
       "configTemplate": "Config Templates",
       "pluginConfig": "Plugin Management",
       "mcpSettings": "MCP Settings",
+      "dataTransfer": "Data Transfer",
       "logViewer": "Log Viewer",
       "reasoningProcess": "Reasoning Process",
       "maisakaMonitor": "MaiSaka Chat Monitor",
@@ -62,7 +63,7 @@
   "chat": {
     "botNameFallback": "Mai",
     "userFallback": "User",
-    "userNameFallback": "WebUI User",
+    "userNameFallback": "Human",
     "virtualGroupFallback": "WebUI Virtual Group",
     "status": {
       "connected": "Connected",
@@ -72,6 +73,7 @@
     "actions": {
       "cancel": "Cancel",
       "addImage": "Add image",
+      "openEmojiManager": "User stickers",
       "reconnect": "Reconnect",
       "removeImage": "Remove image",
       "save": "Save",
@@ -104,6 +106,14 @@
     "composer": {
       "hint": "Enter to send · Shift + Enter for newline"
     },
+    "emojiManager": {
+      "add": "Add",
+      "delete": "Delete sticker",
+      "empty": "No user stickers yet. Add one to get started.",
+      "hint": "Click a sticker to send it",
+      "send": "Send sticker",
+      "title": "My stickers"
+    },
     "sidebar": {
       "closeConversation": "Close {{label}}",
       "conversations": "Chat conversations",
@@ -116,8 +126,11 @@
       "title": "Chats",
       "virtualBadge": "Virtual",
       "profileTitle": "My identity",
+      "editAvatar": "Change avatar",
       "editName": "Edit nickname",
-      "saveName": "Save"
+      "saveName": "Save",
+      "savingAvatar": "Saving avatar",
+      "userAvatarAlt": "{{name}}'s avatar"
     },
     "dialog": {
       "create": "Create chat",
@@ -150,6 +163,17 @@
       "videoUnsupported": "Your browser does not support video playback"
     },
     "toast": {
+      "avatarSaved": "Avatar saved",
+      "avatarSavedDesc": "Your new avatar is now used in Mai Chat.",
+      "avatarSaveFailed": "Failed to save avatar",
+      "avatarSaveFailedDesc": "Please try again later.",
+      "avatarUnsupported": "This avatar cannot be used",
+      "avatarUnsupportedDesc": "Choose a JPG, PNG, WebP, GIF, or BMP image up to 5 MB.",
+      "emojiDeleteFailed": "Failed to delete sticker",
+      "emojiLoadFailed": "Failed to load stickers",
+      "emojiSendFailed": "Failed to send sticker",
+      "emojiUnsupportedDesc": "Choose a JPG, PNG, WebP, or GIF image up to 2 MB.",
+      "emojiUploadFailed": "Failed to add sticker",
       "backendUnavailable": "Cannot connect to the backend. Make sure MaiBot is running.",
       "backendUnavailableShort": "Cannot connect to the backend",
       "connectionFailed": "Connection failed",
@@ -888,6 +912,7 @@
       "statisticsDesc": "View usage statistics",
       "plugins": "Plugin Market",
       "pluginsDesc": "Browse and install plugins",
+      "dataTransferDesc": "Back up, export, or restore MaiBot data",
       "logs": "Log Viewer",
       "logsDesc": "View system logs",
       "reasoningProcessDesc": "Browse Maisaka prompt reasoning logs",
@@ -1060,11 +1085,18 @@
     "cards": {
       "add": "Add card",
       "edit": "Edit cards",
+      "editContent": "Edit card content",
       "done": "Done",
       "reset": "Restore default layout",
       "row": {
         "low": "Low row",
         "high": "High row"
+      },
+      "categories": {
+        "status": "Runtime Status",
+        "statistics": "Statistics",
+        "analysis": "Model Analysis",
+        "plugin": "Plugin Cards"
       },
       "dialog": {
         "title": "Manage Home Cards",
@@ -1088,6 +1120,10 @@
     },
     "versionCard": {
       "title": "MaiBot Version",
+      "maibotVersion": "MAIBOT",
+      "consoleVersion": "CONSOLE",
+      "updateAvailable": "UPDATE",
+      "mismatch": "Version mismatch",
       "mainVersion": "Core version",
       "webuiVersion": "WebUI version",
       "latestVersion": "Latest version",
@@ -1175,9 +1211,13 @@
     },
     "stats": {
       "overviewTitle": "Statistics Overview",
+      "overviewDesc": "Key runtime metrics",
+      "timeRange": "Statistics time range",
       "totalRequests": "Total Requests",
       "totalCost": "Total Cost",
       "tokenUsage": "Token Usage",
+      "inputTokens": "Input",
+      "outputTokens": "Output",
       "avgResponse": "Avg Response",
       "avgResponseDesc": "Avg API latency",
       "onlineTime": "Online Time",
@@ -1191,6 +1231,16 @@
       "seconds": "sec",
       "hours": "hours",
       "days": "days"
+    },
+    "cache": {
+      "title": "Prompt Cache",
+      "description": "Cache hits for input tokens",
+      "hitRate": "Cache Hit Rate",
+      "all": "All",
+      "chat": "Chat",
+      "hitTokens": "Hit Tokens",
+      "missTokens": "Miss Tokens",
+      "eligibleTokens": "{{value}} eligible tokens"
     },
     "storage": {
       "title": "Storage Usage",
@@ -1216,18 +1266,24 @@
       },
       "requestTrend": "Request Trend",
       "requestTrendDesc": "Request volume over the last {{hours}} hours",
+      "requestTrendDescCompact": "Request volume over time",
       "costTrend": "Cost Trend",
       "costTrendDesc": "API call cost over time",
       "tokenUsage": "Token Usage",
       "tokenUsageDesc": "Token consumption over time",
+      "tokenUsageSplitDesc": "Input and output tokens over time",
       "modelDistribution": "Model Cost Distribution",
       "modelDistributionDesc": "Cost share per model ({{count}} models)",
+      "modelDistributionCardDesc": "Cumulative cost share by model",
       "modelDetails": "Model Details",
       "modelDetailsDesc": "Requests, cost and performance",
+      "modelDetailsTokenDesc": "Calls, tokens, cache and cost by model",
       "recentActivity": "Recent Activity",
       "recentActivityDesc": "Latest API call records",
       "dailyStats": "Daily Statistics",
       "dailyStatsDesc": "Data summary for the last 7 days",
+      "dailyStatsRangeDesc": "Daily summary for the selected period",
+      "date": "Date",
       "requests": "Requests",
       "cost": "Cost (¥)",
       "requestCount": "Requests",
