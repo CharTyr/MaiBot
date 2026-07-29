@@ -254,7 +254,7 @@ grep "工具意图重试" logs/app_*.log.jsonl | tail -20
 - `ironclaw_status(task_id?)` — 查任务状态/历史。
 - `ironclaw_cancel(task_id)` — 取消任务。
 
-**架构**：插件在 basechar 上通过 SSH 向 baremetal3（`agent@baremetal3.agents.near.ai:19536`）提交任务。远端 `nohup ironclaw run --no-onboard --message ... > results/<task_id>.json 2>&1` 后台执行。插件后台 asyncio 轮询每 15s 检查结果文件。完成后：
+**架构**：插件在 basechar 上通过 SSH 向 baremetal3（`agent@baremetal3.agents.near.ai:19536`）提交任务。远端 `nohup setsid ironclaw run --no-onboard --cli-only --auto-approve ... > results/<task_id>.json 2>&1` 后台执行；每个任务有独立进程组，取消/超时会真终止该组。插件后台 asyncio 轮询每 15s 检查结果文件。完成后：
 1. `maisaka.context.append` 把结果 + 任务快照注入 chat_history（Planner 下一轮可见）
 2. `maisaka.proactive.trigger` 唤醒 Planner 走完整决策链路
 
@@ -262,11 +262,15 @@ grep "工具意图重试" logs/app_*.log.jsonl | tail -20
 
 **任务快照**：派遣时存 SQLite（`data/plugins/chartyr.ironclaw-bridge/tasks.db`），包含触发消息、群聊片段、Planner 派遣理由。结果回来时和快照一起注入，Planner 不需要"回忆"。
 
-**IronClaw PID 锁 + 端口冲突**：baremetal3 上已有 `ironclaw run --no-onboard` 进程（PID 578），占着 webhook 端口 8080 和 orchestrator API 端口 50051。插件用 `--cli-only` 标志禁用所有 channel 绕过端口冲突，并在 nohup 执行前后删除/恢复 PID 锁文件。
+**IronClaw PID 锁 + 端口冲突**：baremetal3 上已有 `ironclaw run --no-onboard` 常驻进程，占着 webhook 端口 8080 和 orchestrator API 端口 50051。插件用 `--cli-only` 标志禁用所有 channel 绕过端口冲突；执行前动态发现常驻 PID、临时移除锁、结束后回写动态 PID。**禁止硬编码 PID 578**（容器重启会变）。
 
-**SSH 环境变量**：SSH 新 session 不继承容器 init 进程的环境变量（`NEARAI_API_KEY`、`SECRETS_MASTER_KEY`、`LIBSQL_PATH` 等）。没有这些变量 ironclaw run 会报 `Session renewal failed for provider nearai`。解法：远端预生成 `/home/agent/.ironclaw/runtime-env.sh`（从 `/proc/578/environ` 提取），插件 SSH 命令中 `source` 该文件。刷新脚本 `/home/agent/.ironclaw/refresh-runtime-env.sh` 需 sudo 执行（读 root 进程 environ）。容器重启后需重新刷新。
+**SSH 环境变量 / 容器重启自愈**：SSH 新 session 不继承容器 init 进程的环境变量（`NEARAI_API_KEY`、`SECRETS_MASTER_KEY`、`LIBSQL_PATH` 等），缺失时会报 `Session renewal failed for provider nearai`。插件**每次派遣**都用 sudo 从常驻 Agent 的 root 父进程 `/proc/<pid>/environ` 临时生成 `runtime-env.sh`，source 后立即删除。没有人工 refresh 步骤；容器重启后第一单自动恢复。不要留下凭据文件给 Agent 读取。
 
-**远端模型**：`Qwen/Qwen3.6-27B-FP8`（NEAR AI 推理，用户设定）。
+**并发与权限**：当前 IronClaw v0.29.1 CLI 共用 libSQL、workspace 和 PID 锁，`max_concurrent` 有效值强制为 **1**。`--no-db` 虽可运行，但 workspace/routines 会退回内存态，不能用来并发。`auto_approve=true` 已开启，标准工具调用免交互审批，IronClaw 仍保留 destructive/auth/hook/rate-limit 保护。每单 prompt 强制 workspace 边界（`/home/agent/workspace`）、禁碰密钥/生产配置/支付。
+
+**工具能力现状（2026-07-29 实测）**：0.29.1 内嵌 registry 有 28 个 extension，但**没有 shell/terminal tool**；`tool list` 为空，只有 NEAR AI MCP server。Bridge 可以做 LLM 推理与 NEAR MCP（如 web search），不能宣称能“写代码后在宿主执行测试”。不要给同 UID 容器安装可读宿主环境的 shell tool——推理进程携带私有 NEAR 凭据。若要代码执行，另接隔离 worker + scoped credential，不能在此桥上硬开 shell。
+
+**远端模型**：运行中 doctor 显示 `Qwen/Qwen3.5-122B-A10B`；容器环境为 `NEARAI_MODEL=auto`。用户期望 `Qwen/Qwen3.6-27B-FP8`，需在 NEAR AI 实例侧确认/设定，Bridge 不硬编码模型。
 
 **config**：`data/plugins/chartyr.ironclaw-bridge/config.toml`（SSH 连接信息、超时、并发上限、轮询间隔）。
 
