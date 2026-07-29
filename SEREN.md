@@ -262,7 +262,9 @@ grep "工具意图重试" logs/app_*.log.jsonl | tail -20
 
 **任务快照**：派遣时存 SQLite（`data/plugins/chartyr.ironclaw-bridge/tasks.db`），包含触发消息、群聊片段、Planner 派遣理由。结果回来时和快照一起注入，Planner 不需要"回忆"。
 
-**IronClaw PID 锁**：baremetal3 上已有 `ironclaw run --no-onboard` 进程（PID 578），直接 `ironclaw run -m` 会冲突。插件用 nohup 在远端启动独立进程绕过。
+**IronClaw PID 锁 + 端口冲突**：baremetal3 上已有 `ironclaw run --no-onboard` 进程（PID 578），占着 webhook 端口 8080 和 orchestrator API 端口 50051。插件用 `--cli-only` 标志禁用所有 channel 绕过端口冲突，并在 nohup 执行前后删除/恢复 PID 锁文件。
+
+**SSH 环境变量**：SSH 新 session 不继承容器 init 进程的环境变量（`NEARAI_API_KEY`、`SECRETS_MASTER_KEY`、`LIBSQL_PATH` 等）。没有这些变量 ironclaw run 会报 `Session renewal failed for provider nearai`。解法：远端预生成 `/home/agent/.ironclaw/runtime-env.sh`（从 `/proc/578/environ` 提取），插件 SSH 命令中 `source` 该文件。刷新脚本 `/home/agent/.ironclaw/refresh-runtime-env.sh` 需 sudo 执行（读 root 进程 environ）。容器重启后需重新刷新。
 
 **远端模型**：`Qwen/Qwen3.6-27B-FP8`（NEAR AI 推理，用户设定）。
 
