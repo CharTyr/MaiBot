@@ -268,7 +268,7 @@ grep "工具意图重试" logs/app_*.log.jsonl | tail -20
 
 **并发与权限**：当前 IronClaw v0.29.1 CLI 共用 libSQL、workspace 和 PID 锁，`max_concurrent` 有效值强制为 **1**。`--no-db` 虽可运行，但 workspace/routines 会退回内存态，不能用来并发。`auto_approve=true` 已开启，标准工具调用免交互审批，IronClaw 仍保留 destructive/auth/hook/rate-limit 保护。每单 prompt 强制 workspace 边界（`/home/agent/workspace`）、禁碰密钥/生产配置/支付。
 
-**工具能力现状（2026-07-29 实测）**：0.29.1 内嵌 registry 有 28 个 extension，但**没有 shell/terminal tool**；`tool list` 为空，只有 NEAR AI MCP server。Bridge 可以做 LLM 推理与 NEAR MCP（如 web search），不能宣称能“写代码后在宿主执行测试”。不要给同 UID 容器安装可读宿主环境的 shell tool——推理进程携带私有 NEAR 凭据。若要代码执行，另接隔离 worker + scoped credential，不能在此桥上硬开 shell。
+**工具能力现状（2026-07-29 实测）**：0.29.1 内嵌 registry 有 28 个 extension，但**没有 shell/terminal tool**；`tool list` 为空，只有 NEAR AI MCP server。Bridge 可以做 LLM 推理与 NEAR MCP（如 web search），不能宣称能“写代码后在宿主执行测试”。用户确认 near 本身就是隔离执行环境，故可以为 IronClaw 增加 host shell/terminal tool；当前只是工具未安装/未提供，不是安全边界禁止。
 
 **远端模型**：运行中 doctor 显示 `Qwen/Qwen3.5-122B-A10B`；容器环境为 `NEARAI_MODEL=auto`。用户期望 `Qwen/Qwen3.6-27B-FP8`，需在 NEAR AI 实例侧确认/设定，Bridge 不硬编码模型。
 
