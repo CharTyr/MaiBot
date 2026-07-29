@@ -244,6 +244,34 @@ grep "工具意图重试" logs/app_*.log.jsonl | tail -20
 | 2026-07-24 | 103 | prompts×5 | 保留身份锚定/参考信息；并入上游 `{behavior_style}`。补回 `{identity}`（已过时，见 §1 注意） |
 | 2026-07-28 | 36 | statistic.py/utils_model.py | §6 `fetch_model_usage_duration_aggregates` 退役（上游等价）；utils_model 保留双方。`{identity}`→`{behavior_style}` 修复 |
 
+### §29 IronClaw Bridge — 远程 Agent 异步任务委托
+
+**文件**：`plugins/CharTyr_IronClaw_Bridge/`（`plugin.py`、`config.toml`、`_manifest.json`）
+
+**内容**：为 Planner 提供远程自主 Agent（IronClaw on NEAR AI baremetal3）异步任务委托能力。三个 Tool：
+
+- `delegate_to_agent(title, task, background?)` — deferred 可见性，Planner 经 `tool_search` 发现。提交后立即返回 task_id，远端 nohup 执行。
+- `ironclaw_status(task_id?)` — 查任务状态/历史。
+- `ironclaw_cancel(task_id)` — 取消任务。
+
+**架构**：插件在 basechar 上通过 SSH 向 baremetal3（`agent@baremetal3.agents.near.ai:19536`）提交任务。远端 `nohup ironclaw run --no-onboard --message ... > results/<task_id>.json 2>&1` 后台执行。插件后台 asyncio 轮询每 15s 检查结果文件。完成后：
+1. `maisaka.context.append` 把结果 + 任务快照注入 chat_history（Planner 下一轮可见）
+2. `maisaka.proactive.trigger` 唤醒 Planner 走完整决策链路
+
+**主程序改动**：**无**。使用现成 `maisaka.proactive.trigger` + `maisaka.context.append` capability（`core.py` 已注册）。不需要新增 host capability。
+
+**任务快照**：派遣时存 SQLite（`data/plugins/chartyr.ironclaw-bridge/tasks.db`），包含触发消息、群聊片段、Planner 派遣理由。结果回来时和快照一起注入，Planner 不需要"回忆"。
+
+**IronClaw PID 锁**：baremetal3 上已有 `ironclaw run --no-onboard` 进程（PID 578），直接 `ironclaw run -m` 会冲突。插件用 nohup 在远端启动独立进程绕过。
+
+**远端模型**：`Qwen/Qwen3.6-27B-FP8`（NEAR AI 推理，用户设定）。
+
+**config**：`data/plugins/chartyr.ironclaw-bridge/config.toml`（SSH 连接信息、超时、并发上限、轮询间隔）。
+
+**冲突原则**：纯插件，无 src/ 改动，merge 时无冲突。manifest capabilities 声明 `maisaka.proactive.trigger`、`maisaka.context.append`、`message.get_recent`、`send.text`、`config.get`。
+
+---
+
 ### 历史退役清单
 
 - §3 配置快照文件传输（2026-05-21 退役，上游移除了传递机制）
