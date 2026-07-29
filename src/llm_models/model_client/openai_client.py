@@ -503,6 +503,12 @@ def _normalize_message_role_sequence(
 
         normalized.append(current)
 
+    # Rule 3: sequence ending with a plain assistant message (no tool_calls)
+    # Gemini rejects requests ending on a model turn. Drop the trailing assistant
+    # since it is the previous model output with no new information for this request.
+    if len(normalized) >= 2 and normalized[-1].get("role") == "assistant":
+        normalized.pop()
+
     return normalized
 
 
