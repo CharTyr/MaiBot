@@ -468,20 +468,39 @@ def _sanitize_messages_for_toolless_request(messages: List[Message]) -> List[Mes
 def _normalize_message_role_sequence(
     messages: List[ChatCompletionMessageParam],
 ) -> List[ChatCompletionMessageParam]:
-    """规范化消息角色序列，确保 tool 消息之后不直接跟 user 消息。
+    """规范化消息角色序列，修复多种非法 role 序列。
 
-    部分模型（如 Mistral）要求 tool 角色消息之后必须紧跟 assistant 角色消息。
-    当检测到 tool -> user 的非法序列时，在中间插入一条过渡 assistant 消息。
+    1. tool -> user：插入过渡 assistant（Mistral 等要求 tool 后紧跟 assistant）。
+    2. assistant(tool_calls) -> 非 tool：剥掉悬空的 tool_calls（Gemini 要求
+       functionCall 后必须紧跟 functionResponse；OpenAI 系也要求 tool_calls
+       后接 tool result）。剥掉后保留 assistant 的 content 部分作为普通回复。
     """
     if not messages:
         return messages
 
     normalized: List[ChatCompletionMessageParam] = [messages[0]]
     for current in messages[1:]:
-        prev_role = normalized[-1].get("role") if normalized else None
+        prev = normalized[-1] if normalized else None
+        prev_role = prev.get("role") if prev else None
         current_role = current.get("role")
+
+        # Rule 1: tool -> user, insert assistant bridge
         if prev_role == "tool" and current_role == "user":
             normalized.append({"role": "assistant", "content": "..."})
+
+        # Rule 2: assistant with tool_calls followed by non-tool
+        # Strip the dangling tool_calls to avoid Gemini 400 and OpenAI violations
+        if (
+            prev_role == "assistant"
+            and prev.get("tool_calls")
+            and current_role != "tool"
+        ):
+            stripped = dict(prev)
+            del stripped["tool_calls"]
+            if not stripped.get("content"):
+                stripped["content"] = "..."
+            normalized[-1] = stripped
+
         normalized.append(current)
 
     return normalized
