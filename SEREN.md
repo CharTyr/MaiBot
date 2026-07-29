@@ -84,8 +84,13 @@ rsync -a --delete dist/ ../.venv/lib/python3.13/site-packages/maibot_dashboard/d
 **文件**：`src/llm_models/model_client/openai_client.py`
 
 **内容**：
-- §7：消息角色序列规范化——`tool → user` 非法序列时插入 assistant 过渡消息（修复 Mistral 400）
+- §7：消息角色序列规范化——`_normalize_message_role_sequence` 三条规则：
+  - Rule 1: `tool → user` 插入 assistant 过渡（修复 Mistral 400）
+  - Rule 2: `assistant(tool_calls) → 非 tool` 剥掉悬空 tool_calls（修复 Gemini "model turn" 400）
+  - Rule 3: 序列末尾是普通 assistant（无 tool_calls）→ pop 掉（修复 Gemini "Requests ending with a model turn" 400）
 - §8：tool_call 缺 `type` 字段时视为 `function`（修复 Mistral `RespParseException`）
+
+**验证**：2026-07-29 实测，Rule 2+3 完全消除 Gemini "model turn" 400。残留 400 为 newapi 转 Gemini 格式丢 tool name（`function_response.name: Name cannot be empty`）和 Google 安全审查（`PROHIBITED_CONTENT`），非 Maibot 侧可修。
 
 **冲突原则**：通用兼容性修复，建议向上游提交。上游采纳后退役。
 
