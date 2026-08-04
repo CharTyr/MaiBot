@@ -1,4 +1,4 @@
-﻿"""Maisaka 规划器消息构造工具。"""
+"""Maisaka 规划器消息构造工具。"""
 
 from datetime import datetime
 from html import escape
@@ -160,6 +160,7 @@ def build_session_backed_text_message(
     chat_id: Optional[str] = None,
     quote_ids: Optional[Sequence[str]] = None,
     include_message_id: bool = True,
+    include_chat_id: bool = False,
     is_self_message: bool = False,
 ) -> SessionBackedMessage:
     """构造带规划器前缀的纯文本历史消息。
@@ -174,6 +175,7 @@ def build_session_backed_text_message(
         chat_id: 聊天流 ID。
         quote_ids: 被引用消息 ID 列表。
         include_message_id: 是否输出 `msg_id` 段。
+        include_chat_id: 是否输出 `chat_id` 段。
         is_self_message: 是否显式标注这条消息是 bot 自己发送的。
 
     Returns:
@@ -188,6 +190,7 @@ def build_session_backed_text_message(
         chat_id=chat_id,
         quote_ids=quote_ids,
         include_message_id=include_message_id,
+        include_chat_id=include_chat_id,
         is_self_message=is_self_message,
     )
     return SessionBackedMessage(
