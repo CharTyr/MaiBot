@@ -13,12 +13,12 @@ from src.config import config as config_module
 from src.core.tooling import ToolExecutionContext, ToolExecutionResult, ToolInvocation, ToolSpec
 from src.maisaka.context.message_adapter import build_visible_text_from_sequence, parse_speaker_content
 from src.maisaka.context.messages import (
-    AssistantMessage,
     LLMContextMessage,
     SessionBackedMessage,
     ToolResultMessage,
 )
 from src.maisaka.context.planner_messages import extract_quote_ids_from_message_sequence
+from src.llm_models.payload_content.context_item import AssistantMessageItem
 from src.maisaka.memory.heuristic_injector import merge_heuristic_memory_reference_for_replyer
 from src.services import send_service
 
@@ -113,7 +113,7 @@ def _extract_factual_tool_results(chat_history: List[Any]) -> str:
                 content = message.content.strip()
                 if content:
                     factual_results.append(content)
-        elif isinstance(message, AssistantMessage):
+        elif isinstance(message, AssistantMessageItem):
             # 跨越 planner 的 AssistantMessage 继续扫描同一 cycle 的工具结果
             continue
         else:
