@@ -1,37 +1,158 @@
 """MaiSaka 回复效果分析与迁移接口。"""
 
-from collections import Counter, defaultdict
+from collections import defaultdict
 from datetime import datetime
 from difflib import unified_diff
 from io import BytesIO
-from statistics import pstdev
+from math import isfinite, sqrt
+from statistics import pstdev, variance
 from typing import Any, Optional
+
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
+from fastapi.responses import Response
+from pydantic import BaseModel, Field
+from scipy.stats import t as student_t
+from sqlmodel import col, select
 
 import gzip
 import json
 import zlib
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
-from fastapi.responses import Response
-from sqlmodel import col, select
-
 from src.common.database.database import get_db_session
-from src.common.database.database_model import MaisakaReplyEffect
+from src.common.database.database_model import MaisakaReplyEffect, Messages
 from src.common.reply_effect_fingerprint import (
     extract_generation_fingerprints,
     extract_system_prompt_from_metadata,
 )
 from src.common.reply_effect_record_codec import decode_record_payload
-from src.maisaka.reply_effect.models import reply_effect_record_from_dict
+from src.maisaka.context.message_adapter import parse_speaker_content
+from src.maisaka.reply_effect.models import SCHEMA_VERSION, reply_effect_record_from_dict
 from src.maisaka.reply_effect.storage import ReplyEffectStorage
+from src.maisaka.reply_effect.tracker import clear_active_reply_effect_trackers
 from src.webui.dependencies import require_auth
+from src.webui.routers.avatar import build_webui_avatar_url
 
 router = APIRouter(prefix="/reply-effects", tags=["reply-effects"], dependencies=[Depends(require_auth)])
 
 _EXPORT_FORMAT = "maibot-reply-effects"
-_EXPORT_FORMAT_VERSION = 1
+_EXPORT_FORMAT_VERSION = 2
 _MAX_IMPORT_FILE_BYTES = 64 * 1024 * 1024
 _MAX_IMPORT_JSON_BYTES = 256 * 1024 * 1024
+_SIGNIFICANCE_ALPHA = 0.05
+_SIGNIFICANCE_METRICS = {
+    "response_score": "回应度",
+    "reception_score": "情感接受度",
+    "conversation_score": "聊天推动度",
+    "raw_score": "原始总分",
+}
+
+
+class ReplyEffectComparisonGroup(BaseModel):
+    """版本统计表中的一个可比较项目。"""
+
+    name: str = Field(min_length=1, max_length=300)
+    model_names: list[str] = Field(min_length=1, max_length=200)
+    prompt_fingerprints: list[str] = Field(min_length=1, max_length=200)
+    evaluation_versions: list[int] = Field(min_length=1, max_length=20)
+
+
+class ReplyEffectComparisonRequest(BaseModel):
+    """两个模型与 Prompt 聚合项目的显著性对比请求。"""
+
+    left: ReplyEffectComparisonGroup
+    right: ReplyEffectComparisonGroup
+    session_id: str = ""
+    strategy: str = ""
+    start_at: Optional[datetime] = None
+    end_at: Optional[datetime] = None
+    min_confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+
+
+def _load_context_message_rows(message_ids: list[str], session_id: str) -> dict[str, Messages]:
+    """读取上下文消息对应的发送者信息，供详情页复用麦麦推理的头像展示。"""
+
+    normalized_ids = list(dict.fromkeys(message_id for message_id in message_ids if message_id))
+    if not normalized_ids:
+        return {}
+
+    statement = select(Messages).where(col(Messages.message_id).in_(normalized_ids))
+    if session_id:
+        statement = statement.where(Messages.session_id == session_id)
+    with get_db_session(auto_commit=False) as session:
+        rows = session.exec(statement).all()
+    return {str(row.message_id): row for row in rows}
+
+
+def _build_context_snapshot_for_display(payload: dict[str, Any], session_id: str) -> list[dict[str, Any]]:
+    """补齐上下文的纯正文、发送者与头像，同时兼容尚未结构化的旧记录。"""
+
+    context_snapshot = payload.get("context_snapshot")
+    if not isinstance(context_snapshot, list):
+        return []
+
+    message_ids = [
+        str(item.get("message_id") or "").strip()
+        for item in context_snapshot
+        if isinstance(item, dict)
+    ]
+    message_rows = _load_context_message_rows(message_ids, session_id)
+    display_items: list[dict[str, Any]] = []
+    for raw_item in context_snapshot:
+        if not isinstance(raw_item, dict):
+            continue
+
+        item = dict(raw_item)
+        message_id = str(item.get("message_id") or "").strip()
+        raw_text = str(item.get("text") or "")
+        speaker_name, parsed_text = parse_speaker_content(raw_text)
+        item["display_text"] = parsed_text.strip()
+
+        stored_sender = item.get("sender")
+        sender = dict(stored_sender) if isinstance(stored_sender, dict) else {}
+        message_row = message_rows.get(message_id)
+        if message_row is not None:
+            sender.setdefault("user_id", str(message_row.user_id or ""))
+            sender.setdefault("nickname", str(message_row.user_nickname or ""))
+            sender.setdefault("cardname", str(message_row.user_cardname or ""))
+            sender.setdefault("platform", str(message_row.platform or ""))
+
+        display_name = str(
+            sender.get("display_name")
+            or sender.get("cardname")
+            or sender.get("nickname")
+            or speaker_name
+            or ""
+        ).strip()
+        if display_name:
+            sender["display_name"] = display_name
+
+        platform = str(sender.get("platform") or "").strip()
+        user_id = str(sender.get("user_id") or "").strip()
+        sender["avatar_url"] = build_webui_avatar_url(platform, user_id)
+        if any(sender.values()):
+            item["sender"] = sender
+        display_items.append(item)
+    return display_items
+
+
+def _build_followups_for_display(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """为后续消息补齐与上下文消息一致的头像字段。"""
+
+    raw_followups = payload.get("followup_messages")
+    if not isinstance(raw_followups, list):
+        return []
+    session_payload = payload.get("session")
+    platform = str(session_payload.get("platform") or "") if isinstance(session_payload, dict) else ""
+
+    followups: list[dict[str, Any]] = []
+    for raw_followup in raw_followups:
+        if not isinstance(raw_followup, dict):
+            continue
+        followup = dict(raw_followup)
+        user_id = str(followup.get("user_id") or "").strip()
+        followup["avatar_url"] = build_webui_avatar_url(platform, user_id)
+        followups.append(followup)
+    return followups
 
 
 def _filtered_rows(
@@ -40,6 +161,7 @@ def _filtered_rows(
     strategy: str = "",
     model_name: str = "",
     prompt_fingerprint: str = "",
+    evaluation_version: int = 0,
     start_at: Optional[datetime] = None,
     end_at: Optional[datetime] = None,
     min_confidence: float = 0.0,
@@ -55,6 +177,8 @@ def _filtered_rows(
         statement = statement.where(MaisakaReplyEffect.strategy_primary == strategy)
     if model_name:
         statement = statement.where(MaisakaReplyEffect.model_name == model_name)
+    if evaluation_version > 0:
+        statement = statement.where(MaisakaReplyEffect.evaluation_version == evaluation_version)
     if start_at:
         statement = statement.where(MaisakaReplyEffect.created_at >= start_at)
     if end_at:
@@ -64,14 +188,10 @@ def _filtered_rows(
     if status:
         statement = statement.where(MaisakaReplyEffect.status == status)
     if finalized_only:
-        statement = statement.where(
-            MaisakaReplyEffect.status == "finalized",
-            MaisakaReplyEffect.scorer_version == 2,
-        )
+        statement = statement.where(MaisakaReplyEffect.status == "finalized")
     sort_column = {
         "created_at": col(MaisakaReplyEffect.created_at),
         "raw_score": col(MaisakaReplyEffect.raw_score),
-        "relative_score": col(MaisakaReplyEffect.relative_score),
         "response_score": col(MaisakaReplyEffect.response_score),
         "reception_score": col(MaisakaReplyEffect.reception_score),
         "conversation_score": col(MaisakaReplyEffect.conversation_score),
@@ -97,7 +217,7 @@ async def get_reply_effect_overview(
     prompt_fingerprint: str = "",
     start_at: Optional[datetime] = None,
     end_at: Optional[datetime] = None,
-    min_confidence: float = Query(default=0.6, ge=0.0, le=1.0),
+    min_confidence: float = Query(default=0.0, ge=0.0, le=1.0),
     collapse_versions: bool = False,
     collapse_models: bool = False,
 ) -> dict[str, Any]:
@@ -113,7 +233,7 @@ async def get_reply_effect_overview(
     )
     filter_rows = _filtered_rows(finalized_only=True)
     strategy_groups: dict[str, list[MaisakaReplyEffect]] = defaultdict(list)
-    version_groups: dict[tuple[str, str], list[MaisakaReplyEffect]] = defaultdict(list)
+    version_groups: dict[tuple[str, str, int], list[MaisakaReplyEffect]] = defaultdict(list)
     trend_groups: dict[str, list[MaisakaReplyEffect]] = defaultdict(list)
     for row in rows:
         strategy_groups[row.strategy_primary].append(row)
@@ -121,6 +241,7 @@ async def get_reply_effect_overview(
         version_groups[
             "" if collapse_models else row.model_name or "unknown",
             "" if collapse_versions else prompt_version_fingerprint,
+            row.evaluation_version,
         ].append(row)
         trend_groups[row.created_at.date().isoformat()].append(row)
     versions = [
@@ -128,10 +249,11 @@ async def get_reply_effect_overview(
             items,
             model_name=model_group,
             prompt_fingerprint=prompt_group,
+            evaluation_version=evaluation_group,
             collapse_models=collapse_models,
             collapse_versions=collapse_versions,
         )
-        for (model_group, prompt_group), items in version_groups.items()
+        for (model_group, prompt_group, evaluation_group), items in version_groups.items()
     ]
     versions.sort(key=lambda item: (item["first_seen"], item["name"]))
     return {
@@ -162,7 +284,7 @@ async def list_reply_effects(
     status: str = Query(default="", pattern="^(|pending|evaluating|finalized|evaluation_failed)$"),
     sort_by: str = Query(
         default="created_at",
-        pattern="^(created_at|raw_score|relative_score|response_score|reception_score|conversation_score|confidence)$",
+        pattern="^(created_at|raw_score|response_score|reception_score|conversation_score|confidence)$",
     ),
     sort_order: str = Query(default="desc", pattern="^(asc|desc)$"),
     cursor: int = Query(default=0, ge=0),
@@ -188,17 +310,60 @@ async def list_reply_effects(
     }
 
 
+@router.post("/compare")
+async def compare_reply_effect_projects(request: ReplyEffectComparisonRequest) -> dict[str, Any]:
+    """对当前筛选范围内的两个版本项目执行双侧 Welch t 检验。"""
+
+    rows = _filtered_rows(
+        session_id=request.session_id,
+        strategy=request.strategy,
+        start_at=request.start_at,
+        end_at=request.end_at,
+        min_confidence=request.min_confidence,
+        finalized_only=True,
+    )
+    left_rows = _select_comparison_rows(rows, request.left)
+    right_rows = _select_comparison_rows(rows, request.right)
+    if not left_rows or not right_rows:
+        raise HTTPException(status_code=400, detail="所选项目在当前筛选范围内没有可比较记录")
+    if {row.effect_id for row in left_rows} == {row.effect_id for row in right_rows}:
+        raise HTTPException(status_code=400, detail="请选择两个不同的项目")
+
+    metrics = []
+    for field_name, label in _SIGNIFICANCE_METRICS.items():
+        left_values = [float(value) for row in left_rows if (value := getattr(row, field_name)) is not None]
+        right_values = [float(value) for row in right_rows if (value := getattr(row, field_name)) is not None]
+        metrics.append(
+            {
+                "field": field_name,
+                "label": label,
+                **_welch_comparison(left_values, right_values, alpha=_SIGNIFICANCE_ALPHA),
+            }
+        )
+
+    return {
+        "method": "two_sided_welch_t_test",
+        "alpha": _SIGNIFICANCE_ALPHA,
+        "left": {"name": request.left.name, "record_count": len(left_rows)},
+        "right": {"name": request.right.name, "record_count": len(right_rows)},
+        "metrics": metrics,
+        "significant_count": sum(metric["significant"] for metric in metrics),
+    }
+
+
 @router.get("/prompt-versions/{prompt_fingerprint}")
 async def get_prompt_version_detail(
     prompt_fingerprint: str,
     model_name: str = "",
     session_id: str = "",
+    evaluation_version: int = Query(default=0, ge=0),
 ) -> dict[str, Any]:
     """返回版本的代表 Prompt，以及与同聊天流最新实发 Prompt 的差异。"""
 
     version_rows = _filtered_rows(
         model_name=model_name,
         prompt_fingerprint=prompt_fingerprint,
+        evaluation_version=evaluation_version,
         finalized_only=True,
     )
     if not version_rows:
@@ -231,6 +396,7 @@ async def get_prompt_version_detail(
     )
     return {
         "prompt_fingerprint": prompt_fingerprint,
+        "evaluation_version": representative.evaluation_version,
         "model_name": resolved_model_name,
         "sample_count": len(version_rows),
         "first_seen": min(row.created_at for row in version_rows).isoformat(),
@@ -301,8 +467,8 @@ async def import_reply_effects(file: UploadFile = File(...)) -> dict[str, int]:
     incoming_payloads: dict[str, dict[str, Any]] = {}
     try:
         for raw_record in raw_records:
-            if not isinstance(raw_record, dict) or int(raw_record.get("schema_version", 0)) != 2:
-                raise ValueError("仅支持 schema v2 回复效果记录")
+            if not isinstance(raw_record, dict) or int(raw_record.get("schema_version", 0)) != SCHEMA_VERSION:
+                raise ValueError(f"仅支持 schema v{SCHEMA_VERSION} 回复效果记录")
             record = reply_effect_record_from_dict(raw_record)
             if record.effect_id in incoming_payloads:
                 raise ValueError(f"评分数据文件包含重复 effect_id：{record.effect_id}")
@@ -326,6 +492,7 @@ async def import_reply_effects(file: UploadFile = File(...)) -> dict[str, int]:
                 conflicts += 1
 
     storage = ReplyEffectStorage()
+    storage.restore_record_ids([record.effect_id for record in imported_records])
     for record in sorted(imported_records, key=lambda item: item.created_at):
         storage.create_record_file(record)
 
@@ -334,6 +501,20 @@ async def import_reply_effects(file: UploadFile = File(...)) -> dict[str, int]:
         "imported": len(imported_records),
         "skipped": skipped,
         "conflicts": conflicts,
+    }
+
+
+@router.delete("/clear")
+async def clear_reply_effects() -> dict[str, int | bool]:
+    """清空全部评分记录、镜像及仍在运行的观察任务。"""
+
+    tracker_count = await clear_active_reply_effect_trackers()
+    record_count, mirror_count, space_reclaimed = ReplyEffectStorage().clear_all_records()
+    return {
+        "deleted_records": record_count,
+        "deleted_mirrors": mirror_count,
+        "cleared_trackers": tracker_count,
+        "space_reclaimed": space_reclaimed,
     }
 
 
@@ -353,6 +534,8 @@ async def get_reply_effect_detail(effect_id: str) -> dict[str, Any]:
     reply["request_fingerprint"] = request_fingerprint
     reply["prompt_fingerprint"] = prompt_version_fingerprint
     payload["reply"] = reply
+    payload["context_snapshot"] = _build_context_snapshot_for_display(payload, row.session_id)
+    payload["followup_messages"] = _build_followups_for_display(payload)
     return payload
 
 
@@ -370,15 +553,112 @@ def _row_summary(row: MaisakaReplyEffect) -> dict[str, Any]:
         "model_name": row.model_name,
         "request_fingerprint": request_fingerprint,
         "prompt_fingerprint": prompt_version_fingerprint,
+        "evaluation_version": row.evaluation_version,
         "reply_text": str(reply.get("reply_text") or ""),
         "response_score": row.response_score,
         "reception_score": row.reception_score,
         "conversation_score": row.conversation_score,
         "raw_score": row.raw_score,
-        "relative_score": row.relative_score,
         "confidence": row.confidence,
         "evaluation_error": str(payload.get("evaluation_error") or ""),
     }
+
+
+def _select_comparison_rows(
+    rows: list[MaisakaReplyEffect],
+    group: ReplyEffectComparisonGroup,
+) -> list[MaisakaReplyEffect]:
+    """按模型集合与 Prompt 指纹集合还原版本统计表中的项目。"""
+
+    model_names = set(group.model_names)
+    prompt_fingerprints = set(group.prompt_fingerprints)
+    evaluation_versions = set(group.evaluation_versions)
+    return [
+        row
+        for row in rows
+        if (row.model_name or "unknown") in model_names
+        and _resolve_row_fingerprints(row)[1] in prompt_fingerprints
+        and row.evaluation_version in evaluation_versions
+    ]
+
+
+def _welch_comparison(
+    left_values: list[float],
+    right_values: list[float],
+    *,
+    alpha: float,
+) -> dict[str, Any]:
+    """计算双侧 Welch t 检验、均值差置信区间与 Hedges' g。"""
+
+    left_count = len(left_values)
+    right_count = len(right_values)
+    left_mean = sum(left_values) / left_count if left_values else None
+    right_mean = sum(right_values) / right_count if right_values else None
+    mean_difference = (
+        left_mean - right_mean if left_mean is not None and right_mean is not None else None
+    )
+    base_result: dict[str, Any] = {
+        "left_count": left_count,
+        "right_count": right_count,
+        "left_mean": left_mean,
+        "right_mean": right_mean,
+        "mean_difference": mean_difference,
+        "confidence_interval": None,
+        "p_value": None,
+        "significant": False,
+        "hedges_g": None,
+        "sufficient": False,
+        "reason": "",
+    }
+    if left_count < 2 or right_count < 2:
+        base_result["reason"] = "两组都至少需要 2 个有效样本"
+        return base_result
+
+    left_variance = variance(left_values)
+    right_variance = variance(right_values)
+    standard_error_squared = left_variance / left_count + right_variance / right_count
+    assert mean_difference is not None
+    if standard_error_squared == 0:
+        p_value = 1.0 if mean_difference == 0 else 0.0
+        confidence_interval = [mean_difference, mean_difference]
+    else:
+        standard_error = sqrt(standard_error_squared)
+        degrees_of_freedom_denominator = (
+            (left_variance / left_count) ** 2 / (left_count - 1)
+            + (right_variance / right_count) ** 2 / (right_count - 1)
+        )
+        degrees_of_freedom = standard_error_squared**2 / degrees_of_freedom_denominator
+        test_statistic = mean_difference / standard_error
+        p_value = float(2 * student_t.sf(abs(test_statistic), degrees_of_freedom))
+        critical_value = float(student_t.ppf(1 - alpha / 2, degrees_of_freedom))
+        margin = critical_value * standard_error
+        confidence_interval = [mean_difference - margin, mean_difference + margin]
+
+    pooled_variance = (
+        (left_count - 1) * left_variance + (right_count - 1) * right_variance
+    ) / (left_count + right_count - 2)
+    if pooled_variance > 0:
+        cohens_d = mean_difference / sqrt(pooled_variance)
+        correction = 1 - 3 / (4 * (left_count + right_count - 2) - 1)
+        hedges_g: Optional[float] = cohens_d * correction
+    elif mean_difference == 0:
+        hedges_g = 0.0
+    else:
+        hedges_g = None
+
+    if not isfinite(p_value):
+        base_result["reason"] = "样本方差无法支持稳定检验"
+        return base_result
+    base_result.update(
+        {
+            "confidence_interval": confidence_interval,
+            "p_value": p_value,
+            "significant": p_value < alpha,
+            "hedges_g": hedges_g,
+            "sufficient": True,
+        }
+    )
+    return base_result
 
 
 def _aggregate_version_group(
@@ -386,6 +666,7 @@ def _aggregate_version_group(
     *,
     model_name: str,
     prompt_fingerprint: str,
+    evaluation_version: int,
     collapse_models: bool,
     collapse_versions: bool,
 ) -> dict[str, Any]:
@@ -395,20 +676,28 @@ def _aggregate_version_group(
     model_names = sorted({row.model_name or "unknown" for row in rows})
     prompt_fingerprints = sorted({_resolve_row_fingerprints(row)[1] for row in rows})
     if collapse_models and collapse_versions:
-        name = "全部模型 · 全部版本"
+        name = f"全部模型 · 全部版本 · 评估标准 v{evaluation_version}"
     elif collapse_versions:
-        name = f"{model_name} · 全部版本"
+        name = f"{model_name} · 全部版本 · 评估标准 v{evaluation_version}"
     elif collapse_models:
-        name = f"全部模型 · {prompt_fingerprint[:8] or '无版本指纹'}"
+        name = (
+            f"全部模型 · {prompt_fingerprint[:8] or '无版本指纹'} · "
+            f"评估标准 v{evaluation_version}"
+        )
     else:
-        name = f"{model_name} · {prompt_fingerprint[:8] or '无版本指纹'}"
+        name = (
+            f"{model_name} · {prompt_fingerprint[:8] or '无版本指纹'} · "
+            f"评估标准 v{evaluation_version}"
+        )
     aggregate.update(
         {
             "name": name,
             "model_name": "" if collapse_models else model_name,
             "prompt_fingerprint": "" if collapse_versions else prompt_fingerprint,
+            "evaluation_version": evaluation_version,
             "model_names": model_names,
             "prompt_fingerprints": prompt_fingerprints,
+            "evaluation_versions": [evaluation_version],
             "first_seen": min(row.created_at for row in rows).isoformat(),
             "last_seen": max(row.created_at for row in rows).isoformat(),
             "collapsed_models": collapse_models,
@@ -419,7 +708,6 @@ def _aggregate_version_group(
                     "response_score",
                     "reception_score",
                     "conversation_score",
-                    "relative_score",
                 )
             },
         }
@@ -431,24 +719,32 @@ def _score_distribution(
     rows: list[MaisakaReplyEffect],
     field_name: str,
 ) -> dict[str, Any]:
-    """按实际分值统计评分分布，并转换为组内样本占比。"""
+    """按 5 分区间统计真实评分分布，并转换为组内样本占比。"""
 
+    bucket_width = 5
+    bucket_count = 100 // bucket_width
+    counts = [0] * bucket_count
     values = [float(value) for row in rows if (value := getattr(row, field_name)) is not None]
     for value in values:
         if not 0 <= value <= 100:
             raise ValueError(f"回复效果分数超出 0～100：field={field_name} value={value}")
+        bucket_index = min(int(value // bucket_width), bucket_count - 1)
+        counts[bucket_index] += 1
 
     sample_count = len(values)
-    counts = Counter(values)
     return {
         "sample_count": sample_count,
-        "points": [
+        "buckets": [
             {
-                "score": score,
+                "score": bucket_index * bucket_width,
+                "range": (
+                    f"{bucket_index * bucket_width}～"
+                    f"{(bucket_index + 1) * bucket_width}"
+                ),
                 "count": count,
                 "percentage": round(count * 100 / sample_count, 2) if sample_count else 0.0,
             }
-            for score, count in sorted(counts.items())
+            for bucket_index, count in enumerate(counts)
         ],
     }
 
@@ -504,7 +800,11 @@ def _resolve_row_fingerprints(
 def _load_row_payload(row: MaisakaReplyEffect) -> dict[str, Any]:
     """透明读取明文或无损压缩的完整评估详情。"""
 
-    return decode_record_payload(row.record_json, row.record_blob)
+    payload = decode_record_payload(row.record_json, row.record_blob)
+    payload.pop("judge_version", None)
+    payload.pop("scorer_version", None)
+    payload["evaluation_version"] = row.evaluation_version
+    return payload
 
 
 def _decompress_import_file(uploaded: bytes) -> str:
@@ -532,7 +832,6 @@ def _aggregate(rows: list[MaisakaReplyEffect], *, name: str = "") -> dict[str, A
         "reception_score",
         "conversation_score",
         "raw_score",
-        "relative_score",
         "confidence",
     )
     score_summaries = {field_name: summarize(field_name) for field_name in score_fields}
@@ -544,4 +843,7 @@ def _aggregate(rows: list[MaisakaReplyEffect], *, name: str = "") -> dict[str, A
     for field_name, (average, standard_deviation) in score_summaries.items():
         aggregate[field_name] = average
         aggregate[f"{field_name}_std"] = standard_deviation
+        aggregate[f"{field_name}_count"] = sum(
+            getattr(row, field_name) is not None for row in rows
+        )
     return aggregate

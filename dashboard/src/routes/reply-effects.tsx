@@ -10,21 +10,24 @@ import {
 } from 'react'
 import {
   Activity,
+  ArrowLeftRight,
   BarChart3,
   CalendarDays,
   ChevronRight,
-  CircleGauge,
   Download,
   Filter,
+  FlaskConical,
   HeartHandshake,
   Info,
   LayoutDashboard,
   ListFilter,
+  LoaderCircle,
   MessageCircleReply,
   MessagesSquare,
   RefreshCw,
   RotateCcw,
   Sparkles,
+  Trash2,
   Upload,
 } from 'lucide-react'
 import {
@@ -41,6 +44,17 @@ import {
 } from 'recharts'
 
 import { Badge } from '@/components/ui/badge'
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from '@/components/ui/alert-dialog'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -83,17 +97,18 @@ interface Aggregate {
   conversation_score_std?: number | null
   raw_score: number | null
   raw_score_std?: number | null
-  relative_score: number | null
-  relative_score_std?: number | null
   confidence: number | null
   confidence_std?: number | null
+  reception_score_count?: number
 }
 
 interface VersionAggregate extends Aggregate {
   model_name: string
   prompt_fingerprint: string
+  evaluation_version: number
   model_names: string[]
   prompt_fingerprints: string[]
+  evaluation_versions: number[]
   first_seen: string
   last_seen: string
   collapsed_models: boolean
@@ -101,21 +116,18 @@ interface VersionAggregate extends Aggregate {
   score_distributions?: Partial<Record<DistributionMetric, ScoreDistribution>>
 }
 
-type DistributionMetric =
-  | 'response_score'
-  | 'reception_score'
-  | 'conversation_score'
-  | 'relative_score'
+type DistributionMetric = 'response_score' | 'reception_score' | 'conversation_score'
 
-interface ScoreDistributionPoint {
+interface ScoreDistributionBucket {
   score: number
+  range: string
   count: number
   percentage: number
 }
 
 interface ScoreDistribution {
   sample_count: number
-  points: ScoreDistributionPoint[]
+  buckets: ScoreDistributionBucket[]
 }
 
 interface Overview {
@@ -130,6 +142,46 @@ interface Overview {
   }
 }
 
+interface ComparisonOption {
+  key: string
+  label: string
+  modelNames: string[]
+  promptFingerprints: string[]
+  evaluationVersions: number[]
+}
+
+interface SignificanceMetric {
+  field: string
+  label: string
+  left_count: number
+  right_count: number
+  left_mean: number | null
+  right_mean: number | null
+  mean_difference: number | null
+  confidence_interval: [number, number] | null
+  p_value: number | null
+  significant: boolean
+  hedges_g: number | null
+  sufficient: boolean
+  reason: string
+}
+
+interface SignificanceComparisonResult {
+  method: 'two_sided_welch_t_test'
+  alpha: number
+  left: { name: string; record_count: number }
+  right: { name: string; record_count: number }
+  metrics: SignificanceMetric[]
+  significant_count: number
+}
+
+interface ComparisonRequestState {
+  signature: string
+  loading: boolean
+  result: SignificanceComparisonResult | null
+  error: string
+}
+
 interface PromptVersionSession {
   session_id: string
   session_name: string
@@ -139,6 +191,7 @@ interface PromptVersionSession {
 
 interface PromptVersionDetail {
   prompt_fingerprint: string
+  evaluation_version: number
   model_name: string
   sample_count: number
   first_seen: string
@@ -158,6 +211,13 @@ interface ReplyEffectImportResult {
   imported: number
   skipped: number
   conflicts: number
+}
+
+interface ReplyEffectClearResult {
+  deleted_records: number
+  deleted_mirrors: number
+  cleared_trackers: number
+  space_reclaimed: boolean
 }
 
 const STRATEGY_NAMES: Record<string, string> = {
@@ -211,21 +271,55 @@ function strategyName(value: string) {
 
 function readablePromptVersionName(
   item: VersionAggregate,
-  index: number,
+  _index: number,
   items: VersionAggregate[]
 ) {
+  const evaluationLabel = `评估标准 v${item.evaluation_version}`
   if (item.collapsed_versions) {
     return item.collapsed_models
-      ? '全部模型 · 全部版本'
-      : `${item.model_name || '未知模型'} · 全部版本`
+      ? `全部模型 · 全部版本 · ${evaluationLabel}`
+      : `${item.model_name || '未知模型'} · 全部版本 · ${evaluationLabel}`
   }
-  const versionNumber =
-    items.slice(0, index).filter((candidate) => {
-      if (item.collapsed_models) return true
-      return candidate.model_name === item.model_name
-    }).length + 1
+  const comparableItems = items.filter(
+    (candidate) => item.collapsed_models || candidate.model_name === item.model_name
+  )
+  const promptVersions = [...new Set(comparableItems.map((candidate) => candidate.prompt_fingerprint))]
+  const versionNumber = promptVersions.indexOf(item.prompt_fingerprint) + 1
   const modelLabel = item.collapsed_models ? '全部模型' : item.model_name || '未知模型'
-  return `${modelLabel} · 版本 ${versionNumber}`
+  return `${modelLabel} · 版本 ${versionNumber} · ${evaluationLabel}`
+}
+
+function buildComparisonOptions(versions: VersionAggregate[]): ComparisonOption[] {
+  return versions.map((item, index, items) => ({
+    key: `${index}:${item.model_names.join(',')}:${item.prompt_fingerprints.join(',')}:${item.evaluation_versions.join(',')}`,
+    label: readablePromptVersionName(item, index, items),
+    modelNames: item.model_names,
+    promptFingerprints: item.prompt_fingerprints,
+    evaluationVersions: item.evaluation_versions,
+  }))
+}
+
+function formatComparisonNumber(value: number | null, digits = 2) {
+  if (value == null || !Number.isFinite(value)) return '未计算'
+  return value.toFixed(digits)
+}
+
+function formatMeanDifference(value: number | null) {
+  if (value == null || !Number.isFinite(value)) return '未计算'
+  return `${value >= 0 ? '+' : ''}${value.toFixed(2)}`
+}
+
+function formatPValue(value: number | null) {
+  if (value == null || !Number.isFinite(value)) return '未计算'
+  if (value < 0.0001) return '< 0.0001'
+  return value.toFixed(4)
+}
+
+function effectSizeText(value: number | null) {
+  if (value == null || !Number.isFinite(value)) return '未计算'
+  const magnitude = Math.abs(value)
+  const level = magnitude < 0.2 ? '极小' : magnitude < 0.5 ? '小' : magnitude < 0.8 ? '中' : '大'
+  return `${value.toFixed(2)}（${level}）`
 }
 
 function ScoreDistributionChart({
@@ -245,21 +339,14 @@ function ScoreDistributionChart({
       distribution: version.score_distributions?.[metric],
     }))
     .filter((item) => (item.distribution?.sample_count ?? 0) > 0)
-  const scores = Array.from(
-    new Set(series.flatMap((item) => item.distribution?.points.map((point) => point.score) ?? []))
-  ).sort((left, right) => left - right)
-  const percentages = series.map(
-    (item) =>
-      new Map(
-        item.distribution?.points.map((point) => [point.score, point.percentage] as const) ?? []
-      )
-  )
-  const chartData = scores.map((score) => {
+  const buckets = series[0]?.distribution?.buckets ?? []
+  const chartData = buckets.map((bucket, bucketIndex) => {
     const point: Record<string, string | number> = {
-      score,
+      score: bucket.score,
+      range: bucket.range,
     }
-    for (const [index, item] of series.entries()) {
-      point[item.key] = percentages[index].get(score) ?? 0
+    for (const item of series) {
+      point[item.key] = item.distribution?.buckets[bucketIndex]?.percentage ?? 0
     }
     return point
   })
@@ -267,7 +354,7 @@ function ScoreDistributionChart({
   return (
     <div className="bg-muted/15 min-w-0 rounded-xl border p-3 sm:p-4">
       <h3 className="text-sm font-semibold">{title}</h3>
-      <p className="text-muted-foreground mt-1 text-xs">按实际分值绘制 · 纵轴为组内样本占比</p>
+      <p className="text-muted-foreground mt-1 text-xs">每 5 分一档 · 纵轴为组内样本占比</p>
       {series.length > 0 && (
         <div className="mt-3 flex flex-wrap gap-x-4 gap-y-2">
           {series.map((item) => (
@@ -308,7 +395,9 @@ function ScoreDistributionChart({
                 axisLine={false}
               />
               <Tooltip
-                labelFormatter={(value) => `分数 ${Number(value).toFixed(1)}`}
+                labelFormatter={(_, payload) =>
+                  payload?.[0]?.payload?.range ? `分数 ${payload[0].payload.range}` : ''
+                }
                 formatter={(value, name) => [`${Number(value).toFixed(1)}%`, name]}
               />
               {series.map((item) => (
@@ -428,6 +517,188 @@ function EmptyTableRow({ colSpan, children }: { colSpan: number; children: React
   )
 }
 
+function SignificanceComparison({
+  options,
+  leftKey,
+  rightKey,
+  loading,
+  result,
+  error,
+  onLeftChange,
+  onRightChange,
+  onCompare,
+}: {
+  options: ComparisonOption[]
+  leftKey: string
+  rightKey: string
+  loading: boolean
+  result: SignificanceComparisonResult | null
+  error: string
+  onLeftChange: (value: string) => void
+  onRightChange: (value: string) => void
+  onCompare: () => void
+}) {
+  const canCompare = options.length >= 2 && leftKey !== rightKey
+
+  return (
+    <div className="border-t p-4 sm:p-5">
+      <div className="flex items-start gap-3">
+        <div className="bg-primary/10 text-primary flex h-8 w-8 shrink-0 items-center justify-center rounded-lg">
+          <FlaskConical className="h-4 w-4" />
+        </div>
+        <div>
+          <h3 className="text-sm font-semibold">显著性对比</h3>
+          <p className="text-muted-foreground mt-1 text-xs leading-5">
+            对当前筛选范围执行双侧 Welch t 检验。p &lt; 0.05 表示均值差异具有统计显著性。
+          </p>
+        </div>
+      </div>
+
+      {options.length >= 2 ? (
+        <div className="mt-4 grid items-end gap-3 md:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)_auto]">
+          <div className="space-y-2">
+            <label htmlFor="significance-left" className="text-xs font-medium">
+              项目 A
+            </label>
+            <Select value={leftKey} onValueChange={onLeftChange}>
+              <SelectTrigger id="significance-left" aria-label="显著性对比项目 A">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {options.map((option) => (
+                  <SelectItem
+                    key={option.key}
+                    value={option.key}
+                    disabled={option.key === rightKey}
+                  >
+                    {option.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+          <ArrowLeftRight className="text-muted-foreground mb-2 hidden h-4 w-4 md:block" />
+          <div className="space-y-2">
+            <label htmlFor="significance-right" className="text-xs font-medium">
+              项目 B
+            </label>
+            <Select value={rightKey} onValueChange={onRightChange}>
+              <SelectTrigger id="significance-right" aria-label="显著性对比项目 B">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {options.map((option) => (
+                  <SelectItem key={option.key} value={option.key} disabled={option.key === leftKey}>
+                    {option.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+          <Button type="button" onClick={onCompare} disabled={!canCompare || loading}>
+            {loading ? (
+              <LoaderCircle className="h-4 w-4 animate-spin" />
+            ) : (
+              <FlaskConical className="h-4 w-4" />
+            )}
+            {loading ? '计算中' : '计算显著性'}
+          </Button>
+        </div>
+      ) : (
+        <div className="text-muted-foreground mt-4 rounded-lg border border-dashed px-4 py-8 text-center text-sm">
+          当前筛选与合并方式下至少需要两个项目
+        </div>
+      )}
+
+      {error && (
+        <div className="border-destructive/30 bg-destructive/10 text-destructive mt-4 rounded-lg border px-3 py-2 text-sm">
+          {error}
+        </div>
+      )}
+
+      {result && (
+        <div className="mt-4 space-y-3">
+          <div
+            className={cn(
+              'flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-sm',
+              result.significant_count > 0
+                ? 'border-primary/30 bg-primary/8'
+                : 'border-border bg-muted/25'
+            )}
+            role="status"
+          >
+            <span className="font-medium">
+              {result.significant_count > 0
+                ? `发现 ${result.significant_count} 项显著差异`
+                : '未发现显著差异'}
+            </span>
+            <span className="text-muted-foreground text-xs">
+              A: {result.left.name}（n={result.left.record_count}） / B: {result.right.name}（n=
+              {result.right.record_count}）
+            </span>
+          </div>
+          <div className="overflow-x-auto rounded-lg border">
+            <Table>
+              <TableHeader className="bg-muted/40">
+                <TableRow>
+                  <TableHead>指标</TableHead>
+                  <TableHead>A 均值</TableHead>
+                  <TableHead>B 均值</TableHead>
+                  <TableHead>均值差 A-B</TableHead>
+                  <TableHead>95% 置信区间</TableHead>
+                  <TableHead>Hedges' g</TableHead>
+                  <TableHead>p 值</TableHead>
+                  <TableHead>结论</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {result.metrics.map((metric) => (
+                  <TableRow key={metric.field}>
+                    <TableCell className="font-medium">{metric.label}</TableCell>
+                    <TableCell className="tabular-nums">
+                      {formatComparisonNumber(metric.left_mean)}（n={metric.left_count}）
+                    </TableCell>
+                    <TableCell className="tabular-nums">
+                      {formatComparisonNumber(metric.right_mean)}（n={metric.right_count}）
+                    </TableCell>
+                    <TableCell className="tabular-nums">
+                      {formatMeanDifference(metric.mean_difference)}
+                    </TableCell>
+                    <TableCell className="whitespace-nowrap tabular-nums">
+                      {metric.confidence_interval
+                        ? `[${formatComparisonNumber(metric.confidence_interval[0])}, ${formatComparisonNumber(metric.confidence_interval[1])}]`
+                        : metric.reason || '未计算'}
+                    </TableCell>
+                    <TableCell className="whitespace-nowrap tabular-nums">
+                      {effectSizeText(metric.hedges_g)}
+                    </TableCell>
+                    <TableCell className="font-mono text-xs">
+                      {formatPValue(metric.p_value)}
+                    </TableCell>
+                    <TableCell>
+                      {metric.sufficient ? (
+                        <Badge variant={metric.significant ? 'default' : 'outline'}>
+                          {metric.significant ? '显著' : '不显著'}
+                        </Badge>
+                      ) : (
+                        <Badge variant="secondary">样本不足</Badge>
+                      )}
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </div>
+          <p className="text-muted-foreground text-xs leading-5">
+            Hedges' g
+            表示标准化效应量。各指标独立检验，未做多重比较校正；显著性不等于效果足够大，结果也不能排除聊天流、时段等混杂因素。
+          </p>
+        </div>
+      )}
+    </div>
+  )
+}
+
 export function ReplyEffectsPage() {
   const { toast } = useToast()
   const importInputRef = useRef<HTMLInputElement>(null)
@@ -439,16 +710,20 @@ export function ReplyEffectsPage() {
   const [strategy, setStrategy] = useState('')
   const [startAt, setStartAt] = useState('')
   const [endAt, setEndAt] = useState('')
-  const [minConfidence, setMinConfidence] = useState('0.6')
+  const [minConfidence, setMinConfidence] = useState('0')
   const [collapseVersions, setCollapseVersions] = useState(false)
   const [collapseModels, setCollapseModels] = useState(false)
   const [selectedPromptVersion, setSelectedPromptVersion] = useState<VersionAggregate | null>(null)
   const [promptVersionDetail, setPromptVersionDetail] = useState<PromptVersionDetail | null>(null)
   const [promptVersionLoading, setPromptVersionLoading] = useState(false)
+  const [comparisonLeftKey, setComparisonLeftKey] = useState('')
+  const [comparisonRightKey, setComparisonRightKey] = useState('')
+  const [comparisonRequest, setComparisonRequest] = useState<ComparisonRequestState | null>(null)
   const [browserRefreshToken, setBrowserRefreshToken] = useState(0)
   const [browserLoading, setBrowserLoading] = useState(false)
   const [exporting, setExporting] = useState(false)
   const [importing, setImporting] = useState(false)
+  const [clearing, setClearing] = useState(false)
 
   const baseQuery = useMemo(() => {
     const params = new URLSearchParams()
@@ -466,6 +741,22 @@ export function ReplyEffectsPage() {
     params.set('collapse_models', String(collapseModels))
     return params.toString()
   }, [baseQuery, collapseModels, collapseVersions, minConfidence])
+
+  const comparisonOptions = useMemo(
+    () => buildComparisonOptions(overview?.versions ?? []),
+    [overview?.versions]
+  )
+  const selectedLeftOption =
+    comparisonOptions.find((option) => option.key === comparisonLeftKey) ?? comparisonOptions[0]
+  const selectedRightOption =
+    comparisonOptions.find(
+      (option) => option.key === comparisonRightKey && option.key !== selectedLeftOption?.key
+    ) ?? comparisonOptions.find((option) => option.key !== selectedLeftOption?.key)
+  const resolvedLeftKey = selectedLeftOption?.key ?? ''
+  const resolvedRightKey = selectedRightOption?.key ?? ''
+  const comparisonSignature = `${overviewQuery}|${resolvedLeftKey}|${resolvedRightKey}`
+  const activeComparisonRequest =
+    comparisonRequest?.signature === comparisonSignature ? comparisonRequest : null
 
   const refresh = useCallback(async () => {
     setLoading(true)
@@ -493,6 +784,7 @@ export function ReplyEffectsPage() {
     try {
       const params = new URLSearchParams()
       if (version.model_name) params.set('model_name', version.model_name)
+      params.set('evaluation_version', String(version.evaluation_version))
       if (targetSessionId || sessionId) params.set('session_id', targetSessionId || sessionId)
       const query = params.toString()
       const path = `/api/webui/reply-effects/prompt-versions/${encodeURIComponent(version.prompt_fingerprint)}${query ? `?${query}` : ''}`
@@ -505,17 +797,58 @@ export function ReplyEffectsPage() {
     }
   }
 
+  const compareSelectedProjects = async () => {
+    if (!selectedLeftOption || !selectedRightOption) return
+
+    const signature = comparisonSignature
+    setComparisonRequest({ signature, loading: true, result: null, error: '' })
+    const body: Record<string, unknown> = {
+      left: {
+        name: selectedLeftOption.label,
+        model_names: selectedLeftOption.modelNames,
+        prompt_fingerprints: selectedLeftOption.promptFingerprints,
+        evaluation_versions: selectedLeftOption.evaluationVersions,
+      },
+      right: {
+        name: selectedRightOption.label,
+        model_names: selectedRightOption.modelNames,
+        prompt_fingerprints: selectedRightOption.promptFingerprints,
+        evaluation_versions: selectedRightOption.evaluationVersions,
+      },
+      min_confidence: Number(minConfidence || 0),
+    }
+    if (sessionId) body.session_id = sessionId
+    if (strategy) body.strategy = strategy
+    if (startAt) body.start_at = `${startAt}T00:00:00`
+    if (endAt) body.end_at = `${endAt}T23:59:59`
+
+    try {
+      const result = await backendApi.post<SignificanceComparisonResult>(
+        '/api/webui/reply-effects/compare',
+        { body }
+      )
+      setComparisonRequest({ signature, loading: false, result, error: '' })
+    } catch (requestError) {
+      setComparisonRequest({
+        signature,
+        loading: false,
+        result: null,
+        error: requestError instanceof Error ? requestError.message : '显著性检验失败',
+      })
+    }
+  }
+
   const resetFilters = () => {
     setSessionId('')
     setStrategy('')
     setStartAt('')
     setEndAt('')
-    setMinConfidence('0.6')
+    setMinConfidence('0')
   }
 
   const summary = overview?.summary
   const hasActiveFilters = Boolean(
-    sessionId || strategy || startAt || endAt || minConfidence !== '0.6'
+    sessionId || strategy || startAt || endAt || minConfidence !== '0'
   )
   const refreshPage = () => {
     void refresh()
@@ -580,6 +913,28 @@ export function ReplyEffectsPage() {
     }
   }
 
+  const clearScores = async () => {
+    setClearing(true)
+    try {
+      const result = await backendApi.delete<ReplyEffectClearResult>(
+        '/api/webui/reply-effects/clear'
+      )
+      toast({
+        title: '评分已清空',
+        description: `已删除 ${result.deleted_records} 条评分和 ${result.deleted_mirrors} 个诊断镜像${result.space_reclaimed ? '' : '；数据库空页将在后续写入时复用'}`,
+      })
+      refreshPage()
+    } catch (requestError) {
+      toast({
+        title: '清空失败',
+        description: requestError instanceof Error ? requestError.message : '无法清空评分数据',
+        variant: 'destructive',
+      })
+    } finally {
+      setClearing(false)
+    }
+  }
+
   return (
     <div className="flex min-h-full flex-col p-4 sm:p-6">
       <div className="mx-auto w-full max-w-[1800px] space-y-5">
@@ -627,12 +982,43 @@ export function ReplyEffectsPage() {
               <Download className="h-4 w-4" />
               {exporting ? '导出中' : '导出评分'}
             </Button>
+            <AlertDialog>
+              <AlertDialogTrigger asChild>
+                <Button
+                  type="button"
+                  variant="destructive"
+                  size="sm"
+                  disabled={importing || exporting || clearing}
+                >
+                  <Trash2 className="h-4 w-4" />
+                  {clearing ? '清空中' : '清空评分'}
+                </Button>
+              </AlertDialogTrigger>
+              <AlertDialogContent>
+                <AlertDialogHeader>
+                  <AlertDialogTitle>确定清空全部评分数据？</AlertDialogTitle>
+                  <AlertDialogDescription>
+                    将删除全部回复效果评分、上下文与诊断镜像，并取消当前尚未结算的观察任务。聊天记录、模型调用和麦麦观察数据不会受到影响。建议先导出备份。
+                  </AlertDialogDescription>
+                </AlertDialogHeader>
+                <AlertDialogFooter>
+                  <AlertDialogCancel>取消</AlertDialogCancel>
+                  <AlertDialogAction
+                    variant="destructive"
+                    disabled={clearing}
+                    onClick={() => void clearScores()}
+                  >
+                    确认清空
+                  </AlertDialogAction>
+                </AlertDialogFooter>
+              </AlertDialogContent>
+            </AlertDialog>
             <Button
               type="button"
               variant="outline"
               size="sm"
               onClick={refreshPage}
-              disabled={loading || browserLoading || importing}
+              disabled={loading || browserLoading || importing || clearing}
             >
               <RefreshCw className={cn('h-4 w-4', (loading || browserLoading) && 'animate-spin')} />
               刷新数据
@@ -759,7 +1145,7 @@ export function ReplyEffectsPage() {
               </div>
             )}
 
-            <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
+            <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
               <MetricCard
                 label="有效样本"
                 value={loading ? '…' : (summary?.count ?? 0)}
@@ -785,7 +1171,11 @@ export function ReplyEffectsPage() {
                     ? '…'
                     : scoreWithStdText(summary?.reception_score, summary?.reception_score_std)
                 }
-                detail="针对回复内容与 Bot 的态度"
+                detail={
+                  summary?.reception_score_count == null
+                    ? '针对回复内容与 Bot 的态度'
+                    : `情绪证据 ${summary.reception_score_count}/${summary.count} 条`
+                }
                 icon={HeartHandshake}
                 tone="rose"
               />
@@ -799,17 +1189,6 @@ export function ReplyEffectsPage() {
                 detail="延续、参与和互动链变化"
                 icon={MessagesSquare}
                 tone="violet"
-              />
-              <MetricCard
-                label="相对分"
-                value={
-                  loading
-                    ? '…'
-                    : scoreWithStdText(summary?.relative_score, summary?.relative_score_std)
-                }
-                detail={summary?.relative_score == null ? '基线建立中' : '同群同场景百分位'}
-                icon={CircleGauge}
-                tone="amber"
               />
             </div>
 
@@ -874,7 +1253,7 @@ export function ReplyEffectsPage() {
 
               <SectionPanel
                 title="策略对比"
-                description="比较固定语义策略在当前评分器下的表现"
+                description="比较固定语义策略在当前评估标准下的表现"
                 icon={Sparkles}
               >
                 <div className="overflow-x-auto p-4 sm:p-5">
@@ -884,7 +1263,6 @@ export function ReplyEffectsPage() {
                         <TableHead>策略</TableHead>
                         <TableHead>样本</TableHead>
                         <TableHead>原始分</TableHead>
-                        <TableHead>相对分</TableHead>
                         <TableHead>置信度</TableHead>
                       </TableRow>
                     </TableHeader>
@@ -897,14 +1275,11 @@ export function ReplyEffectsPage() {
                             <TableCell>
                               {scoreWithStdText(item.raw_score, item.raw_score_std)}
                             </TableCell>
-                            <TableCell>
-                              {scoreWithStdText(item.relative_score, item.relative_score_std)}
-                            </TableCell>
                             <TableCell>{confidenceText(item.confidence)}</TableCell>
                           </TableRow>
                         ))
                       ) : (
-                        <EmptyTableRow colSpan={5}>暂无可对比的策略数据</EmptyTableRow>
+                        <EmptyTableRow colSpan={4}>暂无可对比的策略数据</EmptyTableRow>
                       )}
                     </TableBody>
                   </Table>
@@ -948,7 +1323,6 @@ export function ReplyEffectsPage() {
                       <TableHead>回应度</TableHead>
                       <TableHead>接受度</TableHead>
                       <TableHead>推动度</TableHead>
-                      <TableHead>相对分</TableHead>
                       <TableHead>观察时间</TableHead>
                       <TableHead className="w-10" />
                     </TableRow>
@@ -969,13 +1343,13 @@ export function ReplyEffectsPage() {
                             {scoreWithStdText(item.response_score, item.response_score_std)}
                           </TableCell>
                           <TableCell>
-                            {scoreWithStdText(item.reception_score, item.reception_score_std)}
+                            <div>{scoreWithStdText(item.reception_score, item.reception_score_std)}</div>
+                            <div className="text-muted-foreground mt-0.5 text-[11px]">
+                              情绪样本 {item.reception_score_count ?? 0}/{item.count}
+                            </div>
                           </TableCell>
                           <TableCell>
                             {scoreWithStdText(item.conversation_score, item.conversation_score_std)}
-                          </TableCell>
-                          <TableCell>
-                            {scoreWithStdText(item.relative_score, item.relative_score_std)}
                           </TableCell>
                           <TableCell className="text-muted-foreground whitespace-nowrap">
                             {new Date(item.first_seen).toLocaleDateString()}—
@@ -989,7 +1363,7 @@ export function ReplyEffectsPage() {
                         </TableRow>
                       ))
                     ) : (
-                      <EmptyTableRow colSpan={8}>暂无模型版本统计</EmptyTableRow>
+                      <EmptyTableRow colSpan={7}>暂无模型版本统计</EmptyTableRow>
                     )}
                   </TableBody>
                 </Table>
@@ -1019,13 +1393,19 @@ export function ReplyEffectsPage() {
                     metric="conversation_score"
                     versions={overview?.versions ?? []}
                   />
-                  <ScoreDistributionChart
-                    title="相对分分布"
-                    metric="relative_score"
-                    versions={overview?.versions ?? []}
-                  />
                 </div>
               </div>
+              <SignificanceComparison
+                options={comparisonOptions}
+                leftKey={resolvedLeftKey}
+                rightKey={resolvedRightKey}
+                loading={activeComparisonRequest?.loading ?? false}
+                result={activeComparisonRequest?.result ?? null}
+                error={activeComparisonRequest?.error ?? ''}
+                onLeftChange={setComparisonLeftKey}
+                onRightChange={setComparisonRightKey}
+                onCompare={() => void compareSelectedProjects()}
+              />
             </SectionPanel>
           </>
         ) : (

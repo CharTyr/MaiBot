@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 from typing import Any, Dict, List
-from weakref import WeakKeyDictionary
+from weakref import WeakKeyDictionary, WeakSet
 
 import asyncio
 import time
@@ -18,6 +18,7 @@ from src.maisaka.context.history import build_session_message_visible_text
 from .image_utils import extract_visual_attachments_from_sequence
 from .judge import JudgeRunner, judge_reply_effect
 from .models import (
+    EVALUATION_VERSION,
     FollowupMessageSnapshot,
     ReplyAssociation,
     ReplyEffectRecord,
@@ -32,8 +33,8 @@ from .quote_utils import extract_quote_target_ids
 from .scoring import activity_bucket, score_reply_effect
 from .storage import ReplyEffectStorage
 
-SESSION_FOLLOWUP_LIMIT = 10
-OBSERVATION_WINDOW_SECONDS = 600.0
+SESSION_FOLLOWUP_LIMIT = 15
+OBSERVATION_WINDOW_SECONDS = 1800.0
 EVALUATION_CONCURRENCY = 2
 # Provider 的 30 秒 timeout 和模型任务的 240 秒 hard_timeout 仍各自生效；
 # 此处限制单条回复效果评审的完整流程，包含一次 JSON 校验重试。
@@ -42,6 +43,7 @@ SHUTDOWN_DRAIN_SECONDS = 5.0
 
 logger = get_logger("maisaka_reply_effect")
 _EVALUATION_SEMAPHORES: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = WeakKeyDictionary()
+_ACTIVE_TRACKERS: WeakSet[Any] = WeakSet()
 
 
 def _get_evaluation_semaphore() -> asyncio.Semaphore:
@@ -102,11 +104,18 @@ class ReplyEffectTracker:
         self._timeout_tasks: Dict[str, asyncio.Task[None]] = {}
         self._evaluation_tasks: Dict[str, asyncio.Task[None]] = {}
         self._state_lock = asyncio.Lock()
+        try:
+            self._event_loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+        except RuntimeError:
+            self._event_loop = None
         self._started = False
+        _ACTIVE_TRACKERS.add(self)
 
     async def start(self) -> None:
         """恢复未完成记录，并重新建立观察计时器与评审任务。"""
 
+        if self._event_loop is None:
+            self._event_loop = asyncio.get_running_loop()
         if self._started:
             return
         self._started = True
@@ -281,6 +290,20 @@ class ReplyEffectTracker:
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
 
+    async def clear(self) -> None:
+        """取消当前观察与评审，确保清空后旧记录不会被后台任务重新写回。"""
+
+        async with self._state_lock:
+            tasks = [*self._timeout_tasks.values(), *self._evaluation_tasks.values()]
+            self._pending_records.clear()
+            self._tracked_records.clear()
+            self._timeout_tasks.clear()
+            self._evaluation_tasks.clear()
+            for task in tasks:
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
     async def finalize(self, effect_id: str, reason: str) -> None:
         task = await self._schedule_evaluation(effect_id, reason)
         if task is not None:
@@ -339,6 +362,7 @@ class ReplyEffectTracker:
                 ),
             )
             try:
+                record.evaluation_version = EVALUATION_VERSION
                 primary, secondary, strategy_confidence, associations = await _judge_with_total_timeout(
                     record,
                     candidates,
@@ -348,10 +372,8 @@ class ReplyEffectTracker:
                 record.reply.strategy_secondary = secondary
                 record.reply.strategy_confidence = strategy_confidence
                 await self._apply_associations(associations)
-                history = self._storage.load_finalized_records(exclude_effect_id=record.effect_id)
                 record.scores = score_reply_effect(
                     record,
-                    history,
                     observation_complete=reason in {"window_timeout", "session_followups_limit"},
                 )
                 record.status = ReplyEffectStatus.FINALIZED
@@ -476,6 +498,40 @@ class ReplyEffectTracker:
                 {item.user_id for item in record.followup_messages if item.message_id in associated_ids}
             ),
         }
+
+
+async def clear_active_reply_effect_trackers() -> int:
+    """清空当前进程中的全部观察状态，返回受影响的追踪器数量。"""
+
+    trackers = list(_ACTIVE_TRACKERS)
+    current_loop = asyncio.get_running_loop()
+    local_trackers = [tracker for tracker in trackers if tracker._event_loop in {None, current_loop}]
+    foreign_trackers = [
+        tracker
+        for tracker in trackers
+        if tracker._event_loop is not None
+        and tracker._event_loop is not current_loop
+        and tracker._event_loop.is_running()
+    ]
+    if local_trackers:
+        await asyncio.gather(*(tracker.clear() for tracker in local_trackers), return_exceptions=True)
+    foreign_futures = []
+    for tracker in foreign_trackers:
+        if tracker._event_loop is None:
+            continue
+        clear_coroutine = tracker.clear()
+        try:
+            foreign_futures.append(
+                asyncio.run_coroutine_threadsafe(clear_coroutine, tracker._event_loop)
+            )
+        except RuntimeError:
+            clear_coroutine.close()
+    if foreign_futures:
+        await asyncio.gather(
+            *(asyncio.wrap_future(future) for future in foreign_futures),
+            return_exceptions=True,
+        )
+    return len(trackers)
 
 
 def _count_pre_activity(context_snapshot: List[Dict[str, Any]]) -> int:
