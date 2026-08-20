@@ -243,6 +243,7 @@ grep "工具意图重试" logs/app_*.log.jsonl | tail -20
 | 2026-07-10 | 43 | prompts×5/generator_base/reply.py | 格式 take upstream；保留 seren 身份锚定/参考信息/thought 清洗/fallback。DB v34→v36，bot_config 8.14.26→8.14.28 |
 | 2026-07-24 | 103 | prompts×5 | 保留身份锚定/参考信息；并入上游 `{behavior_style}`。补回 `{identity}`（已过时，见 §1 注意） |
 | 2026-07-28 | 36 | statistic.py/utils_model.py | §6 `fetch_model_usage_duration_aggregates` 退役（上游等价）；utils_model 保留双方。`{identity}`→`{behavior_style}` 修复 |
+| 2026-08-20 | 54 | 无 | 自动合并。上游 1.2.0→1.2.1：自身消息始终标记（删除 `self_message_special_mark`）、管理命令鉴权、回复评分、群聊频率通配、MCP 读超时、配置指纹去重热重载、WebUI 启动引导/插件页。bot_config 8.14.35→8.14.37。seren 保留：§2 东雪莲 fallback、§11 事实参考/thought 清洗、§21 工具意图检测、heuristic merge、群友化 prompt、§24 身份保护。dashboard build+rsync 完成 |
 | 2026-08-11 | 21 | 无 | 自动合并。上游：WebUI 模型配置重构、适配器自动 id、推理 token/图片预览、msg_id、嵌套转发、回复效果评估器、bot_account 服务 + DB v39→v40。seren 保留：§2 东雪莲 fallback、§11 事实参考/thought 清洗、§21 工具意图检测、heuristic merge、群友化 prompt。planner chat prompt 去掉 `{identity}`（跟上游只用 `behavior_style`）；replyer 仍用 `{identity}`。dashboard build+rsync 完成 |
 | 2026-08-04 | 12 | 无 | 上游 response API + 详细统计页 + webui 优化。自动合并保留 §11 事实参考/§21 意图检测/§2 fallback/§12 前缀；上游新增 `include_chat_id` 参数 → wrapper 补参（否则 TypeError）；清理 3 个旧 stash（保留 audit） |
 

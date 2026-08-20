@@ -35,15 +35,16 @@ interface RecordItem {
   session_name: string
   status: string
   created_at: string
+  finalize_reason: string
   strategy_primary: string
   model_name: string
   evaluation_version: number
   reply_text: string
   response_score: number | null
-  reception_score: number | null
+  reception_categories: string[]
+  reception_counts: Record<string, number>
   conversation_score: number | null
-  raw_score: number | null
-  confidence: number
+  confidence: number | null
   evaluation_error: string
 }
 
@@ -122,10 +123,10 @@ interface EffectDetail {
   }
   scores?: {
     response_score: number
-    reception_score: number | null
+    reception_categories: string[]
+    reception_counts: Record<string, number>
     conversation_score: number
-    raw_score: number
-    confidence: number
+    confidence: number | null
     response_evidence_confidence: number
     reception_evidence_confidence: number
     conversation_evidence_confidence: number
@@ -156,6 +157,7 @@ const STATUS_NAMES: Record<string, string> = {
   pending: '等待结算',
   evaluating: '正在评估',
   finalized: '已完成',
+  incomplete: '不完整',
   evaluation_failed: '评估失败',
 }
 
@@ -184,11 +186,24 @@ const CONTRIBUTION_NAMES: Record<string, string> = {
   wrong_push: '错误推动',
 }
 
+const RECEPTION_NAMES: Record<string, string> = {
+  appreciation: '正向认可',
+  playful: '轻松互动',
+  neutral: '中性回应',
+  confusion: '困惑',
+  factual_correction: '事实纠正',
+  rejection: '拒绝/反对',
+  bot_attack: '攻击 Bot',
+}
+
+function receptionText(categories: string[] | undefined) {
+  if (!categories?.length) return '无情绪证据'
+  return categories.map((category) => RECEPTION_NAMES[category] ?? category).join('、')
+}
+
 const SORT_OPTIONS = [
   ['created_at', '评估时间'],
-  ['raw_score', '原始总分'],
   ['response_score', '回应度'],
-  ['reception_score', '接受度'],
   ['conversation_score', '推动度'],
   ['confidence', '置信度'],
 ] as const
@@ -199,6 +214,57 @@ function scoreText(value: number | null | undefined) {
 
 function confidenceText(value: number | null | undefined) {
   return value == null ? '—' : `${Math.round(value * 100)}%`
+}
+
+function ConfidenceIndicator({ value, status }: { value: number | null; status: string }) {
+  if (value == null) {
+    const emptyLabel =
+      status === 'incomplete'
+        ? '不完整'
+        : status === 'evaluation_failed'
+          ? '评估失败'
+          : status === 'pending'
+            ? '等待结算'
+            : status === 'evaluating'
+              ? '正在评估'
+              : '已完成 / 无信息'
+    return (
+      <div className="mt-2">
+        <div className="text-muted-foreground flex items-center justify-between text-[11px]">
+          <span>置信度</span>
+          <span>{emptyLabel}</span>
+        </div>
+        <div className="bg-muted mt-1 h-1.5 overflow-hidden rounded-full" />
+      </div>
+    )
+  }
+
+  const normalizedValue = Math.max(0, Math.min(1, value))
+  const percentage = Math.round(normalizedValue * 100)
+  const color = `hsl(${Math.round(normalizedValue * 120)} 72% 42%)`
+  return (
+    <div className="mt-2">
+      <div className="text-muted-foreground flex items-center justify-between text-[11px]">
+        <span>置信度</span>
+        <span className="font-medium tabular-nums" style={{ color }}>
+          {percentage}%
+        </span>
+      </div>
+      <div
+        className="bg-muted mt-1 h-1.5 overflow-hidden rounded-full"
+        role="progressbar"
+        aria-label={`置信度 ${percentage}%`}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={percentage}
+      >
+        <div
+          className="h-full rounded-full transition-[width,background-color] duration-300"
+          style={{ width: `${percentage}%`, backgroundColor: color }}
+        />
+      </div>
+    </div>
+  )
 }
 
 function strategyName(value: string | undefined) {
@@ -356,6 +422,8 @@ function StatusBadge({ status }: { status: string }) {
           'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300',
         status === 'pending' &&
           'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300',
+        status === 'incomplete' &&
+          'border-orange-500/30 bg-orange-500/10 text-orange-700 dark:text-orange-300',
         status === 'evaluating' && 'border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300',
         status === 'evaluation_failed' && 'border-destructive/30 bg-destructive/10 text-destructive'
       )}
@@ -420,6 +488,7 @@ function EvaluationDetail({ detail }: { detail: EffectDetail }) {
     return messages
   }, [contextMessages, detail.created_at, detail.effect_id, detail.followup_messages, detail.reply])
   const scores = detail.scores
+  const incomplete = detail.status === 'incomplete'
 
   return (
     <div className="space-y-5">
@@ -457,25 +526,45 @@ function EvaluationDetail({ detail }: { detail: EffectDetail }) {
           <CircleGauge className="text-primary h-4 w-4" />
           <h3 className="text-sm font-semibold">评分结果</h3>
         </div>
-        <div className="grid grid-cols-2 gap-3 xl:grid-cols-5">
+        <div className="grid grid-cols-2 gap-3 xl:grid-cols-4">
           <DetailScore label="回应度" value={scores?.response_score} />
-          <DetailScore label="情感接受度" value={scores?.reception_score} />
+          <div className="bg-card rounded-lg border p-3">
+            <div className="text-muted-foreground text-xs">反馈倾向</div>
+            <div className="mt-1 text-lg font-bold">
+              {scores == null ? '—' : receptionText(scores.reception_categories)}
+            </div>
+          </div>
           <DetailScore label="聊天推动度" value={scores?.conversation_score} />
-          <DetailScore label="原始总分" value={scores?.raw_score} />
           <div className="bg-card rounded-lg border p-3">
             <div className="text-muted-foreground text-xs">综合置信度</div>
             <div className="mt-1 text-xl font-bold tabular-nums">
-              {confidenceText(scores?.confidence)}
+              {scores == null
+                ? incomplete
+                  ? '不完整'
+                  : detail.status === 'evaluation_failed'
+                    ? '评估失败'
+                    : '—'
+                : scores.confidence == null
+                  ? '已完成 / 无信息'
+                  : confidenceText(scores.confidence)}
             </div>
           </div>
         </div>
-        {scores && (
+        {incomplete && (
+          <div className="text-muted-foreground mt-3 text-xs">观察窗口不完整，未进行评分。</div>
+        )}
+        {!incomplete && scores && scores.confidence == null && (
+          <div className="text-muted-foreground mt-3 text-xs">
+            已完成观察，未发现与本次回复相关的后续信息。
+          </div>
+        )}
+        {scores && scores.confidence != null && (
           <div className="text-muted-foreground mt-3 flex flex-wrap gap-x-5 gap-y-1 text-xs">
             <span>回应证据 {confidenceText(scores.response_evidence_confidence)}</span>
             <span>
-              {scores.reception_score == null
-                ? '接受度：无针对 Bot 的情绪证据'
-                : `接受证据 ${confidenceText(scores.reception_evidence_confidence)}`}
+              {scores.reception_categories.length === 0
+                ? '反馈倾向：无针对 Bot 的情绪证据'
+                : `情绪分类证据 ${confidenceText(scores.reception_evidence_confidence)}`}
             </span>
             <span>推动证据 {confidenceText(scores.conversation_evidence_confidence)}</span>
             {detail.confidence_note && <span>{detail.confidence_note}</span>}
@@ -827,20 +916,18 @@ export function ReplyEffectsBrowser({
                     <div className="text-muted-foreground mt-1 truncate text-xs">
                       {item.session_name} · {strategyName(item.strategy_primary)}
                     </div>
-                    <div className="mt-2 grid grid-cols-4 gap-1 text-center text-[11px] tabular-nums">
-                      <span className="bg-muted/45 rounded px-1 py-1">
-                        总 {scoreText(item.raw_score)}
-                      </span>
+                    <div className="mt-2 grid grid-cols-3 gap-1 text-center text-[11px] tabular-nums">
                       <span className="bg-muted/45 rounded px-1 py-1">
                         回 {scoreText(item.response_score)}
                       </span>
                       <span className="bg-muted/45 rounded px-1 py-1">
-                        接 {scoreText(item.reception_score)}
+                        情 {receptionText(item.reception_categories)}
                       </span>
                       <span className="bg-muted/45 rounded px-1 py-1">
                         推 {scoreText(item.conversation_score)}
                       </span>
                     </div>
+                    <ConfidenceIndicator value={item.confidence} status={item.status} />
                   </button>
                 ))}
               </div>

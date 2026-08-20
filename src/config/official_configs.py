@@ -1,4 +1,4 @@
-from typing import Final, List, Literal, Optional
+from typing import Dict, Final, List, Literal, Optional
 
 import re
 
@@ -895,20 +895,6 @@ class ChatConfig(ConfigBase):
         },
     )
     """最多保留多少条聊天回想；设为 0 表示不保留。"""
-
-    self_message_special_mark: bool = Field(
-        default=True,
-        json_schema_extra={
-            "label": {
-                "zh_CN": "自身消息特殊标注",
-                "en_US": "Special mark for self messages",
-                "ja_JP": "自分のメッセージ特別マーク",
-            },
-            "x-widget": "switch",
-            "x-row": "self-message-mark",
-        },
-    )
-    """加强标记麦麦自己的消息，减少把自己当成别人的情况。"""
 
     reply_timing: ChatReplyTimingConfig = Field(default_factory=ChatReplyTimingConfig)
     """什么时候回复、回复频率与等待退避配置。"""
@@ -5772,6 +5758,16 @@ class MCPConfig(ConfigBase):
         return super().model_post_init(context)
 
 
+class CommandPermissionConfig(ConfigBase):
+    """单个命令的额外放行规则。"""
+
+    allow_users: list[str] = Field(default_factory=list)
+    """允许执行命令的用户，格式如 qq:123456789。"""
+
+    allow_chats: list[str] = Field(default_factory=list)
+    """允许执行命令的真实聊天流 ID。"""
+
+
 class PluginConfig(ConfigBase):
     """插件管理配置类"""
 
@@ -5792,6 +5788,12 @@ class PluginConfig(ConfigBase):
         },
     )
     """允许用聊天命令管理插件的用户，格式如 qq:123456789。"""
+
+    command_permissions: Dict[str, CommandPermissionConfig] = Field(
+        default_factory=dict,
+        json_schema_extra={"hidden": True},
+    )
+    """受保护命令按用户和真实聊天流配置的额外放行规则。"""
 
 
 class PluginRuntimeRenderConfig(ConfigBase):
