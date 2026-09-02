@@ -225,18 +225,21 @@ class MaisakaExpressionSelector:
             return ""
         return "表达选择意图：\n" + "\n".join(lines)
 
-    @staticmethod
+    @classmethod
     def _build_expression_query_text(
+        cls,
         reply_reason: str,
         reply_tool_args: Optional[dict[str, Any]],
         *,
         use_expression_intent: bool,
+        reply_message: Optional[SessionMessage] = None,
+        chat_history: Optional[List[LLMContextMessage]] = None,
     ) -> str:
         """构建表达检索与精排共用的匹配依据文本。"""
 
         query_parts: List[str] = []
         expression_intent_block = (
-            MaisakaExpressionSelector._format_expression_intent(reply_tool_args)
+            cls._format_expression_intent(reply_tool_args)
             if use_expression_intent
             else ""
         )
@@ -255,6 +258,21 @@ class MaisakaExpressionSelector:
             if normalized_reply_reason:
                 query_parts.append(f"Planner 推理：\n{normalized_reply_reason}")
 
+        if query_parts:
+            return "\n\n".join(query_parts)
+
+        # Isolated replyers must derive expression style from the actual exchange,
+        # never from planner-authored strategy or a random candidate fallback.
+        target_text = str(getattr(reply_message, "processed_plain_text", "") or "").strip()
+        if target_text:
+            query_parts.append(f"本次回复目标：\n{target_text}")
+        history_lines = [
+            cls._normalize_history_line(message)
+            for message in (chat_history or [])[-4:]
+            if str(getattr(message, "processed_plain_text", "") or "").strip()
+        ]
+        if history_lines:
+            query_parts.append("最近真实聊天：\n" + "\n".join(history_lines))
         return "\n\n".join(query_parts)
 
     @staticmethod
@@ -488,6 +506,8 @@ class MaisakaExpressionSelector:
         session_id: str,
         reply_reason: str,
         reply_tool_args: Optional[dict[str, Any]],
+        reply_message: Optional[SessionMessage],
+        chat_history: List[LLMContextMessage],
         all_candidates: List[dict[str, Any]],
     ) -> List[dict[str, Any]]:
         """按配置构建本次回复的表达候选池。"""
@@ -497,6 +517,8 @@ class MaisakaExpressionSelector:
                 reply_reason,
                 reply_tool_args,
                 use_expression_intent=self._use_expression_intent(),
+                reply_message=reply_message,
+                chat_history=chat_history,
             )
             try:
                 vector_candidates = await expression_vector_index.select_candidates(
@@ -597,6 +619,8 @@ class MaisakaExpressionSelector:
             session_id=session_id,
             reply_reason=reply_reason,
             reply_tool_args=reply_tool_args,
+            reply_message=reply_message,
+            chat_history=chat_history,
             all_candidates=all_candidates,
         )
         if not candidates:

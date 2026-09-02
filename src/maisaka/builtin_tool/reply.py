@@ -366,6 +366,11 @@ async def handle_tool(
     else:
         latest_thought = ""
         reference_info = _extract_factual_tool_results(tool_ctx.runtime._chat_history)
+        # In isolation mode, planner-authored text may not influence the replyer.
+        # The host-derived factual tool results above are the sole planner→replyer
+        # information channel; extension action flags (e.g. voice_reply) remain.
+        for argument_name in ("reply_reference", "reply_style", "expression_intent"):
+            reply_tool_args.pop(argument_name, None)
     reference_info = merge_heuristic_memory_reference_for_replyer(
         session_id=str(tool_ctx.runtime.session_id or ""),
         reference_info=reference_info,

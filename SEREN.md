@@ -98,9 +98,9 @@ rsync -a --delete dist/ ../.venv/lib/python3.13/site-packages/maibot_dashboard/d
 
 **文件**：`src/config/official_configs.py`（`enable_planner_reasoning_to_replyer`，默认 False）、`src/maisaka/builtin_tool/reply.py`、`src/chat/replyer/maisaka_generator_base.py`（`reference_info` 参数）、`src/maisaka/memory/heuristic_injector.py`（`merge_reference_for_replyer`）
 
-**内容**：开关关闭时 `reply_reason` 清空不传 planner 推理给 replyer，改为从历史中自动提取事实性工具结果（`_FACTUAL_TOOL_NAMES` 白名单 + `_extract_factual_tool_results()`）+ 启发式记忆参考。seren 本地追加 `x_search` 到白名单（§28）。
+**内容**：开关关闭时 `reply_reason` 清空不传 planner 推理给 replyer，改为从历史中自动提取事实性工具结果（`_FACTUAL_TOOL_NAMES` 白名单 + `_extract_factual_tool_results()`）+ 启发式记忆参考。seren 本地追加 `x_search` 到白名单（§28）。隔离模式还必须剥离 Planner 写入的 `reply_reference`、`reply_style`、`expression_intent`；只保留宿主生成的事实参考和扩展 action flags（如 `voice_reply`）。表达检索的独立回退见 §30。
 
-**冲突原则**：功能增强，上游不采纳则保留。配置项和 reply.py 改动一起维护。
+**冲突原则**：功能增强，上游不采纳则保留。配置项、`reply.py` 与表达选择器改动必须一起维护。
 
 ### §12 Replyer 后处理修复
 
@@ -128,7 +128,7 @@ rsync -a --delete dist/ ../.venv/lib/python3.13/site-packages/maibot_dashboard/d
 
 **Prompt/人格**：§1 列出的 prompt 文件 + `generator_base.py` fallback（§2）
 
-**功能增强**：`official_configs.py`（§11）、`reply.py`（§11+§16+§28）、`heuristic_injector.py`（§11）、`planner_messages.py`（`(@了你)`/`(提及了你)` 前缀）、`heartflow_message_processor.py`（`is_mentioned_bot_in_message` 赋值）、`history.py`（§19）
+**功能增强**：`official_configs.py`（§11）、`reply.py`（§11+§16+§28+§30）、`maisaka_expression_selector.py`（§30）、`heuristic_injector.py`（§11）、`planner_messages.py`（`(@了你)`/`(提及了你)` 前缀）、`heartflow_message_processor.py`（`is_mentioned_bot_in_message` 赋值）、`history.py`（§19）
 
 **A_Memorix 适配**：`embedding/api_adapter.py`（`disable_dimension_control` 跳过维度注入）
 
@@ -140,7 +140,7 @@ rsync -a --delete dist/ ../.venv/lib/python3.13/site-packages/maibot_dashboard/d
 
 **数据库**：`database.py`（§25 `busy_timeout=30000`）
 
-**测试**：`test_maisaka_monitor_protocol.py`、`test_maisaka_tool_call_reconcile.py`、`test_component_query_tool_context.py`、`test_database_pragmas.py`
+**测试**：`test_maisaka_monitor_protocol.py`、`test_maisaka_tool_call_reconcile.py`、`test_component_query_tool_context.py`、`test_database_pragmas.py`、`pytests/maisaka/test_reply_tool_fact_only_isolation.py`（§30）
 
 ### §16 Replyer Thought 标签清洗
 
@@ -278,6 +278,18 @@ grep "工具意图重试" logs/app_*.log.jsonl | tail -20
 **config**：`data/plugins/chartyr.ironclaw-bridge/config.toml`（SSH 连接信息、超时、并发上限、轮询间隔）。
 
 **冲突原则**：纯插件，无 src/ 改动，merge 时无冲突。manifest capabilities 声明 `maisaka.proactive.trigger`、`maisaka.context.append`、`message.get_recent`、`send.text`、`config.get`。
+
+### §30 Replyer 与 Planner 指令隔离
+
+**文件**：`src/maisaka/builtin_tool/reply.py`、`src/chat/replyer/maisaka_expression_selector.py`、`pytests/maisaka/test_reply_tool_fact_only_isolation.py`
+
+**内容**：当 `enable_planner_reasoning_to_replyer=false`（默认）时，Replyer 不得接收 Planner 产出的自由文本或表达导演参数：`reply_reason` 清空，`reply_reference`、`reply_style`、`expression_intent` 从 `reply_tool_args` 删除。Planner→Replyer 的唯一信息通道是 Host 从已执行历史抽取的事实性工具结果，以及 `merge_heuristic_memory_reference_for_replyer()` 产生的记忆参考；`voice_reply` 等非语义 action flag 保留。
+
+**表达选择**：清掉 Planner 输入后仍不能随机抽表达。`MaisakaExpressionSelector` 在没有表达意图、回复参考或 Planner 推理时，以被回复目标消息为主、最近四条真实聊天为辅构造向量检索/精排 query。严禁把 Planner 文本作为该回退的替代来源。
+
+**验证**：`cd /root/seren/rdev-Maibot && .venv/bin/python -m pytest pytests/maisaka -q`；2026-09-02，48 passed。定向测试同时覆盖：仅 Host 事实可进入 Replyer；无 Planner 引导时表达 query 必须含目标消息与真实聊天。
+
+**冲突原则**：若上游重构 `reply.py` 或 `MaisakaExpressionSelector`，保留上述单向信息边界与真实聊天回退；不得仅为保留表达选择而重新传入 Planner 指令。该规则是 seren 本地行为定制，除非上游采纳等价隔离策略，否则不可删。
 
 ---
 
