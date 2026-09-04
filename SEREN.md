@@ -292,6 +292,16 @@ grep "工具意图重试" logs/app_*.log.jsonl | tail -20
 
 **冲突原则**：若上游重构 `reply.py` 或 `MaisakaExpressionSelector`，保留上述单向信息边界与真实聊天回退；不得仅为保留表达选择而重新传入 Planner 指令。该规则是 seren 本地行为定制，除非上游采纳等价隔离策略，否则不可删。
 
+### §31 Plugin Runner stdout 可观测性
+
+**文件**：`src/plugin_runtime/host/supervisor.py`、`pytests/plugin_runtime/test_runtime_group_logging.py`
+
+**内容**：Runner 自身 logging 走 stdout；上游 Supervisor 曾将 stdout 指向 `DEVNULL`，所以子进程启动失败只在 Host 留下 `exit 1`，真实异常完全消失。SEREN 改为 `PIPE` 并持续排空、以 `[runner-stdout]` 转发至对应 Host 日志；关闭/重启时与 stderr drain task 一起取消回收，避免管道阻塞或悬挂任务。
+
+**验证**：`cd /root/seren/rdev-Maibot && .venv/bin/python3 -m pytest pytests/plugin_runtime/test_runtime_group_logging.py -q`；2026-09-04 为 `4 passed`。全组 `pytests/plugin_runtime` 中 54 项通过；3 个 `test_plugin_type_filter` 夹具仍写 `max_version=1.1.99`，与当前 Host `1.2.4` 不兼容，属于既有测试基线问题。
+
+**冲突原则**：适合 upstream PR。上游若已捕获并记录 Runner stdout，则退役此局部补丁；不能重新将 stdout 丢弃。
+
 ---
 
 ### 历史退役清单

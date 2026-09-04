@@ -182,6 +182,7 @@ class PluginRunnerSupervisor:
         self._runner_ready_events: asyncio.Event = asyncio.Event()
         self._runner_ready_payloads: RunnerReadyPayload = RunnerReadyPayload()
         self._health_task: Optional[asyncio.Task[None]] = None
+        self._stdout_drain_task: Optional[asyncio.Task[None]] = None
         self._stderr_drain_task: Optional[asyncio.Task[None]] = None
         self._restart_count: int = 0
         self._running: bool = False
@@ -1805,9 +1806,15 @@ class PluginRunnerSupervisor:
             "-m",
             "src.plugin_runtime.runner.runner_main",
             env=env,
-            stdout=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
+
+        if self._runner_process.stdout is not None:
+            self._stdout_drain_task = asyncio.create_task(
+                self._drain_runner_stdout(self._runner_process.stdout),
+                name="PluginRunnerSupervisor.stdout",
+            )
 
         if self._runner_process.stderr is not None:
             self._stderr_drain_task = asyncio.create_task(
@@ -1816,6 +1823,20 @@ class PluginRunnerSupervisor:
             )
 
         self._logger.debug(f"Runner 已拉起，pid={self._runner_process.pid}")
+
+    async def _drain_runner_stdout(self, stream: asyncio.StreamReader) -> None:
+        """持续排空并转发 Runner 的 stdout，保留启动失败原因。"""
+        try:
+            while True:
+                line = await stream.readline()
+                if not line:
+                    return
+                if message := line.decode("utf-8", errors="replace").rstrip():
+                    self._logger.warning(f"[runner-stdout] {message}")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._logger.warning(f"排空 Runner stdout 失败: {exc}")
 
     async def _drain_runner_stderr(self, stream: asyncio.StreamReader) -> None:
         """持续排空 Runner 的 stderr。
@@ -1902,11 +1923,14 @@ class PluginRunnerSupervisor:
 
         self._runner_process = None
 
-        if self._stderr_drain_task is not None:
-            self._stderr_drain_task.cancel()
+        for task_attr in ("_stdout_drain_task", "_stderr_drain_task"):
+            drain_task = getattr(self, task_attr)
+            if drain_task is None:
+                continue
+            drain_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
-                await self._stderr_drain_task
-            self._stderr_drain_task = None
+                await drain_task
+            setattr(self, task_attr, None)
 
         for plugin_id in list(self._message_gateway_states.keys()):
             await self._unregister_all_message_gateway_drivers_for_plugin(plugin_id)

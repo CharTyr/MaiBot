@@ -47,6 +47,25 @@ def test_runner_log_bridge_groups_runtime_logs_and_preserves_plugin_logs(caplog)
     ]
 
 
+def test_runner_stdout_is_forwarded_to_host_log(caplog) -> None:
+    """Runner stdout must not disappear before a failed startup can be diagnosed."""
+
+    async def forward_stdout() -> None:
+        supervisor = object.__new__(PluginRunnerSupervisor)
+        supervisor._logger = logging.getLogger("plugin_runtime.group.extension")
+        stream = asyncio.StreamReader()
+        stream.feed_data(b"fatal plugin bootstrap error\n")
+        stream.feed_eof()
+        await supervisor._drain_runner_stdout(stream)
+
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(forward_stdout())
+
+    assert ("plugin_runtime.group.extension", "[runner-stdout] fatal plugin bootstrap error") in [
+        (record.name, record.getMessage()) for record in caplog.records
+    ]
+
+
 def test_startup_summary_plugin_list_is_compact() -> None:
     assert PluginRunnerSupervisor._summarize_plugin_ids([]) == "0"
     assert PluginRunnerSupervisor._summarize_plugin_ids(["plugin.one", "plugin.two"]) == (
