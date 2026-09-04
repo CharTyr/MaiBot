@@ -236,6 +236,7 @@ grep "工具意图重试" logs/app_*.log.jsonl | tail -20
 
 | 日期 | commits | 冲突 | 关键决策 |
 |------|---------|------|---------|
+| 2026-09-04 | 99 | .gitignore/pyproject.toml/maisaka_expression_selector.py/uv.lock | .gitignore 与依赖锁跟上游稳定版（Dashboard 1.7.3）；表达选择器采用上游仅存的 `vector_intent`，但保留 §30 真实目标消息 + 最近四条聊天回退；补齐上游工具批测试漏传 `anchor_message`。pytests/maisaka 60 passed，表达选择器 2 passed，Dashboard build+rsync 的 179 个产物已验收 |
 | 2026-06-21 | 133 | prompts×5 | §9/§10 退役（bot 自身消息标记全跟上游）；`is_self_message` XML 属性替代 `role="bot_self"` |
 | 2026-06-28 | 85 | reasoning_engine/official_configs/reply.py/context.py | take upstream 主架构；嵌回 `enable_planner_reasoning_to_replyer`、`reference_info`、thought 清洗、身份提醒 |
 | 2026-06-30 | 13 | 无 | uv.lock stash 未 pop |
@@ -285,9 +286,9 @@ grep "工具意图重试" logs/app_*.log.jsonl | tail -20
 
 **内容**：当 `enable_planner_reasoning_to_replyer=false`（默认）时，Replyer 不得接收 Planner 产出的自由文本或表达导演参数：`reply_reason` 清空，`reply_reference`、`reply_style`、`expression_intent` 从 `reply_tool_args` 删除。Planner→Replyer 的唯一信息通道是 Host 从已执行历史抽取的事实性工具结果，以及 `merge_heuristic_memory_reference_for_replyer()` 产生的记忆参考；`voice_reply` 等非语义 action flag 保留。
 
-**表达选择**：清掉 Planner 输入后仍不能随机抽表达。`MaisakaExpressionSelector` 在没有表达意图、回复参考或 Planner 推理时，以被回复目标消息为主、最近四条真实聊天为辅构造向量检索/精排 query。严禁把 Planner 文本作为该回退的替代来源。
+**表达选择**：上游于 2026-09-04 移除了旧 `vector` 模式，当前只使用 `vector_intent`。清掉 Planner 输入后仍不能随机抽表达；`MaisakaExpressionSelector` 在没有表达意图、回复参考或 Planner 推理时，以被回复目标消息为主、最近四条真实聊天为辅构造向量检索/精排 query。严禁把 Planner 文本作为该回退的替代来源。
 
-**验证**：`cd /root/seren/rdev-Maibot && .venv/bin/python -m pytest pytests/maisaka -q`；2026-09-02，48 passed。定向测试同时覆盖：仅 Host 事实可进入 Replyer；无 Planner 引导时表达 query 必须含目标消息与真实聊天。
+**验证**：`cd /root/seren/rdev-Maibot && .venv/bin/python -m pytest pytests/maisaka -q`；2026-09-04，60 passed。定向测试同时覆盖：仅 Host 事实可进入 Replyer；无 Planner 引导时表达 query 必须含目标消息与真实聊天。
 
 **冲突原则**：若上游重构 `reply.py` 或 `MaisakaExpressionSelector`，保留上述单向信息边界与真实聊天回退；不得仅为保留表达选择而重新传入 Planner 指令。该规则是 seren 本地行为定制，除非上游采纳等价隔离策略，否则不可删。
 

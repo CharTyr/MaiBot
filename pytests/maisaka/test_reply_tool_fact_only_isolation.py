@@ -102,7 +102,6 @@ def test_expression_query_uses_real_chat_when_planner_guidance_is_absent():
     query = MaisakaExpressionSelector._build_expression_query_text(
         reply_reason="",
         reply_tool_args={},
-        use_expression_intent=True,
         reply_message=target,
         chat_history=history,
     )

@@ -504,8 +504,12 @@ function ModelConfigPageContent() {
   }
 
   // 打开模型编辑对话框：重置高级设置可见性后委托核心 hook
-  const openEditDialog = (model: ModelInfo | null, index: number | null) => {
-    mc.openEditDialog(model, index, () => setAdvancedModelSettingsVisible(false))
+  const openEditDialog = (
+    model: ModelInfo | null,
+    index: number | null,
+    preferredProvider?: string
+  ) => {
+    mc.openEditDialog(model, index, () => setAdvancedModelSettingsVisible(false), preferredProvider)
   }
 
   const openProviderDialog = (provider: APIProvider | null, index: number | null) => {
@@ -752,7 +756,7 @@ function ModelConfigPageContent() {
                 className="flex min-h-0 min-w-0 flex-col gap-4 lg:col-span-3 lg:h-full lg:overflow-hidden"
                 data-tour="models-tab-trigger"
               >
-          {/* 搜索框 */}
+          {/* 搜索与模型操作 */}
           <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex w-full min-w-0 flex-col gap-2 sm:flex-1 sm:flex-row sm:items-center">
               <div className="relative w-full sm:max-w-sm">
@@ -764,6 +768,16 @@ function ModelConfigPageContent() {
                   className="pl-9"
                 />
               </div>
+              <Button
+                onClick={() => openEditDialog(null, null, modelProviderFilter || undefined)}
+                size="sm"
+                variant="outline"
+                className="w-full shrink-0 sm:w-auto"
+                data-tour="add-model-button"
+              >
+                <Plus className="mr-2 h-4 w-4" strokeWidth={2} fill="none" />
+                <span className="text-sm">添加模型</span>
+              </Button>
               {searchQuery && (
                 <p className="text-sm text-muted-foreground whitespace-nowrap">
                   找到 {filteredModels.length} 个结果
@@ -799,10 +813,6 @@ function ModelConfigPageContent() {
                   <span className="text-sm">批量删除 ({selectedModels.size})</span>
                 </Button>
               )}
-              <Button onClick={() => openEditDialog(null, null)} size="sm" variant="outline" className="w-full sm:w-auto" data-tour="add-model-button">
-                <Plus className="mr-2 h-4 w-4" strokeWidth={2} fill="none" />
-                <span className="text-sm">添加模型</span>
-              </Button>
             </div>
           </div>
 
@@ -1196,8 +1206,8 @@ function ModelConfigPageContent() {
 
                 {selectedModelTestResult.error && (
                   <div>
-                    <h4 className="mb-2 text-sm font-semibold">错误信息</h4>
-                    <pre className="bg-muted max-h-40 overflow-auto rounded-md p-3 text-xs whitespace-pre-wrap">
+                    <h4 className="mb-2 text-sm font-semibold">完整错误信息</h4>
+                    <pre className="bg-muted overflow-auto rounded-md p-3 text-xs break-all whitespace-pre-wrap">
                       {selectedModelTestResult.error}
                     </pre>
                   </div>
@@ -1756,6 +1766,25 @@ function ModelConfigPageContent() {
                     }
                   />
                 </div>
+                <div className="flex items-center justify-between gap-4">
+                  <div className="space-y-1">
+                    <Label htmlFor="send_temperature" className="cursor-pointer">
+                      发送 temperature 参数
+                    </Label>
+                    <p className="text-xs text-muted-foreground">
+                      关闭后不发送由 MaiBot 管理的模型温度和任务温度
+                    </p>
+                  </div>
+                  <Switch
+                    id="send_temperature"
+                    checked={editingModel?.send_temperature ?? true}
+                    onCheckedChange={(checked) =>
+                      setEditingModel((prev) =>
+                        prev ? { ...prev, send_temperature: checked } : null
+                      )
+                    }
+                  />
+                </div>
               </div>
             )}
 
@@ -1784,12 +1813,15 @@ function ModelConfigPageContent() {
                     />
                   </div>
                   <p className="text-xs text-muted-foreground">
-                    启用后将覆盖「为模型分配功能」中的任务温度配置
+                    {editingModel?.send_temperature === false
+                      ? '已在高级设置中关闭 temperature 参数发送'
+                      : '启用后将覆盖「为模型分配功能」中的任务温度配置'}
                   </p>
                 </div>
                 <Switch
                   id="enable_model_temperature"
                   checked={editingModel?.temperature != null}
+                  disabled={editingModel?.send_temperature === false}
                   onCheckedChange={(checked) => {
                     if (checked) {
                       setEditingModel((prev) => prev ? { ...prev, temperature: 0.7 } : null)
@@ -1800,7 +1832,7 @@ function ModelConfigPageContent() {
                 />
               </div>
               
-              {editingModel?.temperature != null && (
+              {editingModel?.temperature != null && editingModel.send_temperature !== false && (
                 <div className="space-y-3 pt-2 border-t">
                   <div className="flex items-center justify-between gap-3">
                     <Label className="text-sm">温度值</Label>

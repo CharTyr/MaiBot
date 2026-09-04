@@ -14,6 +14,7 @@ export interface ModelInfo {
   cache?: boolean
   cache_price_in?: number | null
   temperature?: number | null // 模型级别温度，覆盖任务配置中的温度
+  send_temperature?: boolean // 是否发送由 MaiBot 管理的 temperature 参数
   max_tokens?: number | null // 模型级别最大token数，覆盖任务配置中的max_tokens
   visual?: boolean
   force_stream_mode?: boolean
@@ -28,6 +29,7 @@ export interface ProviderConfig {
   base_url: string
   api_key: string
   client_type: string
+  default_headers?: Record<string, string>
   max_retry?: number
   timeout?: number
   retry_interval?: number
@@ -41,6 +43,7 @@ export interface TaskConfig {
   temperature?: number
   max_tokens?: number
   slow_threshold?: number
+  hard_timeout?: number
   selection_strategy?: string
 }
 

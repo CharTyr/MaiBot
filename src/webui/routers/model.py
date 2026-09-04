@@ -6,10 +6,11 @@
 
 from typing import Any, Dict, List, Optional, Set
 
-from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
 import os
 import time
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
 
 import httpx
 import tomlkit
@@ -17,11 +18,13 @@ import tomlkit
 from src.common.logger import get_logger
 from src.config.config import CONFIG_DIR
 from src.config.model_configs import APIProvider, TaskConfig
+from src.llm_models.exceptions import RespNotOkException
 from src.llm_models.model_client import ensure_client_type_loaded
 from src.llm_models.model_client.base_client import client_registry
 from src.llm_models.openai_compat import build_openai_compatible_client_config, normalize_openai_base_url
 from src.llm_models.payload_content.context_item import ContextItem, ContextItemBuilder
 from src.llm_models.payload_content.tool_option import ToolCall
+from src.llm_models.request_snapshot import format_request_snapshot_log_info
 from src.llm_models.utils_model import LLMOrchestrator, LLMResponseResult
 from src.webui.dependencies import require_auth
 from src.webui.utils.network_security import validate_public_url
@@ -49,19 +52,10 @@ MODEL_FETCHER_CONFIG = {
 }
 
 MODEL_TEST_IMAGE_BASE64 = (
-    "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAB"
-    "lklEQVR4nA3L0QBAIQxA0RCGEMIQhjCEEIYwhBBC2McFCCGE"
-    "EEJ47/yf1hrS6A1tWMMboxGNbMzGalRjN07jNl6jNUGELqhg"
-    "ggtDCCGFKSyhhC0c4QpP/tCRTu9oxzreGZ3oZGd2Vqc6u3M6"
-    "t/P6HxRRuqKKKa4MJZRUprKUUrZylKs8/YMhRjfUMMONYYSR"
-    "xjSWUcY2jnGNZ39wxOmOOua4M5xw0pnOcsrZznGu8/wPAxn0"
-    "gQ5s4IMxiEEO5mANarAHZ3AHb/whkKAHGljgwQgiyGAGK6hg"
-    "Bye4wYs/JJL0RBNLPBlJJJnMZCWV7OQkN3n5h4lM+kQnNvHJ"
-    "mMQkJ3OyJjXZkzO5kzf/sJBFX+jCFr4Yi1jkYi7WohZ7cRZ3"
-    "8dYfCil6oYUVXowiiixmsYoqdnGKW7z6w0Y2faMb2/hmbGKT"
-    "m7lZm9rszdnczdt/OMihH/RgBz+MQxzyMA/rUId9OId7eOcP"
-    "F7n0i17s4pdxiUte5mVd6rIv53Iv7/7hIY/+0Ic9/DEe8cj"
-    "HfKxHPfbjPO7jPT74o6QQdaP0PQAAAABJRU5ErkJggg=="
+    "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAAAXNSR0IArs4c6QAAAARn"
+    "QU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAABBSURBVFhH7c6hDQAgDEXB"
+    "DstKjMkM4GsQBIq4Js9U/Fy0PmZlkR+vAwAA2AJOL+/lAAAAAAAAAP4H3A4AAKAcsAB+"
+    "y6u1cyDAxAAAAABJRU5ErkJggg=="
 )
 MODEL_TEST_TOOL_NAME = "maibot_model_test_report"
 
@@ -180,7 +174,7 @@ async def test_model_capability(request: ModelTestRequest):
             model_name=model_name,
             visual_tested=visual_enabled,
             latency_ms=latency_ms,
-            error=str(e),
+            error=_format_model_test_error(e),
         )
 
 
@@ -441,8 +435,34 @@ async def _test_embedding_model(model_name: str) -> ModelTestResponse:
             visual_tested=False,
             tool_call_ok=False,
             latency_ms=latency_ms,
-            error=str(e),
+            error=_format_model_test_error(e),
         )
+
+
+def _format_model_test_error(error: Exception) -> str:
+    """格式化模型测试的完整诊断信息。
+
+    常规 LLM 调用为了面向用户展示，会将 HTTP 错误映射为“参数不正确”等摘要。
+    模型测试用于排查配置，因此需要同时保留 HTTP 状态、上游响应、
+    底层异常与已脱敏的请求快照信息。
+    """
+    lines = [f"错误类型: {type(error).__name__}", f"错误摘要: {error}"]
+
+    if isinstance(error, RespNotOkException):
+        lines.insert(1, f"HTTP 状态码: {error.status_code}")
+        upstream_detail = str(error.message or "").strip()
+        if upstream_detail and upstream_detail != str(error):
+            lines.append(f"上游返回:\n{upstream_detail}")
+
+    cause = error.__cause__
+    if cause is not None:
+        lines.append(f"底层异常: {type(cause).__name__}: {cause}")
+
+    snapshot_info = format_request_snapshot_log_info(error).strip()
+    if snapshot_info:
+        lines.append(snapshot_info)
+
+    return "\n".join(lines)
 
 
 def _build_model_test_prompt(visual_enabled: bool) -> str:
