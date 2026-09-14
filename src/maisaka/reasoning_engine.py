@@ -81,6 +81,7 @@ from src.maisaka.jargon_context_matcher import (
     extract_jargon_reference_contents,
 )
 from src.maisaka.memory.heuristic_injector import heuristic_memory_injector
+from src.maisaka.memory.image_injector import image_memory_injector
 from src.maisaka.memory.mid_term import (
     build_mid_term_memory_message,
     build_mid_term_memory_reference_message,
@@ -527,13 +528,26 @@ class MaisakaReasoningEngine:
                 logger.debug(f"{self._runtime.log_prefix} 人物画像自动注入失败，已跳过: {exc}")
                 return []
 
-        heuristic_memory_message, profile_messages = await asyncio.gather(
+        async def build_image_memory_message() -> str:
+            try:
+                return await image_memory_injector.build_injection_message(
+                    session_id=str(self._runtime.session_id or ""),
+                    source_messages=source_messages,
+                )
+            except Exception as exc:
+                logger.debug(f"{self._runtime.log_prefix} 图片记忆自然拉起失败，已跳过: {exc}")
+                return ""
+
+        heuristic_memory_message, profile_messages, image_memory_message = await asyncio.gather(
             build_heuristic_memory_message(),
             build_profile_messages(),
+            build_image_memory_message(),
         )
         if heuristic_memory_message:
             injected_messages.append(heuristic_memory_message)
         injected_messages.extend(profile_messages)
+        if image_memory_message:
+            injected_messages.append(image_memory_message)
 
         # 当上下文窗口中没有 bot 自身的发言时，注入额外身份提醒，防止 planner 误认群成员为自己
         if not self._context_has_bot_self_message():
@@ -542,7 +556,6 @@ class MaisakaReasoningEngine:
                 f"【身份提醒】当前上下文中没有你（{bot_name}）的发言记录。"
                 f"你是 {bot_name}，不要把任何群成员的身份、昵称或群名片当作你自己的身份。"
             )
-
         return injected_messages
 
     def _context_has_bot_self_message(self) -> bool:
@@ -1529,7 +1542,6 @@ class MaisakaReasoningEngine:
 
     async def _end_cycle(self, cycle_detail: CycleDetail, only_long_execution: bool = True) -> CycleDetail:
         """结束并记录一轮 Maisaka 思考循环。"""
-        self._runtime.history_loop.append(cycle_detail)
         await self._post_process_chat_history_after_cycle(cycle_detail)
         cycle_detail.end_time = time.time()
 
