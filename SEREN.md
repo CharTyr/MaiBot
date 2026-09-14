@@ -21,9 +21,14 @@ git merge origin/dev --no-edit
 # 冲突解决后
 git add <冲突文件>
 git commit --no-edit
-# Dashboard rebuild
-cd dashboard && npm ci && npm run build
-rsync -a --delete dist/ ../.venv/lib/python3.13/site-packages/maibot_dashboard/dist/
+# WebUI dist：官方 wheel 自带 dist 且与主程序版本匹配，优先重装而不是本地 build
+uv pip install --reinstall --no-deps --python .venv/bin/python maibot-dashboard==<pyproject 要求版本>
+
+# ⚠️ 本地 build 仅当官方 wheel 缺失或需要本地定制时使用；且必须确认 build 成功
+# （dist/index.html 为新 mtime）之后才能 rsync 覆盖。build 失败时 rsync 会用旧产物
+# 覆盖 venv 官方 dist → WebUI 版本告警（2026-09-14 踩坑：1.7.3 vs 1.7.4）
+# cd dashboard && npm ci && npm run build
+# rsync -a --delete dist/ ../.venv/lib/python3.13/site-packages/maibot_dashboard/dist/
 ```
 
 合并完成后用户自行重启 MaiBot（screen `mai`）。
