@@ -307,7 +307,22 @@ grep "工具意图重试" logs/app_*.log.jsonl | tail -20
 
 **冲突原则**：适合 upstream PR。上游若已捕获并记录 Runner stdout，则退役此局部补丁；不能重新将 stdout 丢弃。
 
+### §33 Replyer 事实参考通道修复（reference_info）
+
+**日期**：2026-09-18
+
+**文件**：`src/chat/replyer/maisaka_generator_base.py`（`_build_system_prompt`）、`pytests/maisaka/test_replyer_reference_info_assembly.py`
+
+**背景**：§30 隔离模式下，`reply.py` 把宿主抽取的事实性工具结果（搜索/记忆白名单）经 `reference_info` 参数传入 replyer，但 `_build_system_prompt` 无条件 `del reference_info`，另一个参考块只读 `reply_tool_args.reply_reference`（隔离模式已被剥离）。两条通道同时为空，导致 planner 查到的搜索/记忆事实到不了 replyer（2026-09-17 实锤案例：web_search 结果丢失，kimi-k3 无据作答）。AST 隔离复现：`reference_info` 哨兵不出现于最终请求消息，对照组 `reply_reference` 正常出现。
+
+**修复**：`_build_system_prompt` 不再丢弃 `reference_info`，改为在 system prompt 后追加独立【回复信息参考】块。§30 隔离边界不变：`reply_reason`、`reply_reference`、`reply_style`、`expression_intent` 仍按隔离策略剥离，planner 自由文本不放行。
+
+**验证**：新增 `pytests/maisaka/test_replyer_reference_info_assembly.py`（RED→GREEN + 突变检查：回退补丁必红，恢复必绿）。`pytests/maisaka` 68 passed / 2 failed（`test_image_memory_injector` 两项为既有基线失败，stash 对照确认与本次改动无关）。
+
+**冲突原则**：若上游重构 `_build_system_prompt`，保留「宿主事实参考必须进入请求消息、planner 策略文本不进入」的单向边界。上游若修好同一通道则退役本条。
+
 ---
+
 
 ### 历史退役清单
 

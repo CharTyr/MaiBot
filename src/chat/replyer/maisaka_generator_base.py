@@ -547,9 +547,9 @@ class BaseMaisakaReplyGenerator:
         expression_habits: str = "",
         stream_id: Optional[str] = None,
     ) -> str:
+        # seren §33: reference_info 是宿主侧事实/记忆参考，必须传给 replyer；
+        # reply_reason（planner 自由文本）与 expression_habits 仍按隔离策略丢弃。
         del reply_message
-        del reply_reason
-        del reference_info
         del expression_habits
         session_id = self._resolve_session_id(stream_id)
 
@@ -565,6 +565,9 @@ class BaseMaisakaReplyGenerator:
         except Exception:
             system_prompt = "你是一个友好的 AI 助手，请根据聊天记录自然回复。"
 
+        # seren §33: 事实参考块（工具原始结果/记忆参考），紧随 system prompt 之后。
+        if reference_info.strip():
+            system_prompt = system_prompt.rstrip() + "\n\n【回复信息参考】\n" + reference_info.strip()
         return system_prompt
 
     def _build_reply_instruction(self) -> str:
