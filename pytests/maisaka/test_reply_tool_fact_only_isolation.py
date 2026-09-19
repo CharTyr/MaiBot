@@ -85,6 +85,52 @@ async def test_isolated_reply_passes_only_host_extracted_tool_facts_to_replyer(m
     assert captured_replyer.kwargs["reply_tool_args"] == {"voice_reply": True}
 
 
+@pytest.mark.asyncio
+async def test_upstream_mode_never_pushes_memory_reference_to_replyer(monkeypatch):
+    """上游模式：记忆由 planner 经 reply_reference 带入，宿主不得再直接注入 replyer。"""
+    captured_replyer = _CapturedReplyer()
+    tool_ctx = _ToolContext()
+    merge_calls: list[str] = []
+
+    monkeypatch.setattr(
+        reply_module.config_module,
+        "global_config",
+        SimpleNamespace(
+            experimental=SimpleNamespace(enable_rich_reply=False),
+            chat=SimpleNamespace(
+                enable_planner_reasoning_to_replyer=True,
+                reply_style=SimpleNamespace(enable_reply_quote=True),
+            ),
+        ),
+    )
+    monkeypatch.setattr(reply_module.replyer_manager, "get_replyer", lambda **_kwargs: captured_replyer)
+    monkeypatch.setattr(reply_module, "_extract_factual_tool_results", lambda _history: "工具返回：上游模式不该出现")
+    monkeypatch.setattr(
+        reply_module,
+        "merge_heuristic_memory_reference_for_replyer",
+        lambda *, session_id, reference_info: merge_calls.append(session_id) or "【启发式记忆-内部参考】不该直接塞给 replyer",
+    )
+    monkeypatch.setattr(reply_module, "_use_expression_intent", lambda: True)
+
+    await reply_module.handle_tool(
+        tool_ctx,
+        ToolInvocation(
+            tool_name="reply",
+            arguments={
+                "msg_id": "target-1",
+                "reply_reference": "当前话题：给爷爷买老头乐代步",
+                "voice_reply": True,
+            },
+            reasoning="Planner 的完整思维链",
+        ),
+    )
+
+    assert merge_calls == []
+    assert captured_replyer.kwargs["reference_info"] == ""
+    assert captured_replyer.kwargs["reply_tool_args"]["reply_reference"] == "当前话题：给爷爷买老头乐代步"
+    assert captured_replyer.kwargs["reply_reason"] == "Planner 的完整思维链"
+
+
 def test_expression_query_uses_real_chat_when_planner_guidance_is_absent():
     target = SimpleNamespace(
         processed_plain_text="我今晚又睡不着了",

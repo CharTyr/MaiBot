@@ -339,7 +339,22 @@ grep "工具意图重试" logs/app_*.log.jsonl | tail -20
 
 **已知未覆盖**：白名单仍不含 `tool_search` / `search_image` / `search_saucenao` / `analyze_image`；工具返回媒体消息是否中断扫描未验证。
 
----
+### §35 实验：恢复上游信息通道（2026-09-19）
+
+**类型**：配置 + 提示词，非代码。
+
+**改动**
+
+- `config/bot_config.toml`：`enable_planner_reasoning_to_replyer = true`（备份 `.bak.<ts>-upstream-channel`）。效果等同上游：planner 的 `reply_reason`、`reply_reference`、`reply_style`、`expression_intent` 全部进入 replyer；§30 自建的事实抽取通道在此模式下不生效（`reference_info` 仅剩记忆注入）。
+- `data/custom_prompts/zh-CN/maisaka_chat.prompt`：在 `reply()` 说明后追加约束——参考信息只允许写客观事实，禁止写对回复者的指示、语气要求、措辞建议（备份 `.bak.<ts>-fact-only`）。
+
+**代码**：`src/maisaka/builtin_tool/reply.py` —— 上游模式下宿主不再向 replyer 注入任何参考（原先无条件调用 `merge_heuristic_memory_reference_for_replyer` 的写法，已移入隔离分支）。启发式记忆的**召回**本身是上游功能，上游把它注入 planner；回复侧的传递在上游设计里由 planner 的 `reply_reference` 承担。回归测试：`pytests/maisaka/test_reply_tool_fact_only_isolation.py::test_upstream_mode_never_pushes_memory_reference_to_replyer`。
+
+**保留**：§33/§34 代码未删，开关关闭即回到隔离模式（事实抽取 + 记忆合并仍在该模式生效）。
+
+**回滚**：改回 `false` 或恢复备份文件，重启即可。
+
+**观察点**：回复是否变成复述 planner；检索类问题是否更准；是否出现重复或啰嗦。
 
 
 ### 历史退役清单

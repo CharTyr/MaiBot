@@ -399,20 +399,22 @@ async def handle_tool(
     # 根据开关决定传递给 replyer 的内容（seren §11）
     enable_reasoning = bool(config_module.global_config.chat.enable_planner_reasoning_to_replyer)
     if enable_reasoning:
+        # 上游模式（seren §35）：事实与记忆都由 planner 经 reply_reference 带给 replyer，
+        # 宿主不再直接向 replyer 注入任何参考。
         latest_thought = raw_latest_thought
         reference_info = ""
     else:
         latest_thought = ""
         reference_info = _extract_factual_tool_results(tool_ctx.runtime._chat_history)
-        # In isolation mode, planner-authored text may not influence the replyer.
-        # The host-derived factual tool results above are the sole planner→replyer
-        # information channel; extension action flags (e.g. voice_reply) remain.
+        # 隔离模式：planner 文字不得影响 replyer，宿主抽取的事实结果是唯一信息通道
+        # （扩展动作标记如 voice_reply 除外）；启发式记忆也在这一步合并，
+        # 因为上游模式下它由 planner 自己写进 reply_reference。
         for argument_name in ("reply_reference", "reply_style", "expression_intent"):
             reply_tool_args.pop(argument_name, None)
-    reference_info = merge_heuristic_memory_reference_for_replyer(
-        session_id=str(tool_ctx.runtime.session_id or ""),
-        reference_info=reference_info,
-    )
+        reference_info = merge_heuristic_memory_reference_for_replyer(
+            session_id=str(tool_ctx.runtime.session_id or ""),
+            reference_info=reference_info,
+        )
     if not _use_expression_intent():
         reply_tool_args.pop("expression_intent", None)
     enable_reply_quote = bool(config_module.global_config.chat.reply_style.enable_reply_quote)
