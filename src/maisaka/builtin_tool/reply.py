@@ -15,6 +15,7 @@ from src.core.tooling import ToolExecutionContext, ToolExecutionResult, ToolInvo
 from src.maisaka.context.message_adapter import build_visible_text_from_sequence, parse_speaker_content
 from src.maisaka.context.messages import (
     LLMContextMessage,
+    ModelOutputContextMessage,
     SessionBackedMessage,
     ToolResultMessage,
 )
@@ -141,8 +142,9 @@ def _extract_factual_tool_results(chat_history: List[Any]) -> str:
                 content = message.content.strip()
                 if content:
                     factual_results.append(content)
-        elif isinstance(message, AssistantMessageItem):
-            # 跨越 planner 的 AssistantMessage 继续扫描同一 cycle 的工具结果
+        elif isinstance(message, (ModelOutputContextMessage, AssistantMessageItem)):
+            # 跨越 planner 的模型输出继续扫描同一 cycle 的工具结果：
+            # 内存历史里是 ModelOutputContextMessage，AssistantMessageItem 只出现在序列化 payload。
             continue
         else:
             # 遇到用户消息或其他类型，说明已超出当前 cycle 范围

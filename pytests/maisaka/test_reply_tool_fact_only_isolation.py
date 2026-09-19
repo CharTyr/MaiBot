@@ -109,3 +109,79 @@ def test_expression_query_uses_real_chat_when_planner_guidance_is_absent():
     assert "本次回复目标：\n我今晚又睡不着了" in query
     assert "最近真实聊天：\n-  user: 刚刚还在聊睡眠质量和翻来覆去" in query
     assert "Planner" not in query
+
+
+# --- §30 事实通道：反向扫描必须能跨过模型输出 ---
+
+from datetime import datetime
+
+from src.common.data_models.message_component_data_model import MessageSequence, TextComponent
+from src.llm_models.payload_content.context_item import (
+    AssistantMessageItem,
+    ContextItemMeta,
+    ContextTextPart,
+)
+from src.maisaka.context.messages import (
+    ModelOutputContextMessage,
+    SessionBackedMessage,
+    ToolResultMessage,
+)
+
+
+def _tool_result(content: str, tool_name: str = "web_search") -> ToolResultMessage:
+    return ToolResultMessage(
+        content=content,
+        timestamp=datetime.now(),
+        tool_call_id="call-1",
+        logical_turn_id="turn-1",
+        tool_name=tool_name,
+        success=True,
+    )
+
+
+def _model_output(text: str) -> ModelOutputContextMessage:
+    return ModelOutputContextMessage(
+        output_item=AssistantMessageItem(
+            meta=ContextItemMeta.create(item_id="assistant-1", logical_turn_id="turn-1"),
+            parts=(ContextTextPart(text),),
+        )
+    )
+
+
+def _user_message(text: str) -> SessionBackedMessage:
+    return SessionBackedMessage(
+        raw_message=MessageSequence([TextComponent(text)]),
+        visible_text=text,
+        timestamp=datetime.now(),
+    )
+
+
+def test_factual_scan_crosses_model_output_and_collects_this_turn_results() -> None:
+    """模型输出不能终止反向扫描：本轮工具事实必须被收集。"""
+    history = [
+        _user_message("SANABI 是哪个国家做的"),
+        _tool_result("搜索结果：SANABI 由韩国 Wonder Potion 开发"),
+        _model_output("查到资料了，准备回复"),
+    ]
+    assert "Wonder Potion" in reply_module._extract_factual_tool_results(history)
+
+
+def test_factual_scan_stops_at_previous_user_message() -> None:
+    """上一轮的旧工具结果不得混进本轮。"""
+    history = [
+        _tool_result("上一轮的旧结果"),
+        _user_message("换个话题"),
+        _tool_result("本轮的新结果"),
+    ]
+    collected = reply_module._extract_factual_tool_results(history)
+    assert "本轮的新结果" in collected
+    assert "旧结果" not in collected
+
+
+def test_factual_scan_ignores_non_whitelisted_tools() -> None:
+    """白名单之外的工具结果不得进入事实通道。"""
+    history = [
+        _tool_result("图片分析结果", tool_name="search_image"),
+        _model_output("看过了"),
+    ]
+    assert reply_module._extract_factual_tool_results(history) == ""

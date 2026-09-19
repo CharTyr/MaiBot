@@ -321,6 +321,24 @@ grep "工具意图重试" logs/app_*.log.jsonl | tail -20
 
 **冲突原则**：若上游重构 `_build_system_prompt`，保留「宿主事实参考必须进入请求消息、planner 策略文本不进入」的单向边界。上游若修好同一通道则退役本条。
 
+### §34 事实通道反向扫描修复（2026-09-19）
+
+**日期**：2026-09-19
+
+**文件**：`src/maisaka/builtin_tool/reply.py`（`_extract_factual_tool_results`）、`pytests/maisaka/test_reply_tool_fact_only_isolation.py`
+
+**背景**：§33 之后 replyer 仍收不到检索事实。近 7 天 701 个 replyer 请求中，注入启发式记忆 78 条、检索事实 0 条；近 48 小时 19 轮工具检索全部未进入回复。
+
+**根因**：反向扫描用 `AssistantMessageItem` 判断「模型输出可跳过」。该类来自 `src/llm_models/payload_content/context_item.py`，只存在于序列化 payload；而 `runtime._chat_history` 的元素是 `LLMContextMessage` 子类（`ModelOutputContextMessage` / `ToolResultMessage` / `SessionBackedMessage`）。判断永不命中，`else: break` 在最新一条消息处立即终止，函数恒返回空串。该判断由 2026-08-06 兼容提交 `c76da92ce`（`AssistantMessage -> AssistantMessageItem`）引入，属本地回归。
+
+**修复**：跳过分支改为 `isinstance(message, (ModelOutputContextMessage, AssistantMessageItem))` 并补 import。§30 隔离边界不变：`reply_reason`、`reply_reference`、`reply_style`、`expression_intent` 仍剥离。
+
+**验证**：新增 3 项回归（跨模型输出收集本轮结果 / 遇上一轮用户消息停止 / 白名单外工具不进通道）；修复前 1 红 4 绿，修复后 5 绿。全量 `pytests/maisaka` 71 passed / 2 failed，2 项为既有 `test_image_memory_injector` 基线失败（stash 对照确认）。未自动重启。
+
+**冲突原则**：若上游再次重构该函数，保留「只收集本轮白名单内工具的成功结果、遇到用户消息即停止」的语义；判断跳过时必须以内存历史类型为准，不得引用序列化 payload 类型。
+
+**已知未覆盖**：白名单仍不含 `tool_search` / `search_image` / `search_saucenao` / `analyze_image`；工具返回媒体消息是否中断扫描未验证。
+
 ---
 
 
