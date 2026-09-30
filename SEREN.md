@@ -166,6 +166,10 @@ xvfb.service → qq.service → snowluma.service (Requires)
 - 重装 LinuxQQ：`https://dldir1.qq.com/qqfile/qq/QQNT/7516007c/linuxqq_3.2.25-45758_amd64.deb`
 - SnowLuma 升级：停服务 → 备份 config/data/start-qq.sh/logs → 下载新 release tar.gz → 覆盖 *.mjs/*.js/native/node/package.json → 清旧 hash 文件 → 启动 qq 再 snowluma
 
+**2026-09-30 升级记录**：SnowLuma 1.14.15→1.14.20（完整版 linux-x64，只换程序文件，config/data/logs/start-qq.sh 不动）；SnowLuma 适配器插件 0.8.5→1.1.0（`git merge --ff-only origin/main`，先还原本地改过的 `_manifest.json`）。备份 `/root/backups/snowluma-update-20260930-202502/`（整个 SnowLuma 目录 + 旧适配器目录 + 迁移后原样配置）。
+
+**⚠️ 适配器 1.x 配置自动迁移的坑（实测）**：从旧版 `config_version=1.0.5` 迁到 `2.5.0` 时丢了三项——`[luma_client].token` → `[client].token` 变空（表现：日志 401、MaiBot 收不到 QQ 消息）；`[chat].ban_qq_bot=true` → `[filters].ban_qq_bot=false`；`[filters].ignore_self_message=true` → `[debug].ignore_self_message=false`。已从旧配置补回。以后再升适配器，升级后必须对照旧配置检查这三项。新增的戳一戳/撤回/禁言/表态/转发工具默认全关（注册即 `enabled=False`）；日志「组件名不唯一: mute / recall_message」是与 `Mai-with-u_qq-adapter` 同名工具冲突导致的重复关闭失败，无实际影响。
+
 ### §18 Reasoning Engine 本地差异
 
 **文件**：`src/maisaka/reasoning_engine.py`
