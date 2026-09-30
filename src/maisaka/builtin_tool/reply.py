@@ -19,6 +19,7 @@ from src.maisaka.context.messages import (
     SessionBackedMessage,
     ToolResultMessage,
 )
+from src.maisaka.context.message_id_alias import to_display_message_id
 from src.maisaka.context.planner_messages import extract_quote_ids_from_message_sequence
 from src.llm_models.payload_content.context_item import AssistantMessageItem
 from src.maisaka.memory.heuristic_injector import merge_heuristic_memory_reference_for_replyer
@@ -246,9 +247,9 @@ def get_tool_spec() -> ToolSpec:
             "default": [],
         }
         properties["attach_emoji"] = {
-            "type": "string",
-            "description": "可选。随本次回复附加一个表情包，填写情绪或表情描述。",
-            "default": "",
+            "type": "integer",
+            "minimum": 1,
+            "description": "可选。从 show_emoji_list 的拼图选择一个表情包，填写图片序号，在文字后单独发送。",
         }
         properties["attach_at"] = {
             "type": "array",
@@ -430,7 +431,7 @@ async def handle_tool(
     if target_message is None:
         return tool_ctx.build_failure_result(
             invocation.tool_name,
-            f"未找到要回复的目标消息，msg_id={target_message_id}",
+            f"未找到要回复的目标消息，msg_id={to_display_message_id(target_message_id)}",
         )
 
     try:

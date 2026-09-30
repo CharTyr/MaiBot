@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { AlertCircle, Loader2, Save, ShieldCheck } from 'lucide-react'
-import { useState } from 'react'
+import { AlertCircle, Loader2, Save } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
 
 import { ListFieldEditor } from '@/components/ListFieldEditor'
 import { Alert, AlertDescription } from '@/components/ui/alert'
@@ -18,6 +18,8 @@ import {
 import { useToast } from '@/hooks/use-toast'
 import { getAdapterHostPolicy, updateAdapterHostPolicy } from '@/lib/chat-management-api'
 import type {
+  AdapterAccountEntry,
+  AdapterActiveIdentity,
   AdapterHostDefaultAction,
   AdapterHostPolicy,
   AdapterPolicyDefaults,
@@ -29,11 +31,23 @@ interface AdapterHostPolicyPanelProps {
 }
 
 interface AdapterHostPolicyEditorProps {
-  initialPolicy: AdapterHostPolicy
+  policy: AdapterHostPolicy
   globalDefaults: AdapterPolicyDefaults
-  saving: boolean
-  onSave: (policy: AdapterHostPolicy) => void
+  activeIdentity: AdapterActiveIdentity | null | undefined
+  hasEntry: boolean | undefined
+  accountEntries: AdapterAccountEntry[] | undefined
+  saveStatus: string | null
+  manualSaveDisabled: boolean
+  onManualSave: () => void
+  onSectionChange: (
+    chatType: ChatStreamType,
+    field: 'default_action' | 'allow_ids' | 'deny_ids',
+    value: AdapterHostDefaultAction | string[]
+  ) => void
 }
+
+/** 编辑停止后自动保存的防抖时长，与主程序配置页保持一致。 */
+export const AUTOSAVE_DELAY_MS = 2000
 
 function clonePolicy(policy: AdapterHostPolicy): AdapterHostPolicy {
   return {
@@ -50,42 +64,71 @@ function clonePolicy(policy: AdapterHostPolicy): AdapterHostPolicy {
   }
 }
 
-function AdapterHostPolicyEditor({
-  initialPolicy,
-  globalDefaults,
-  saving,
-  onSave,
-}: AdapterHostPolicyEditorProps) {
-  const [policy, setPolicy] = useState<AdapterHostPolicy>(() => clonePolicy(initialPolicy))
-  const hasChanges = JSON.stringify(policy) !== JSON.stringify(initialPolicy)
+function formatSaveTime(timestamp: number): string {
+  return new Date(timestamp).toLocaleTimeString('zh-CN', { hour12: false })
+}
 
-  const updateSection = (
-    chatType: ChatStreamType,
-    field: 'default_action' | 'allow_ids' | 'deny_ids',
-    value: AdapterHostDefaultAction | string[]
-  ) => {
-    setPolicy((current) => ({
-      ...current,
-      [chatType]: {
-        ...current[chatType],
-        [field]: value,
-      },
-    }))
-  }
+function AdapterHostPolicyEditor({
+  policy,
+  globalDefaults,
+  activeIdentity,
+  hasEntry,
+  accountEntries,
+  saveStatus,
+  manualSaveDisabled,
+  onManualSave,
+  onSectionChange,
+}: AdapterHostPolicyEditorProps) {
+  // 当前账号之外的条目：换账号登录后旧条目保留在配置中但不再生效
+  // 同一账号可能在多个网关下各有条目，按账号 ID 去重
+  const staleAccounts = [
+    ...new Set(
+      (accountEntries ?? [])
+        .map((entry) => entry.account_id)
+        .filter((id) => id && id !== (activeIdentity?.account_id ?? ''))
+    ),
+  ]
 
   return (
     <div className="space-y-4">
-      <Alert>
-        <ShieldCheck className="h-4 w-4" />
-        <AlertDescription className="space-y-1">
-          <div className="font-medium">这是 MaiBot 主程序侧规则，与适配器自身名单相互独立。</div>
-          <div>
-            适配器自身的白名单仍在“设置”页管理；消息需要先通过适配器自身规则，再通过这里的主程序规则。
-          </div>
-        </AlertDescription>
-      </Alert>
-
-      <div className="grid gap-4 xl:grid-cols-2">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <Badge variant="secondary" data-testid="active-account-badge">
+            当前账号 ID：{activeIdentity?.account_id || '未获取'}
+          </Badge>
+          {hasEntry === false && (
+            <Badge variant="outline">无专属规则，按全局默认生效</Badge>
+          )}
+        </div>
+        <div className="flex flex-wrap items-center gap-3">
+          <p className="text-muted-foreground text-xs">编辑后 2 秒自动保存</p>
+          {saveStatus && (
+            <span className="text-muted-foreground text-xs" data-testid="host-policy-save-status">
+              {saveStatus}
+            </span>
+          )}
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={manualSaveDisabled}
+            onClick={onManualSave}
+          >
+            <Save className="h-4 w-4" />
+            保存
+          </Button>
+        </div>
+      </div>
+      {hasEntry === false && staleAccounts.length > 0 && (
+        <Alert>
+          <AlertCircle className="h-4 w-4" />
+          <AlertDescription>
+            规则按账号 ID 区分：当前账号（{activeIdentity?.account_id || '未知'}）还没有专属规则，以下编辑保存后将为其新建；历史账号
+            {staleAccounts.map((id) => ` ${id}`).join('、')} 的规则保留在配置中，但对当前账号不再生效。
+          </AlertDescription>
+        </Alert>
+      )}
+      <div className="grid gap-4 grid-cols-1 sm:grid-cols-2">
         {(['group', 'private'] as const).map((chatType) => {
           const section = policy[chatType]
           const globalAction = globalDefaults[chatType]
@@ -109,7 +152,7 @@ function AdapterHostPolicyEditor({
                   <Select
                     value={section.default_action}
                     onValueChange={(value) =>
-                      updateSection(chatType, 'default_action', value as AdapterHostDefaultAction)
+                      onSectionChange(chatType, 'default_action', value as AdapterHostDefaultAction)
                     }
                   >
                     <SelectTrigger>
@@ -135,7 +178,7 @@ function AdapterHostPolicyEditor({
                   <ListFieldEditor
                     value={section.allow_ids}
                     onChange={(value) =>
-                      updateSection(
+                      onSectionChange(
                         chatType,
                         'allow_ids',
                         value.map((item) => String(item))
@@ -156,7 +199,7 @@ function AdapterHostPolicyEditor({
                   <ListFieldEditor
                     value={section.deny_ids}
                     onChange={(value) =>
-                      updateSection(
+                      onSectionChange(
                         chatType,
                         'deny_ids',
                         value.map((item) => String(item))
@@ -171,17 +214,6 @@ function AdapterHostPolicyEditor({
           )
         })}
       </div>
-
-      <div className="flex justify-end">
-        <Button disabled={!hasChanges || saving} onClick={() => onSave(policy)}>
-          {saving ? (
-            <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-          ) : (
-            <Save className="mr-2 h-4 w-4" />
-          )}
-          保存主程序规则
-        </Button>
-      </div>
     </div>
   )
 }
@@ -193,13 +225,33 @@ export function AdapterHostPolicyPanel({ pluginId }: AdapterHostPolicyPanelProps
   const policyQuery = useQuery({
     queryKey,
     queryFn: () => getAdapterHostPolicy(pluginId),
+    // 适配器换账号登录后当前激活身份会变化，定期拉取保证面板展示的规则归属不脱靶
+    refetchInterval: 30_000,
   })
+  const serverPolicy = policyQuery.data?.policy
+  const serverPolicyText = serverPolicy ? JSON.stringify(serverPolicy) : null
+  // 草稿与保存状态放在面板层：回包只更新内容，不重挂载组件；
+  // 与服务端数据比较一律用内容快照，结构化共享会保留相同内容的旧对象引用。
+  const [policy, setPolicy] = useState<AdapterHostPolicy | null>(() =>
+    serverPolicy ? clonePolicy(serverPolicy) : null
+  )
+  // 保存成功时间按内容记录：草稿内容变化后自动失效，切换插件不会残留过期状态
+  const [lastSaved, setLastSaved] = useState<{ text: string; at: number } | null>(null)
+  const serverSnapshotRef = useRef<string | null>(serverPolicyText)
+  const pendingSaveRef = useRef<AdapterHostPolicy | null>(null)
+  const autosaveTimerRef = useRef<number | null>(null)
+
+  const hasUnsavedChanges =
+    policy !== null && serverPolicyText !== null && JSON.stringify(policy) !== serverPolicyText
+
   const saveMutation = useMutation({
-    mutationFn: (policy: AdapterHostPolicy) => updateAdapterHostPolicy(pluginId, policy),
+    mutationFn: (next: AdapterHostPolicy) => updateAdapterHostPolicy(pluginId, next),
     onSuccess: (response) => {
+      serverSnapshotRef.current = JSON.stringify(response.policy)
+      setPolicy(clonePolicy(response.policy))
+      setLastSaved({ text: JSON.stringify(response.policy), at: Date.now() })
       queryClient.setQueryData(queryKey, response)
       void queryClient.invalidateQueries({ queryKey: ['chat-stream-detail'] })
-      toast({ title: '主程序放行规则已保存' })
     },
     onError: (error) => {
       toast({
@@ -209,6 +261,62 @@ export function AdapterHostPolicyPanel({ pluginId }: AdapterHostPolicyPanelProps
       })
     },
   })
+  const { mutate } = saveMutation
+
+  // 服务端内容变化（切换插件或重新拉取）时重置草稿，实现热重载
+  useEffect(() => {
+    if (serverPolicyText === null || serverPolicy === undefined) {
+      return
+    }
+    if (serverPolicyText === serverSnapshotRef.current) {
+      return
+    }
+    serverSnapshotRef.current = serverPolicyText
+    setPolicy(clonePolicy(serverPolicy))
+  }, [serverPolicy, serverPolicyText])
+
+  // 自动保存：编辑停止后写回后端
+  useEffect(() => {
+    if (!hasUnsavedChanges || !policy) {
+      return
+    }
+    pendingSaveRef.current = policy
+    const timer = window.setTimeout(() => {
+      autosaveTimerRef.current = null
+      pendingSaveRef.current = null
+      mutate(policy)
+    }, AUTOSAVE_DELAY_MS)
+    autosaveTimerRef.current = timer
+    return () => {
+      window.clearTimeout(timer)
+      if (autosaveTimerRef.current === timer) {
+        autosaveTimerRef.current = null
+      }
+    }
+  }, [policy, hasUnsavedChanges, mutate])
+
+  // 切换页签会卸载面板；立即提交尚在防抖期的最新草稿，避免编辑丢失
+  useEffect(
+    () => () => {
+      if (pendingSaveRef.current) {
+        mutate(pendingSaveRef.current)
+        pendingSaveRef.current = null
+      }
+    },
+    [mutate]
+  )
+
+  // 手动保存：取消尚未执行的自动保存，立即写回当前草稿
+  const saveNow = () => {
+    if (autosaveTimerRef.current !== null) {
+      window.clearTimeout(autosaveTimerRef.current)
+      autosaveTimerRef.current = null
+    }
+    pendingSaveRef.current = null
+    if (policy) {
+      mutate(policy)
+    }
+  }
 
   if (policyQuery.isLoading) {
     return (
@@ -219,7 +327,7 @@ export function AdapterHostPolicyPanel({ pluginId }: AdapterHostPolicyPanelProps
     )
   }
 
-  if (policyQuery.isError || !policyQuery.data) {
+  if (policyQuery.isError || !policyQuery.data || !policy) {
     return (
       <Alert variant="destructive">
         <AlertCircle className="h-4 w-4" />
@@ -230,13 +338,39 @@ export function AdapterHostPolicyPanel({ pluginId }: AdapterHostPolicyPanelProps
     )
   }
 
+  const saveStatus = saveMutation.isPending
+    ? '自动保存中'
+    : saveMutation.isError
+      ? '自动保存失败'
+      : hasUnsavedChanges
+        ? '未保存的更改'
+        : lastSaved && lastSaved.text === JSON.stringify(policy)
+          ? `已保存 ${formatSaveTime(lastSaved.at)}`
+          : null
+
   return (
     <AdapterHostPolicyEditor
-      key={JSON.stringify(policyQuery.data.policy)}
-      initialPolicy={policyQuery.data.policy}
+      policy={policy}
       globalDefaults={policyQuery.data.global_defaults}
-      saving={saveMutation.isPending}
-      onSave={(policy) => saveMutation.mutate(policy)}
+      activeIdentity={policyQuery.data.active_identity}
+      hasEntry={policyQuery.data.has_entry}
+      accountEntries={policyQuery.data.account_entries}
+      saveStatus={saveStatus}
+      manualSaveDisabled={!hasUnsavedChanges || saveMutation.isPending}
+      onManualSave={saveNow}
+      onSectionChange={(chatType, field, value) =>
+        setPolicy((current) =>
+          current
+            ? {
+                ...current,
+                [chatType]: {
+                  ...current[chatType],
+                  [field]: value,
+                },
+              }
+            : current
+        )
+      }
     />
   )
 }
