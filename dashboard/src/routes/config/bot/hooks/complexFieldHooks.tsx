@@ -6,7 +6,6 @@ import {
   ChevronDown,
   ChevronUp,
   ExternalLink,
-  EyeOff,
   GripVertical,
   Pencil,
   Plus,
@@ -51,6 +50,7 @@ import { getChatStreams, resolveChatTargets, type ChatStream, type ChatTargetRes
 import { formatChatDisplayName } from '@/lib/chat-display'
 import { getBotConfigCached } from '@/lib/config-api'
 import {
+  deleteDiscoveredBotAccount,
   getDiscoveredBotAccounts,
   setDiscoveredBotAccountDisabled,
   type BotPlatformAccount,
@@ -263,15 +263,23 @@ const talkRuleGroupKey = (item: Record<string, unknown>) => {
   return `${platform}\u0000${itemId}\u0000${ruleType}`
 }
 
-const learningScopeLabel = (item: Record<string, unknown>) => {
+// 学习规则里 platform/item_id 的 * 与留空等价，都表示该层级的默认值。
+const learningTargetValues = (item: Record<string, unknown>) => {
   const platform = typeof item.platform === 'string' ? item.platform.trim() : ''
   const itemId = typeof item.item_id === 'string' ? item.item_id.trim() : ''
+  return {
+    anyPlatform: platform === '*',
+    platform: platform === '*' ? '' : platform,
+    itemId: itemId === '*' ? '' : itemId,
+  }
+}
+
+const learningScopeLabel = (item: Record<string, unknown>) => {
+  const { anyPlatform, platform, itemId } = learningTargetValues(item)
   if (!platform && !itemId) return '全局默认'
-  if (platform === '*' && itemId === '*') return '全部聊天'
-  if (platform === '*') return `任意平台:${itemId || '留空'}`
-  if (itemId === '*') return `${platform || '留空'}:全部目标`
-  if (platform && !itemId) return `${platform}:平台兜底`
-  if (!platform || !itemId) return `${platform || '留空'}:${itemId || '留空'}`
+  if (anyPlatform) return `任意平台:${itemId}`
+  if (!platform) return `留空:${itemId}`
+  if (!itemId) return `${platform}:平台默认`
   return `${platform}:${itemId}`
 }
 
@@ -364,6 +372,28 @@ const LEARNING_SCOPE_OPTIONS: Array<{
   },
 ]
 
+const LEARNING_RULE_SCOPE_OPTIONS: Array<{
+  description: string
+  kind: LearningScopeKind
+  title: string
+}> = [
+  {
+    kind: 'default',
+    title: '全局默认',
+    description: '没有更具体规则命中时使用',
+  },
+  {
+    kind: 'platformDefault',
+    title: '平台默认',
+    description: '该平台没有更具体规则时使用',
+  },
+  {
+    kind: 'chat',
+    title: '指定聊天流',
+    description: '指定平台里的一个具体聊天',
+  },
+]
+
 const GROUP_SCOPE_OPTIONS: Array<{
   description: string
   kind: GroupScopeKind
@@ -399,13 +429,10 @@ const EXACT_GROUP_SCOPE_OPTIONS: Array<{
 ]
 
 const resolveLearningScopeKind = (item: Record<string, unknown>): LearningScopeKind => {
-  const platform = normalizeSpecialTextValue(item.platform)
-  const itemId = normalizeSpecialTextValue(item.item_id)
+  const { anyPlatform, platform, itemId } = learningTargetValues(item)
   if (!platform && !itemId) return 'default'
-  if (platform === '*' && itemId === '*') return 'global'
-  if (platform === '*' && itemId && itemId !== '*') return 'target'
-  if (platform && platform !== '*' && !itemId) return 'platformDefault'
-  if (platform && platform !== '*' && itemId === '*') return 'platform'
+  if (anyPlatform) return 'target'
+  if (platform && !itemId) return 'platformDefault'
   return 'chat'
 }
 
@@ -1216,7 +1243,7 @@ function AddLearningRuleDialog({
       open={open}
       onAdd={onAdd}
       onOpenChange={onOpenChange}
-      scopeOptions={LEARNING_SCOPE_OPTIONS}
+      scopeOptions={LEARNING_RULE_SCOPE_OPTIONS}
       title="添加学习规则"
     />
   )
@@ -1251,9 +1278,6 @@ function LearningRuleItem({
   const chatTargetState = useExactChatTargetResolution(platformValue, itemId, ruleType, scopeKind === 'chat')
   const updateScopeField = (fieldName: string, fieldValue: unknown) => {
     onItemFieldChange(index, fieldName, fieldValue)
-    if (fieldName === 'platform' && scopeKind === 'platform') {
-      onItemFieldChange(index, 'item_id', '*')
-    }
   }
 
   return (
@@ -2608,6 +2632,7 @@ const ManualAccountCard = ({
 
 interface StringListHookOptions {
   addLabel: string
+  borderless?: boolean
   emptyText: string
   label: string
   multiline?: boolean
@@ -2657,10 +2682,11 @@ function createStringListHook(options: StringListHookOptions): FieldHookComponen
             {items.map((item, itemIndex) => (
               <div
                 key={itemIndex}
-                className="grid gap-2 rounded-md border bg-muted/20 p-3 sm:grid-cols-[minmax(0,1fr)_2.5rem]"
+                className={`grid gap-2 sm:grid-cols-[minmax(0,1fr)_2.5rem]${options.borderless ? '' : ' rounded-md border bg-muted/20 p-3'}`}
               >
                 <InputComponent
                   value={item}
+                  aria-label={`${options.label} ${itemIndex + 1}`}
                   placeholder={options.placeholder}
                   onChange={(event) => updateItem(itemIndex, event.target.value)}
                   {...(options.multiline ? { rows: 2 } : {})}
@@ -2685,12 +2711,40 @@ function createStringListHook(options: StringListHookOptions): FieldHookComponen
   }
 }
 
-export const AliasNamesHook = createStringListHook({
+const AliasNamesEditor = createStringListHook({
   addLabel: '添加别名',
+  borderless: true,
   emptyText: '暂无别名。',
   label: '别名',
   placeholder: '小麦',
 })
+
+export const AliasNamesHook: FieldHookComponent = (props) => {
+  const aliasCount = Array.isArray(props.value) ? props.value.length : 0
+
+  return (
+    <div className="space-y-1.5">
+      <Label className={fieldTitleClassName(props.schema, 'block text-[15px] leading-6')}>
+        别名
+      </Label>
+      <Popover>
+        <PopoverTrigger asChild>
+          <Button type="button" variant="outline" className="flex w-full items-center gap-2">
+            {aliasCount > 0 ? `${aliasCount} 个别名` : '添加别名'}
+            <ChevronDown className="h-4 w-4 shrink-0" />
+          </Button>
+        </PopoverTrigger>
+        <PopoverContent
+          align="end"
+          className="max-h-[min(24rem,var(--radix-popover-content-available-height))] w-96 max-w-[calc(100vw-2rem)] overflow-y-auto"
+          aria-label="别名列表"
+        >
+          <AliasNamesEditor {...props} />
+        </PopoverContent>
+      </Popover>
+    </div>
+  )
+}
 
 export const MultipleReplyStyleHook = createStringListHook({
   addLabel: '添加表达风格',
@@ -2776,7 +2830,7 @@ export const ChatPromptsHook = createListItemEditorHook({
 export const ExpressionLearningListHook = createListItemEditorHook({
   addLabel: '添加学习规则',
   addButtonPlacement: 'none',
-  infoText: '可以单独为每个聊天开启学习和使用；平台和聊天流 ID 都留空表示全局默认，只填平台表示平台兜底，* 表示通配。',
+  infoText: '可以单独为每个聊天开启学习和使用；平台和聊天流 ID 都留空表示全局默认，只填平台表示平台默认；越具体的规则越优先，* 与留空等价。',
   emptyText: '尚未配置任何学习规则。',
   fallbackNestedSchema: LEARNING_ITEM_FALLBACK_SCHEMA,
   renderItems: ({
@@ -2802,7 +2856,7 @@ export const ExpressionLearningListHook = createListItemEditorHook({
 export const JargonLearningListHook = createListItemEditorHook({
   addLabel: '添加黑话学习规则',
   addButtonPlacement: 'none',
-  infoText: '可以单独为每个聊天开启黑话学习和使用；平台和聊天流 ID 都留空表示全局默认，只填平台表示平台兜底，* 表示通配。平台下拉来自基础设置中已定义的平台。',
+  infoText: '可以单独为每个聊天开启黑话学习和使用；平台和聊天流 ID 都留空表示全局默认，只填平台表示平台默认；越具体的规则越优先，* 与留空等价。平台下拉来自基础设置中已定义的平台。',
   emptyText: '尚未配置任何黑话学习规则。',
   fallbackNestedSchema: LEARNING_ITEM_FALLBACK_SCHEMA,
   renderItems: ({
@@ -2829,7 +2883,7 @@ export const JargonLearningListHook = createListItemEditorHook({
 export const BehaviorLearningListHook = createListItemEditorHook({
   addLabel: '添加行为学习规则',
   addButtonPlacement: 'none',
-  infoText: '可以单独为每个聊天开启行为经验的学习和使用；平台和聊天流 ID 都留空表示全局默认，只填平台表示平台兜底，* 表示通配。',
+  infoText: '可以单独为每个聊天开启行为经验的学习和使用；平台和聊天流 ID 都留空表示全局默认，只填平台表示平台默认；越具体的规则越优先，* 与留空等价。',
   emptyText: '尚未配置任何行为学习规则。',
   fallbackNestedSchema: LEARNING_ITEM_FALLBACK_SCHEMA,
   renderItems: ({
@@ -2920,6 +2974,19 @@ export const BotPlatformAccountsHook: FieldHookComponent = ({
     void loadDiscoveredAccounts()
   }, [])
 
+  const deleteDiscoveredAccount = async (account: BotPlatformAccount) => {
+    setMutatingAccountId(account.id)
+    setAccountsError('')
+    try {
+      await deleteDiscoveredBotAccount(account.id)
+      setDiscoveredAccounts((current) => current.filter((item) => item.id !== account.id))
+    } catch (error) {
+      setAccountsError(error instanceof Error ? error.message : '删除适配器账号失败')
+    } finally {
+      setMutatingAccountId(null)
+    }
+  }
+
   const toggleDiscoveredAccount = async (account: BotPlatformAccount) => {
     setMutatingAccountId(account.id)
     setAccountsError('')
@@ -2985,11 +3052,11 @@ export const BotPlatformAccountsHook: FieldHookComponent = ({
                   type="button"
                   disabled={mutatingAccountId === account.id}
                   className="text-muted-foreground/45 hover:text-destructive focus-visible:ring-ring inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md transition-colors focus-visible:ring-2 focus-visible:outline-none disabled:pointer-events-none disabled:opacity-50"
-                  aria-label="排除身份"
-                  title="排除身份"
-                  onClick={() => void toggleDiscoveredAccount(account)}
+                  aria-label="删除账号"
+                  title="删除账号记录（适配器再次上报时会重新发现）"
+                  onClick={() => void deleteDiscoveredAccount(account)}
                 >
-                  <EyeOff className="h-4 w-4" />
+                  <Trash2 className="h-4 w-4" />
                 </button>
               </div>
             ))}

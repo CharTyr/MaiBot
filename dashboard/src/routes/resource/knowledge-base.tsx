@@ -10,9 +10,6 @@ import {
   MoreHorizontal,
   RefreshCw,
   RotateCcw,
-  SlidersHorizontal,
-  Upload,
-  X,
 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
@@ -78,7 +75,6 @@ import { ProfileSearchPanel } from './knowledge-base/tabs/ProfileSearchPanel'
 import { TuningTab } from './knowledge-base/tabs/TuningTab'
 import { KnowledgeGraphPage } from './knowledge-graph'
 
-const MEMORY_QUICK_START_DISMISSED_KEY = 'memory-quick-start-dismissed'
 type MemoryConsoleTab =
   | 'records'
   | 'images'
@@ -512,12 +508,6 @@ export function KnowledgeBasePage() {
   const deepLinkRef = useRef<KnowledgeBaseDeepLinkState>(readKnowledgeBaseDeepLink())
   const [activeTab, setActiveTab] = useState<MemoryConsoleTab>(deepLinkRef.current.tab)
   const [runtimeStatusDialogOpen, setRuntimeStatusDialogOpen] = useState(false)
-  const [quickStartVisible, setQuickStartVisible] = useState(() => {
-    if (typeof window === 'undefined') {
-      return true
-    }
-    return window.localStorage.getItem(MEMORY_QUICK_START_DISMISSED_KEY) !== 'true'
-  })
   const [visitedMemoryTabs, setVisitedMemoryTabs] = useState<Set<MemoryConsoleTab>>(
     () => new Set<MemoryConsoleTab>([deepLinkRef.current.tab])
   )
@@ -567,7 +557,7 @@ export function KnowledgeBasePage() {
   })
 
   // 运行时配置：服务于概览区/图谱，默认即拉取（非懒加载）；自检与向量重建一并下沉
-  const memoryRuntime = useMemoryRuntimeConfig()
+  const memoryRuntime = useMemoryRuntimeConfig(runtimeStatusDialogOpen)
   const { runtimeConfig } = memoryRuntime
 
   // 删除领域：来源/操作列表懒加载、操作详情、源选择、删除预览-执行（usePendingOperation）、恢复
@@ -983,11 +973,6 @@ export function KnowledgeBasePage() {
     ]
   }, [runtimeConfig])
 
-  const dismissQuickStart = useCallback(() => {
-    window.localStorage.setItem(MEMORY_QUICK_START_DISMISSED_KEY, 'true')
-    setQuickStartVisible(false)
-  }, [])
-
   const shouldRenderMemoryTab = (tab: MemoryConsoleTab) =>
     activeTab === tab || visitedMemoryTabs.has(tab)
   const shouldShowPanelFallback = (tab: LoadableMemoryTab) => !loadedPanelDataRef.current.has(tab)
@@ -1022,22 +1007,6 @@ export function KnowledgeBasePage() {
                 <DialogDescription>查看长期记忆运行状态、向量配置和数据目录。</DialogDescription>
               </DialogHeader>
               <div className="flex flex-wrap items-center justify-end gap-2">
-                {runtimeConfig?.vector_rebuild_required ? (
-                  <Button
-                    variant="destructive"
-                    size="sm"
-                    onClick={() => void memoryRuntime.openVectorRebuildDialog()}
-                    disabled={memoryRuntime.vectorRebuilding}
-                  >
-                    <RotateCcw
-                      className={cn(
-                        'mr-2 h-4 w-4',
-                        memoryRuntime.vectorRebuilding && 'animate-spin'
-                      )}
-                    />
-                    重建向量
-                  </Button>
-                ) : null}
                 <Button variant="outline" size="sm" onClick={() => void loadPage()}>
                   <RefreshCw className="mr-2 h-4 w-4" />
                   刷新数据
@@ -1105,6 +1074,68 @@ export function KnowledgeBasePage() {
                   暂无记忆状态数据，请刷新后重试。
                 </div>
               )}
+              <div className="space-y-2 border-t pt-3">
+                <div className="text-sm font-medium">已保存向量库</div>
+                <p className="text-muted-foreground text-xs">
+                  切换模型时会保留旧库供再次使用。删除未使用的库只清理向量，记忆内容仍会保留。
+                </p>
+                {memoryRuntime.vectorSpacesError ? (
+                  <p className="text-destructive text-sm">{memoryRuntime.vectorSpacesError}</p>
+                ) : memoryRuntime.vectorSpacesLoading ? (
+                  <p className="text-muted-foreground text-sm">正在读取向量库…</p>
+                ) : memoryRuntime.vectorSpaces.length === 0 ? (
+                  <p className="text-muted-foreground text-sm">暂无已保存的模型向量库。</p>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead className="text-muted-foreground border-b">
+                        <tr>
+                          <th className="py-2 font-medium">模型、服务商</th>
+                          <th className="px-2 font-medium">维度</th>
+                          <th className="px-2 font-medium">向量数</th>
+                          <th className="px-2 font-medium">占用</th>
+                          <th className="px-2 font-medium">状态</th>
+                          <th className="text-right font-medium">操作</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {memoryRuntime.vectorSpaces.map((space) => (
+                          <tr key={space.space_id} className="border-b last:border-0">
+                            <td className="max-w-64 py-2">
+                              <div className="truncate" title={space.embedding_fingerprint.model_identifier}>
+                                {space.embedding_fingerprint.model_identifier || space.embedding_fingerprint.model || '未知模型'}
+                              </div>
+                              <div className="text-muted-foreground truncate">
+                                {space.embedding_fingerprint.provider || '未知服务商'}
+                                {space.last_used_at ? ` · ${new Date(space.last_used_at * 1000).toLocaleString()}` : ''}
+                              </div>
+                            </td>
+                            <td className="px-2 tabular-nums">{space.embedding_fingerprint.dimension ?? '-'}</td>
+                            <td className="px-2 tabular-nums">{space.vector_count.toLocaleString()}</td>
+                            <td className="px-2 whitespace-nowrap tabular-nums">{(space.size_bytes / 1024 / 1024).toFixed(1)} MB</td>
+                            <td className="px-2 whitespace-nowrap">
+                              {space.state === 'active' ? '使用中' : space.state === 'syncing' ? '同步中' : '未使用'}
+                            </td>
+                            <td className="text-right">
+                              {space.can_delete ? (
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
+                                  className="text-destructive"
+                                  disabled={memoryRuntime.deletingSpaceId !== null}
+                                  onClick={() => void memoryRuntime.deleteVectorSpace(space.space_id)}
+                                >
+                                  {memoryRuntime.deletingSpaceId === space.space_id ? '删除中…' : '删除'}
+                                </Button>
+                              ) : <span className="text-muted-foreground">—</span>}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
             </DialogContent>
           </Dialog>
 
@@ -1124,7 +1155,7 @@ export function KnowledgeBasePage() {
                 <Alert variant={runtimeConfig?.vector_rebuild_required ? 'destructive' : 'default'}>
                   <AlertDescription>
                     {runtimeConfig?.vector_rebuild_message ||
-                      '这个操作会替换现有向量库，适合更换 embedding 模型或维度后执行。'}
+                      '这个操作会重新生成当前模型的向量库，其他模型的库会继续保留。模型切换后会自动同步，无需手动重建。'}
                   </AlertDescription>
                 </Alert>
                 <div className="grid gap-2 sm:grid-cols-3">
@@ -1161,70 +1192,6 @@ export function KnowledgeBasePage() {
               </DialogFooter>
             </DialogContent>
           </Dialog>
-
-          {/* 快速开始 Hero —— 给新用户明确的"先做什么" */}
-          {quickStartVisible && (
-            <AccentPanel
-              showRetroStripes={false}
-              className="border-primary/20 from-primary/10 via-primary/5 relative overflow-hidden rounded-xl border bg-gradient-to-br to-transparent shadow-sm"
-              contentClassName="p-4 pr-11"
-            >
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon"
-                className="text-muted-foreground hover:text-foreground absolute top-3 right-3 h-7 w-7"
-                onClick={dismissQuickStart}
-                aria-label="关闭快速开始"
-                title="关闭快速开始"
-              >
-                <X className="h-4 w-4" />
-              </Button>
-              <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
-                <div className="space-y-1.5 lg:max-w-sm">
-                  <h2 className="text-lg leading-tight font-semibold">快速开始：先从这两件事入手</h2>
-                  <p className="text-muted-foreground text-sm">
-                    不知道该做什么？挑一个最常用的入口，下面的标签页里有更详细的设置。
-                  </p>
-                </div>
-                <div className="grid w-full gap-2 sm:grid-cols-2 lg:max-w-2xl">
-                  <button
-                    type="button"
-                    onClick={() => switchMemoryTab('import')}
-                    className="group border-border/70 bg-background/80 hover:border-primary/50 hover:bg-background flex items-start gap-2 rounded-lg border p-3 text-left transition hover:shadow-md"
-                  >
-                    <div className="bg-primary/10 text-primary flex-none rounded-lg p-2 transition-transform group-hover:scale-105">
-                      <Upload className="h-4 w-4" />
-                    </div>
-                    <div className="min-w-0">
-                      <div className="text-sm font-semibold">导入或导出资料</div>
-                      <div className="text-muted-foreground mt-0.5 text-xs leading-relaxed">
-                        写入资料，或迁移可分享记忆包
-                      </div>
-                    </div>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setInspectionMode('tuning')
-                      switchMemoryTab('inspection', { mode: 'tuning' })
-                    }}
-                    className="group border-border/70 bg-background/80 hover:border-primary/50 hover:bg-background flex items-start gap-2 rounded-lg border p-3 text-left transition hover:shadow-md"
-                  >
-                    <div className="flex-none rounded-lg bg-amber-500/10 p-2 text-amber-500 transition-transform group-hover:scale-105">
-                      <SlidersHorizontal className="h-4 w-4" />
-                    </div>
-                    <div className="min-w-0">
-                      <div className="text-sm font-semibold">检索调优</div>
-                      <div className="text-muted-foreground mt-0.5 text-xs leading-relaxed">
-                        让回忆变得更准、更聪明
-                      </div>
-                    </div>
-                  </button>
-                </div>
-              </div>
-            </AccentPanel>
-          )}
 
           <Tabs
             value={activeTab}
@@ -1284,13 +1251,31 @@ export function KnowledgeBasePage() {
 
               {/* 「更多操作」省略号与标签同一行：self-stretch 让标签撑满该行，
                   h-8 定住行高，标签高度随之与按钮对齐 */}
+              {runtimeConfig?.vector_rebuild_required ? (
+                <Button
+                  variant="destructive"
+                  size="sm"
+                  className="ml-auto"
+                  title={runtimeConfig.vector_rebuild_message}
+                  onClick={() => void memoryRuntime.openVectorRebuildDialog()}
+                  disabled={memoryRuntime.vectorRebuilding}
+                >
+                  <RotateCcw
+                    className={cn(
+                      'mr-2 h-4 w-4',
+                      memoryRuntime.vectorRebuilding && 'animate-spin'
+                    )}
+                  />
+                  重建向量
+                </Button>
+              ) : null}
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
                   <Button
                     type="button"
                     variant="outline"
                     size="icon"
-                    className="ml-auto h-8 w-8"
+                    className={cn('h-8 w-8', !runtimeConfig?.vector_rebuild_required && 'ml-auto')}
                     aria-label="更多操作"
                     title="更多操作"
                   >

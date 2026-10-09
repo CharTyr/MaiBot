@@ -46,6 +46,7 @@ from src.llm_models.model_client.base_client import (
     client_registry,
 )
 from src.llm_models.generation_diagnostics import sanitize_diagnostic_url
+from src.llm_models.image_normalizer import normalize_context_images
 from src.llm_models.request_snapshot import (
     attach_request_snapshot,
     format_request_snapshot_log_info,
@@ -76,9 +77,9 @@ DATA_URI_LIMIT_PATTERN = re.compile(
 DATA_URI_RETRY_MARGIN_BYTES = 128 * 1024
 MIN_COMPRESSED_IMAGE_TARGET_SIZE_BYTES = 512 * 1024
 EMPTY_TASK_FALLBACKS = {
-    "expression_use": "utils",
+    "fast_model": "utils",
     "learner": "utils",
-    "mid_memory": "planner",
+    "mid_memory": "fast_model",
 }
 EMBEDDING_TASK_NAMES = {"embedding", "image_embedding"}
 """嵌入类任务：向量空间必须保持一致，因此忽略配置里的选择策略，始终按配置顺序取第一个可用模型"""
@@ -121,6 +122,8 @@ class LLMOrchestrator:
             model: (0, 0, 0) for model in self.model_for_task.model_list
         }
         """模型使用量记录，用于进行负载均衡，对应为(total_tokens, penalty, usage_penalty)，惩罚值是为了能在某个模型请求不给力或正在被使用的时候进行调整"""
+        self._explicit_model_usage: Dict[str, Tuple[int, int, int]] = {}
+        """显式指定但不在任务 model_list 中的模型使用量；与 model_usage 分开存放，避免刷新时丢失且不参与自动选择"""
 
     def _resolve_effective_session_id(self, session_id: str = "") -> str:
         """解析本次请求用于统计归属的聊天流 ID。"""
@@ -143,14 +146,19 @@ class LLMOrchestrator:
         task_config = getattr(model_task_config, self.task_name, None)
         if not isinstance(task_config, TaskConfig):
             raise ValueError(f"未找到名为 '{self.task_name}' 的任务配置")
-        if not any(str(model_name).strip() for model_name in task_config.model_list):
-            fallback_task_name = EMPTY_TASK_FALLBACKS.get(self.task_name, "")
+        effective_task_name = self.task_name
+        # 按任务继用链解析，确保 mid_memory 留空时也遵循 fast_model -> utils。
+        while not any(str(model_name).strip() for model_name in task_config.model_list):
+            fallback_task_name = EMPTY_TASK_FALLBACKS.get(effective_task_name, "")
             if fallback_task_name:
                 fallback_task_config = getattr(model_task_config, fallback_task_name, None)
                 if isinstance(fallback_task_config, TaskConfig):
-                    return fallback_task_config
+                    task_config = fallback_task_config
+                    effective_task_name = fallback_task_name
+                    continue
             if self.task_name == "image_embedding":
                 raise ValueError("图片嵌入任务未配置模型，请在 image_embedding 中指定支持图片嵌入的模型")
+            break
         return task_config
 
     def _refresh_task_config(self) -> TaskConfig:
@@ -163,8 +171,29 @@ class LLMOrchestrator:
         if latest is not self.model_for_task:
             self.model_for_task = latest
         if list(self.model_usage.keys()) != latest.model_list:
-            self.model_usage = {model: self.model_usage.get(model, (0, 0, 0)) for model in latest.model_list}
+            # 不在新列表中的模型可能仍有进行中的请求，移入显式模型记录而不是丢弃
+            merged_usage = {**self._explicit_model_usage, **self.model_usage}
+            self.model_usage = {model: merged_usage.get(model, (0, 0, 0)) for model in latest.model_list}
+            self._explicit_model_usage = {
+                model: usage for model, usage in merged_usage.items() if model not in self.model_usage
+            }
         return self.model_for_task
+
+    def _adjust_model_usage(
+        self,
+        model_name: str,
+        tokens_delta: int = 0,
+        penalty_delta: int = 0,
+        usage_penalty_delta: int = 0,
+    ) -> None:
+        """更新指定模型的使用量记录。"""
+        usage_store = self.model_usage if model_name in self.model_usage else self._explicit_model_usage
+        total_tokens, penalty, usage_penalty = usage_store[model_name]
+        usage_store[model_name] = (
+            total_tokens + tokens_delta,
+            penalty + penalty_delta,
+            usage_penalty + usage_penalty_delta,
+        )
 
     @staticmethod
     def _can_retry_with_compressed_images(
@@ -885,9 +914,11 @@ class LLMOrchestrator:
             if exclude_models and requested_model_name in exclude_models:
                 raise RuntimeError(f"指定模型 '{requested_model_name}' 已在本次请求中尝试失败")
             TempMethodsLLMUtils.get_model_info_by_name(requested_model_name)
-            if requested_model_name not in self.model_usage:
-                self.model_usage[requested_model_name] = (0, 0, 0)
-            available_models = {requested_model_name: self.model_usage.get(requested_model_name, (0, 0, 0))}
+            if requested_model_name in self.model_usage:
+                requested_usage = self.model_usage[requested_model_name]
+            else:
+                requested_usage = self._explicit_model_usage.setdefault(requested_model_name, (0, 0, 0))
+            available_models = {requested_model_name: requested_usage}
 
         if not available_models:
             raise RuntimeError("没有可用的模型可供选择。所有模型均已尝试失败。")
@@ -929,8 +960,7 @@ class LLMOrchestrator:
         api_provider = TempMethodsLLMUtils.get_provider_by_name(model_info.api_provider)
         client = client_registry.get_client_class_instance(api_provider)
         logger.debug(f"选择请求模型: {model_info.name} (策略: {strategy})")
-        total_tokens, penalty, usage_penalty = self.model_usage[model_info.name]
-        self.model_usage[model_info.name] = (total_tokens, penalty, usage_penalty + 1)
+        self._adjust_model_usage(model_info.name, usage_penalty_delta=1)
         return model_info, api_provider, client
 
     def _record_success_generation_attempt(
@@ -1000,12 +1030,13 @@ class LLMOrchestrator:
         original_response_request = request if isinstance(request, ResponseRequest) else None
         active_request: ClientRequest = request
 
-        def ensure_attempt_snapshot(error: Exception) -> None:
+        async def ensure_attempt_snapshot(error: Exception) -> None:
             """确保内置或插件 Provider 的每次失败都有统一快照记录。"""
 
             if has_request_snapshot(error):
                 return
-            snapshot_path = save_failed_request_snapshot(
+            snapshot_path = await asyncio.to_thread(
+                save_failed_request_snapshot,
                 api_provider=api_provider,
                 client_type=api_provider.client_type,
                 error=error,
@@ -1036,10 +1067,10 @@ class LLMOrchestrator:
                     request=active_request,
                     response=response,
                 )
-                mark_request_succeeded(active_request, response)
+                await asyncio.to_thread(mark_request_succeeded, active_request, response)
                 return response
             except EmptyResponseException as e:
-                ensure_attempt_snapshot(e)
+                await ensure_attempt_snapshot(e)
                 # 空回复：通常为临时问题，单独记录并重试
                 original_error_info = self._get_original_error_info(e)
                 retry_remain -= 1
@@ -1060,11 +1091,11 @@ class LLMOrchestrator:
                     reason="模型返回空回复",
                     retry_interval=api_provider.retry_interval,
                 )
-                update_failed_request_attempt(e, status="retrying", retry_interval=api_provider.retry_interval)
+                await asyncio.to_thread(update_failed_request_attempt, e, status="retrying", retry_interval=api_provider.retry_interval)
                 await asyncio.sleep(api_provider.retry_interval)
 
             except NetworkConnectionError as e:
-                ensure_attempt_snapshot(e)
+                await ensure_attempt_snapshot(e)
                 # 网络错误：单独记录并重试
                 # 尝试从链式异常中获取原始错误信息以诊断具体原因
                 original_error_info = self._get_original_error_info(e)
@@ -1109,11 +1140,11 @@ class LLMOrchestrator:
                     reason="网络错误",
                     retry_interval=api_provider.retry_interval,
                 )
-                update_failed_request_attempt(e, status="retrying", retry_interval=api_provider.retry_interval)
+                await asyncio.to_thread(update_failed_request_attempt, e, status="retrying", retry_interval=api_provider.retry_interval)
                 await asyncio.sleep(api_provider.retry_interval)
 
             except RespNotOkException as e:
-                ensure_attempt_snapshot(e)
+                await ensure_attempt_snapshot(e)
                 original_error_info = self._get_original_error_info(e)
                 task_display = self.request_type or "未知任务"
 
@@ -1141,7 +1172,7 @@ class LLMOrchestrator:
                         reason=f"HTTP {e.status_code}",
                         retry_interval=api_provider.retry_interval,
                     )
-                    update_failed_request_attempt(e, status="retrying", retry_interval=api_provider.retry_interval)
+                    await asyncio.to_thread(update_failed_request_attempt, e, status="retrying", retry_interval=api_provider.retry_interval)
                     await asyncio.sleep(api_provider.retry_interval)
                     continue
 
@@ -1158,7 +1189,7 @@ class LLMOrchestrator:
                         img_target_size=target_size,
                     )
                     active_request = active_request.copy_with(context_items=compressed_messages)
-                    update_failed_request_attempt(e, status="retrying")
+                    await asyncio.to_thread(update_failed_request_attempt, e, status="retrying")
                     continue
 
                 if e.status_code == 413 and can_retry_with_compression:
@@ -1168,7 +1199,7 @@ class LLMOrchestrator:
                     # 压缩消息本身不消耗重试次数
                     compressed_messages = compress_messages(active_request.context_items)
                     active_request = active_request.copy_with(context_items=compressed_messages)
-                    update_failed_request_attempt(e, status="retrying")
+                    await asyncio.to_thread(update_failed_request_attempt, e, status="retrying")
                     continue
 
                 # 不可重试的HTTP错误
@@ -1178,7 +1209,7 @@ class LLMOrchestrator:
                 raise ModelAttemptFailed(f"模型 '{model_info.name}' 遇到硬错误", original_exception=e) from e
 
             except RespParseException as e:
-                ensure_attempt_snapshot(e)
+                await ensure_attempt_snapshot(e)
                 original_error_info = self._get_original_error_info(e)
                 retry_remain -= 1
                 task_display = self.request_type or "未知任务"
@@ -1199,14 +1230,14 @@ class LLMOrchestrator:
                     reason="响应解析失败",
                     retry_interval=api_provider.retry_interval,
                 )
-                update_failed_request_attempt(e, status="retrying", retry_interval=api_provider.retry_interval)
+                await asyncio.to_thread(update_failed_request_attempt, e, status="retrying", retry_interval=api_provider.retry_interval)
                 await asyncio.sleep(api_provider.retry_interval)
 
             except ReqAbortException:
                 raise
 
             except Exception as e:
-                ensure_attempt_snapshot(e)
+                await ensure_attempt_snapshot(e)
                 logger.error(traceback.format_exc())
 
                 original_error_info = self._get_original_error_info(e)
@@ -1248,7 +1279,8 @@ class LLMOrchestrator:
                 model_name=model_name,
                 timeout_s=timeout_s,
             )
-            snapshot_path = save_failed_request_snapshot(
+            snapshot_path = await asyncio.to_thread(
+                save_failed_request_snapshot,
                 api_provider=api_provider,
                 client_type=api_provider.client_type,
                 error=timeout_error,
@@ -1327,6 +1359,9 @@ class LLMOrchestrator:
                 else:
                     context_items = context_result
             try:
+                if request_type == RequestType.RESPONSE and context_items:
+                    # 图片解码、缩放及切图在线程池执行，避免阻塞 Bot 或 WebUI 事件循环。
+                    context_items = await asyncio.to_thread(normalize_context_images, context_items)
                 request = self._build_client_request(
                     request_type=request_type,
                     model_info=model_info,
@@ -1358,10 +1393,8 @@ class LLMOrchestrator:
                 )
                 if self.request_type.startswith("maisaka."):
                     logger.debug(f"LLMOrchestrator[{self.request_type}] 模型 model={model_info.name} 已返回 API 响应")
-                total_tokens, penalty, usage_penalty = self.model_usage[model_info.name]
-                if response_usage := response.usage:
-                    total_tokens += response_usage.total_tokens
-                self.model_usage[model_info.name] = (total_tokens, penalty, usage_penalty - 1)
+                response_tokens = response.usage.total_tokens if response.usage else 0
+                self._adjust_model_usage(model_info.name, tokens_delta=response_tokens, usage_penalty_delta=-1)
                 return LLMExecutionResult(
                     api_response=response,
                     model_info=model_info,
@@ -1369,8 +1402,7 @@ class LLMOrchestrator:
                 )
 
             except ReqAbortException as e:
-                total_tokens, penalty, usage_penalty = self.model_usage[model_info.name]
-                self.model_usage[model_info.name] = (total_tokens, penalty, usage_penalty - 1)
+                self._adjust_model_usage(model_info.name, usage_penalty_delta=-1)
                 if self.request_type.startswith("maisaka."):
                     logger.debug(
                         f"LLMOrchestrator[{self.request_type}] 模型 model={model_info.name} 的请求已被外部信号中断"
@@ -1380,7 +1412,8 @@ class LLMOrchestrator:
             except ModelAttemptFailed as e:
                 last_exception = e.original_exception or e
                 if not has_request_snapshot(last_exception):
-                    snapshot_path = save_failed_request_snapshot(
+                    snapshot_path = await asyncio.to_thread(
+                        save_failed_request_snapshot,
                         api_provider=api_provider,
                         client_type=api_provider.client_type,
                         error=last_exception,
@@ -1392,11 +1425,10 @@ class LLMOrchestrator:
                     )
                     attach_request_snapshot(last_exception, snapshot_path)
                 logger.warning(f"模型 '{model_info.name}' 尝试失败，切换到下一个模型。原因: {e}")
-                total_tokens, penalty, usage_penalty = self.model_usage[model_info.name]
-                self.model_usage[model_info.name] = (total_tokens, penalty + 1, usage_penalty - 1)
+                self._adjust_model_usage(model_info.name, penalty_delta=1, usage_penalty_delta=-1)
                 failed_models_this_request.add(model_info.name)
                 if model_index < max_attempts - 1:
-                    update_failed_request_attempt(last_exception, status="switching_model")
+                    await asyncio.to_thread(update_failed_request_attempt, last_exception, status="switching_model")
 
                 if isinstance(last_exception, RespNotOkException) and last_exception.status_code == 400:
                     logger.warning("收到客户端错误 (400)，跳过当前模型并继续尝试其他模型。")
@@ -1404,7 +1436,7 @@ class LLMOrchestrator:
 
         logger.error(f"所有 {max_attempts} 个模型均尝试失败。")
         if last_exception:
-            mark_request_final_failure(last_exception)
+            await asyncio.to_thread(mark_request_final_failure, last_exception)
             self._schedule_llm_error_event(
                 model_name=last_model_name,
                 message=str(last_exception),

@@ -17,8 +17,6 @@ def _make_generator(monkeypatch):
     gen = BaseMaisakaReplyGenerator(
         llm_client_cls=_StubLLMClient,
         load_prompt_func=lambda *args, **kwargs: "测试系统提示",
-        enable_visual_message=False,
-        replyer_mode="text",
     )
     monkeypatch.setattr(
         "src.chat.replyer.maisaka_generator_base.global_config",

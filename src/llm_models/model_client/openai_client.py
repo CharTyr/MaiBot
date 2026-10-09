@@ -161,6 +161,28 @@ CHAT_COMPLETIONS_RESERVED_EXTRA_BODY_KEYS = {
 }
 """由当前客户端显式承载、不应再落入 `extra_body` 的字段集合。"""
 
+_SDK_AUTH_PLACEHOLDER_API_KEY = "maibot-sdk-auth-disabled"
+"""鉴权不交给 SDK 时传给 `AsyncOpenAI` 的占位密钥。
+
+OpenAI SDK 2.34+ 构造时拒绝空 `api_key`，且每次请求要么带 `Authorization` 头、要么显式省略它；
+占位密钥只用于通过构造校验，它生成的 `Authorization` 头会被自定义鉴权头覆盖或在请求时被省略。"""
+
+_AUTHORIZATION_HEADER = "Authorization"
+
+
+def _canonicalize_authorization_header(headers: Dict[str, str]) -> Dict[str, str]:
+    """把任意大小写的 Authorization 请求头统一为标准写法。
+
+    SDK 按精确键名合并请求头：大小写不同的同名头会与占位密钥生成的 `Authorization` 头同时发出，
+    或被请求级的省略标记误删，所以先统一键名。
+    """
+
+    return {
+        (_AUTHORIZATION_HEADER if key.lower() == _AUTHORIZATION_HEADER.lower() else key): value
+        for key, value in headers.items()
+    }
+
+
 _MODELS_REQUIRING_MAX_COMPLETION_TOKENS: Set[Tuple[str, str]] = set()
 """记录本进程内已确认「仅支持 max_completion_tokens」的模型，键为 (base_url, model_identifier)。
 命中后直接使用 max_completion_tokens，避免重复触发首次失败重试。"""
@@ -383,36 +405,28 @@ def _get_portable_text_part(part: Any) -> str | None:
     return None
 
 
-def _convert_text_only_message_content(
-    message: SystemMessageItem | AssistantMessageItem,
-) -> str | List[ChatCompletionContentPartTextParam]:
+def _convert_text_only_message_content(message: SystemMessageItem | AssistantMessageItem) -> str:
     """将仅允许文本的消息转换为 OpenAI 兼容内容。
+
+    部分 OpenAI 兼容服务（如阿里云百炼）只接受字符串形式的 system content，
+    因此无论消息由几个文本片段组成，都按顺序直接拼接为一个字符串发送。
 
     Args:
         message: 内部统一消息对象。
 
     Returns:
-        str | List[ChatCompletionContentPartTextParam]: 文本内容结构。
+        str: 拼接后的文本内容。
 
     Raises:
         ValueError: 当消息中包含非文本片段时抛出。
     """
-    if not message.parts:
-        return ""
-    if len(message.parts) == 1 and (single_part_text := _get_portable_text_part(message.parts[0])) is not None:
-        return single_part_text
-
-    content: List[ChatCompletionContentPartTextParam] = []
+    text_parts: List[str] = []
     for part in message.parts:
         part_text = _get_portable_text_part(part)
         if part_text is None:
             raise ValueError(f"{message.role.value} 消息仅支持文本片段")
-        if not part_text.strip():
-            continue
-        content.append(_build_text_content_part(part_text))
-    if not content:
-        return ""
-    return content
+        text_parts.append(part_text)
+    return "".join(text_parts)
 
 
 def _convert_user_message_content(message: UserMessageItem) -> str | List[ChatCompletionContentPartParam]:
@@ -424,8 +438,13 @@ def _convert_user_message_content(message: UserMessageItem) -> str | List[ChatCo
     Returns:
         str | List[ChatCompletionContentPartParam]: 用户消息内容结构。
     """
-    if len(message.parts) == 1 and isinstance(message.parts[0], ContextTextPart):
-        return message.parts[0].text
+    # 纯文本消息统一发送字符串：部分 OpenAI 兼容服务（如阿里云百炼）只接受字符串 content，
+    # 收到多段 text 数组会返回 400 "Input should be a valid string"。
+    # 文本片段是同一条消息按组件顺序切分出的连续内容，片段自身已带有所需的空白与换行，
+    # 因此与 get_item_text 一致地直接拼接，不额外插入分隔符；含图片时仍需使用数组。
+    text_parts = [part.text for part in message.parts if isinstance(part, ContextTextPart)]
+    if len(text_parts) == len(message.parts):
+        return "".join(text_parts)
 
     content: List[ChatCompletionContentPartParam] = []
     for part in message.parts:
@@ -1455,16 +1474,37 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
         self.reasoning_parse_mode = _normalize_reasoning_parse_mode(api_provider.reasoning_parse_mode)
         self.reasoning_key = _build_reasoning_key(api_provider)
         self.tool_argument_parse_mode = _normalize_tool_argument_parse_mode(api_provider.tool_argument_parse_mode)
+        default_headers = _canonicalize_authorization_header(client_config.default_headers)
+        # api_key 为空表示鉴权不交给 SDK（none/header/query 或自定义 Bearer 前缀）；
+        # 此时若没有自定义 Authorization 头覆盖占位密钥，每次请求都要显式省略它
+        self._omit_sdk_authorization = not client_config.api_key and _AUTHORIZATION_HEADER not in default_headers
         self.client = AsyncOpenAI(
-            api_key=client_config.api_key,
+            api_key=client_config.api_key or _SDK_AUTH_PLACEHOLDER_API_KEY,
             organization=api_provider.organization,
             project=api_provider.project,
             base_url=client_config.base_url,
             timeout=api_provider.timeout,
-            max_retries=api_provider.max_retry,
-            default_headers=client_config.default_headers or None,
+            # 重试统一由 LLMOrchestrator 外层循环按 api_provider.max_retry 负责（计数、日志、retry_interval）；
+            # SDK 内部再重试会与外层嵌套，使超时请求被重复发送并重复计费输出 token（#1769）
+            max_retries=0,
+            default_headers=default_headers or None,
             default_query=client_config.default_query or None,
         )
+
+    def _build_request_headers(self, extra_headers: Dict[str, str]) -> Dict[str, str | Omit] | None:
+        """构造单次请求的附加请求头。
+
+        Args:
+            extra_headers: 模型 `extra_params` 中声明的附加请求头。
+
+        Returns:
+            Dict[str, str | Omit] | None: 传给 SDK 的 `extra_headers`；鉴权不交给 SDK 时
+            会显式省略占位密钥生成的 `Authorization` 头。
+        """
+        request_headers: Dict[str, str | Omit] = dict(_canonicalize_authorization_header(extra_headers))
+        if self._omit_sdk_authorization:
+            request_headers.setdefault(_AUTHORIZATION_HEADER, omit)
+        return request_headers or None
 
     def _build_default_stream_response_handler(
         self,
@@ -1626,7 +1666,7 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
                             max_tokens=max_tokens_argument,
                             stream=True,
                             response_format=openai_response_format,
-                            extra_headers=request_overrides.extra_headers or None,
+                            extra_headers=self._build_request_headers(request_overrides.extra_headers),
                             extra_query=request_overrides.extra_query or None,
                             extra_body=extra_body or None,
                         )
@@ -1651,7 +1691,7 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
                         max_tokens=max_tokens_argument,
                         stream=False,
                         response_format=openai_response_format,
-                        extra_headers=request_overrides.extra_headers or None,
+                        extra_headers=self._build_request_headers(request_overrides.extra_headers),
                         extra_query=request_overrides.extra_query or None,
                         extra_body=extra_body or None,
                     )
@@ -1695,7 +1735,8 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
             }
             return response, usage_record
         except (EmptyResponseException, RespParseException) as exc:
-            snapshot_path = save_failed_request_snapshot(
+            snapshot_path = await asyncio.to_thread(
+                save_failed_request_snapshot,
                 api_provider=self.api_provider,
                 client_type="openai",
                 error=exc,
@@ -1708,7 +1749,8 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
             attach_request_snapshot(exc, snapshot_path)
             raise
         except APIConnectionError as exc:
-            snapshot_path = save_failed_request_snapshot(
+            snapshot_path = await asyncio.to_thread(
+                save_failed_request_snapshot,
                 api_provider=self.api_provider,
                 client_type="openai",
                 error=exc,
@@ -1722,7 +1764,8 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
             attach_request_snapshot(wrapped_error, snapshot_path)
             raise wrapped_error from exc
         except APIStatusError as exc:
-            snapshot_path = save_failed_request_snapshot(
+            snapshot_path = await asyncio.to_thread(
+                save_failed_request_snapshot,
                 api_provider=self.api_provider,
                 client_type="openai",
                 error=exc,
@@ -1740,7 +1783,8 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
         except Exception as exc:
             if has_request_snapshot(exc):
                 raise
-            snapshot_path = save_failed_request_snapshot(
+            snapshot_path = await asyncio.to_thread(
+                save_failed_request_snapshot,
                 api_provider=self.api_provider,
                 client_type="openai",
                 error=exc,
@@ -1824,7 +1868,7 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
             raw_response = await self.client.embeddings.create(
                 model=model_info.model_identifier,
                 input=cast(Any, image_input),
-                extra_headers=request_overrides.extra_headers or None,
+                extra_headers=self._build_request_headers(request_overrides.extra_headers),
                 extra_query=request_overrides.extra_query or None,
                 extra_body=request_overrides.extra_body or None,
             )
@@ -1844,7 +1888,8 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
                     response.usage = self._build_usage_record(model_info, usage_record)
                 return response
 
-        snapshot_path = save_failed_request_snapshot(
+        snapshot_path = await asyncio.to_thread(
+            save_failed_request_snapshot,
             api_provider=self.api_provider,
             client_type="openai",
             error=wrapped_error,
@@ -1893,8 +1938,9 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
             },
         }
         options: Dict[str, Any] = {}
-        if native_request.extra_headers:
-            options["headers"] = native_request.extra_headers
+        request_headers = self._build_request_headers(native_request.extra_headers)
+        if request_headers:
+            options["headers"] = request_headers
         if native_request.extra_query:
             options["params"] = native_request.extra_query
         try:
@@ -1926,7 +1972,8 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
                     response.usage = self._build_usage_record(model_info, parsed.usage)
                 return response
 
-        snapshot_path = save_failed_request_snapshot(
+        snapshot_path = await asyncio.to_thread(
+            save_failed_request_snapshot,
             api_provider=self.api_provider,
             client_type="openai",
             error=wrapped_error,
@@ -1976,12 +2023,13 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
             raw_response = await self.client.embeddings.create(
                 model=model_info.model_identifier,
                 input=embedding_input,
-                extra_headers=request_overrides.extra_headers or None,
+                extra_headers=self._build_request_headers(request_overrides.extra_headers),
                 extra_query=request_overrides.extra_query or None,
                 extra_body=request_overrides.extra_body or None,
             )
         except APIConnectionError as exc:
-            snapshot_path = save_failed_request_snapshot(
+            snapshot_path = await asyncio.to_thread(
+                save_failed_request_snapshot,
                 api_provider=self.api_provider,
                 client_type="openai",
                 error=exc,
@@ -1995,7 +2043,8 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
             attach_request_snapshot(wrapped_error, snapshot_path)
             raise wrapped_error from exc
         except APIStatusError as exc:
-            snapshot_path = save_failed_request_snapshot(
+            snapshot_path = await asyncio.to_thread(
+                save_failed_request_snapshot,
                 api_provider=self.api_provider,
                 client_type="openai",
                 error=exc,
@@ -2011,7 +2060,8 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
         except Exception as exc:
             if has_request_snapshot(exc):
                 raise
-            snapshot_path = save_failed_request_snapshot(
+            snapshot_path = await asyncio.to_thread(
+                save_failed_request_snapshot,
                 api_provider=self.api_provider,
                 client_type="openai",
                 error=exc,
@@ -2027,7 +2077,8 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
         response = APIResponse()
         if not raw_response.data:
             exc = RespParseException(raw_response, "嵌入响应解析失败，缺少 embeddings 数据。")
-            snapshot_path = save_failed_request_snapshot(
+            snapshot_path = await asyncio.to_thread(
+                save_failed_request_snapshot,
                 api_provider=self.api_provider,
                 client_type="openai",
                 error=exc,
@@ -2086,12 +2137,13 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
             raw_response = await self.client.audio.transcriptions.create(
                 model=model_info.model_identifier,
                 file=audio_file,
-                extra_headers=request_overrides.extra_headers or None,
+                extra_headers=self._build_request_headers(request_overrides.extra_headers),
                 extra_query=request_overrides.extra_query or None,
                 extra_body=request_overrides.extra_body or None,
             )
         except APIConnectionError as exc:
-            snapshot_path = save_failed_request_snapshot(
+            snapshot_path = await asyncio.to_thread(
+                save_failed_request_snapshot,
                 api_provider=self.api_provider,
                 client_type="openai",
                 error=exc,
@@ -2105,7 +2157,8 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
             attach_request_snapshot(wrapped_error, snapshot_path)
             raise wrapped_error from exc
         except APIStatusError as exc:
-            snapshot_path = save_failed_request_snapshot(
+            snapshot_path = await asyncio.to_thread(
+                save_failed_request_snapshot,
                 api_provider=self.api_provider,
                 client_type="openai",
                 error=exc,
@@ -2121,7 +2174,8 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
         except Exception as exc:
             if has_request_snapshot(exc):
                 raise
-            snapshot_path = save_failed_request_snapshot(
+            snapshot_path = await asyncio.to_thread(
+                save_failed_request_snapshot,
                 api_provider=self.api_provider,
                 client_type="openai",
                 error=exc,
@@ -2137,7 +2191,8 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
         transcription_text = raw_response if isinstance(raw_response, str) else getattr(raw_response, "text", None)
         if not isinstance(transcription_text, str):
             exc = RespParseException(raw_response, "音频转写响应解析失败，缺少文本内容。")
-            snapshot_path = save_failed_request_snapshot(
+            snapshot_path = await asyncio.to_thread(
+                save_failed_request_snapshot,
                 api_provider=self.api_provider,
                 client_type="openai",
                 error=exc,

@@ -20,7 +20,7 @@ class _Runtime:
     def __init__(self) -> None:
         self._chat_history = []
         self.session_id = "test-session"
-        self.chat_stream = object()
+        self.chat_stream = SimpleNamespace(platform="qq", is_group_session=True, group_id=None, user_id=None)
         self.log_prefix = "[test]"
 
     def find_source_message_by_id(self, message_id: str):
@@ -128,7 +128,9 @@ async def test_upstream_mode_never_pushes_memory_reference_to_replyer(monkeypatc
     assert merge_calls == []
     assert captured_replyer.kwargs["reference_info"] == ""
     assert captured_replyer.kwargs["reply_tool_args"]["reply_reference"] == "当前话题：给爷爷买老头乐代步"
-    assert captured_replyer.kwargs["reply_reason"] == "Planner 的完整思维链"
+    # 上游行为（2026-10 sync 合入）：reply_reference 非空时 reply_reason 置空，
+    # 避免 planner 自由文本与 reference 重复进入 replyer。
+    assert captured_replyer.kwargs["reply_reason"] == ""
 
 
 def test_expression_query_uses_real_chat_when_planner_guidance_is_absent():

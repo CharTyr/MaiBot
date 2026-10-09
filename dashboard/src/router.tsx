@@ -56,6 +56,20 @@ const protectedRoute = createRoute({
   errorComponent: ({ error }) => <RouteErrorBoundary error={error} />,
 })
 
+const pluginWebUIRoute = createRoute({
+  getParentRoute: () => protectedRoute,
+  path: '/extensions/$pluginId/$pageId',
+  component: lazyRouteComponent(() => import('./routes/plugin-webui'), 'PluginWebUIPage'),
+})
+
+const pluginWebUIManagerRoute = createRoute({
+  getParentRoute: () => protectedRoute,
+  path: '/extensions',
+  beforeLoad: () => {
+    throw redirect({ to: '/plugin-config', hash: 'webui-extensions', replace: true })
+  },
+})
+
 // 首页路由
 const indexRoute = createRoute({
   getParentRoute: () => protectedRoute,
@@ -80,6 +94,15 @@ const replyEffectsRoute = createRoute({
 const botConfigRoute = createRoute({
   getParentRoute: () => protectedRoute,
   path: '/config/bot',
+  beforeLoad: ({ location }) => {
+    const params = new URLSearchParams(location.searchStr)
+    if (params.get('mode') !== 'webui') return
+    params.delete('mode')
+    const search = params.size ? `?${params.toString()}` : ''
+    // 兼容此前内嵌 WebUI 设置的链接，保留页签参数和 hash。
+    const hash = location.hash ? `#${location.hash.replace(/^#/, '')}` : ''
+    throw redirect({ href: `/settings${search}${hash}`, replace: true })
+  },
   component: lazyRouteComponent(() => import('./routes/config/bot'), 'BotConfigPage'),
 })
 
@@ -95,13 +118,6 @@ const promptManagementRoute = createRoute({
   getParentRoute: () => protectedRoute,
   path: '/config/prompts',
   component: lazyRouteComponent(() => import('./routes/config/prompts'), 'PromptManagementPage'),
-})
-
-// 配置路由 - 人设生成器（测试功能）
-const promptGeneratorRoute = createRoute({
-  getParentRoute: () => protectedRoute,
-  path: '/config/prompt-generator',
-  component: lazyRouteComponent(() => import('./routes/prompt-generator'), 'PromptGeneratorPage'),
 })
 
 // 资源管理路由 - 表情包管理
@@ -215,6 +231,9 @@ const chatEmbedRoute = createRoute({
 const pluginsEmbedRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/plugins/embed',
+  validateSearch: (search: Record<string, unknown>): { pluginId?: string } => ({
+    pluginId: typeof search.pluginId === 'string' ? search.pluginId.trim() || undefined : undefined,
+  }),
   component: lazyRouteComponent(
     () => import('./routes/plugins/embed'),
     'PluginMarketplaceEmbedPage'
@@ -225,6 +244,9 @@ const pluginsEmbedRoute = createRoute({
 const pluginsRoute = createRoute({
   getParentRoute: () => protectedRoute,
   path: '/plugins',
+  validateSearch: (search: Record<string, unknown>): { pluginId?: string } => ({
+    pluginId: typeof search.pluginId === 'string' ? search.pluginId.trim() || undefined : undefined,
+  }),
   component: lazyRouteComponent(
     () => import('./routes/plugins/PluginMarketplacePage'),
     'PluginMarketplacePage'
@@ -279,11 +301,13 @@ const pluginMirrorsRoute = createRoute({
   component: lazyRouteComponent(() => import('./routes/plugin-mirrors'), 'PluginMirrorsPage'),
 })
 
-// 设置页路由
+// 旧 MCP 地址统一进入插件扩展。
 const mcpSettingsRoute = createRoute({
   getParentRoute: () => protectedRoute,
   path: '/mcp-settings',
-  component: lazyRouteComponent(() => import('./routes/mcp-settings'), 'MCPSettingsPage'),
+  beforeLoad: () => {
+    throw redirect({ to: '/plugin-config' })
+  },
 })
 
 // 数据迁移与备份路由
@@ -349,13 +373,14 @@ const routeTree = rootRoute.addChildren([
   pluginConfigEmbedRoute,
   pluginMirrorsEmbedRoute,
   protectedRoute.addChildren([
+    pluginWebUIRoute,
+    pluginWebUIManagerRoute,
     indexRoute,
     statisticsRoute,
     replyEffectsRoute,
     botConfigRoute,
     modelConfigRoute,
     promptManagementRoute,
-    promptGeneratorRoute,
     emojiManagementRoute,
     expressionManagementRoute,
     jargonManagementRoute,

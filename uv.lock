@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.12"
 resolution-markers = [
     "python_full_version >= '3.14' and sys_platform == 'win32'",
@@ -838,7 +838,7 @@ wheels = [
 
 [[package]]
 name = "maibot"
-version = "1.3.2"
+version = "1.3.5"
 source = { editable = "." }
 dependencies = [
     { name = "ahocorasick-rs" },
@@ -852,6 +852,7 @@ dependencies = [
     { name = "httpx", extra = ["socks"] },
     { name = "jieba" },
     { name = "json-repair" },
+    { name = "jsonschema" },
     { name = "maibot-dashboard" },
     { name = "maibot-plugin-sdk" },
     { name = "maim-message" },
@@ -900,8 +901,9 @@ requires-dist = [
     { name = "httpx", extras = ["socks"] },
     { name = "jieba", specifier = ">=0.42.1" },
     { name = "json-repair", specifier = ">=0.60.1,<0.61" },
-    { name = "maibot-dashboard", specifier = "==1.8.0.dev20260930460" },
-    { name = "maibot-plugin-sdk", specifier = ">=2.8.2" },
+    { name = "jsonschema", specifier = ">=4.26.0,<5" },
+    { name = "maibot-dashboard", specifier = "==1.8.4.dev20261009492" },
+    { name = "maibot-plugin-sdk", specifier = ">=2.10.0" },
     { name = "maim-message", specifier = "==0.6.8" },
     { name = "mcp", specifier = ">=1.28.1,<2" },
     { name = "msgpack", specifier = ">=1.2.1" },
@@ -937,24 +939,24 @@ dev = [
 
 [[package]]
 name = "maibot-dashboard"
-version = "1.8.0.dev20260930460"
+version = "1.8.4.dev20261009492"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/3b/bd/9e1af45351ea17065c7ef92897dc85da8fa53cd522f9910fb18887edc6d0/maibot_dashboard-1.8.0.dev20260930460.tar.gz", hash = "sha256:9cf92e0600750f2f9135f4433e6b71eb8587018c5565905dc2716cea8da26362", size = 2718925, upload-time = "2026-09-30T10:34:39.585Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/3a/d4/f010f169626e837b5f5cc3000133cdeee503bdf93236fbf5f7d31ede0fb9/maibot_dashboard-1.8.4.dev20261009492.tar.gz", hash = "sha256:9909c75c4ceed11b9797b08d62d10eb71c83045f8c660ee5d5d2e62b75055144", size = 3038676, upload-time = "2026-10-09T08:01:44.388Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/3d/73/e948a09f92d1f95798b817300278d6cab69222a5cad95fdef703d9241392/maibot_dashboard-1.8.0.dev20260930460-py3-none-any.whl", hash = "sha256:553f74fe86c63da987f8c6a68a056ea7b8a91a502859d98bd043de5d455a502b", size = 2802867, upload-time = "2026-09-30T10:34:38.291Z" },
+    { url = "https://files.pythonhosted.org/packages/ac/07/da437c4a0564cb2a5b11f54ee59ec6c54f6f2ce722c0717124791a37d108/maibot_dashboard-1.8.4.dev20261009492-py3-none-any.whl", hash = "sha256:868e394c039d457a3c63bc9b2f56aa39fadad469ae54571e87cc429d5418b232", size = 3123880, upload-time = "2026-10-09T08:01:42.192Z" },
 ]
 
 [[package]]
 name = "maibot-plugin-sdk"
-version = "2.8.2"
+version = "2.10.0"
 source = { registry = "https://mirrors.aliyun.com/pypi/simple" }
 dependencies = [
     { name = "msgpack" },
     { name = "pydantic" },
 ]
-sdist = { url = "https://mirrors.aliyun.com/pypi/packages/7a/03/3211c8528228bd1f0bf324574a39a1de22a1bdf85e40838ed68d151baa14/maibot_plugin_sdk-2.8.2.tar.gz", hash = "sha256:a5849722fce32547cec2765db58588ad8dcd86d350dc25d8556edbf8c5806793" }
+sdist = { url = "https://mirrors.aliyun.com/pypi/packages/48/28/e4194b402b56dbdcf963a6eff14335572f24cdcac5c2b05395678f537e88/maibot_plugin_sdk-2.10.0.tar.gz", hash = "sha256:703a0eaa9811414541d7f4a87719a034dd2abaaa7a0a74f2a9b7055e0cca6946" }
 wheels = [
-    { url = "https://mirrors.aliyun.com/pypi/packages/df/38/5e1fb24d77ba6146136eb507c4bb5d3f9ba338ec40f03b8fac44132d9a62/maibot_plugin_sdk-2.8.2-py3-none-any.whl", hash = "sha256:d69c250d661f259cb3eb1b22ceb0e1e3640a04928f5a42abae82f46ec8ca4f79" },
+    { url = "https://mirrors.aliyun.com/pypi/packages/76/fa/052bee3b6f321a774dee214729c75576be829d8645264b3d4b883d45e759/maibot_plugin_sdk-2.10.0-py3-none-any.whl", hash = "sha256:8ca95e7301dcdbe86360beff19aa28e36b0dd2b585648c1c56eb5729b9767a73" },
 ]
 
 [[package]]

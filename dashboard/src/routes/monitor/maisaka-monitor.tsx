@@ -42,12 +42,13 @@ import {
 } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import type { Key, ReactNode } from 'react'
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardHeader, CardTitle } from '@/components/ui/card'
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { Separator } from '@/components/ui/separator'
@@ -72,7 +73,7 @@ import type {
   ToolExecutionEvent,
 } from '@/lib/maisaka-monitor-client'
 import type { SessionInfo, StageStatusInfo, TimelineEntry } from './use-maisaka-monitor'
-import { useMaisakaMonitor } from './use-maisaka-monitor'
+import { useMaisakaMonitorOverview, useMaisakaMonitorSession } from './use-maisaka-monitor'
 
 // ─── 工具函数 ──────────────────────────────────────────────────
 
@@ -726,7 +727,7 @@ function StageStatusPanel({
 
   if (!status) {
     return (
-      <div className="bg-muted/30 mb-1.5 flex min-w-0 items-center gap-2 overflow-x-auto rounded-md px-2 py-1">
+      <div data-maisaka-toolbar="true" className="bg-muted/30 mb-1.5 flex min-w-0 items-center gap-2 overflow-x-auto rounded-md px-2 py-1">
         {actions}
         <div className="text-muted-foreground shrink-0 text-xs whitespace-nowrap">
           当前聊天流暂无阶段状态
@@ -736,7 +737,7 @@ function StageStatusPanel({
   }
 
   return (
-    <div className="bg-background mb-1.5 flex min-w-0 items-center gap-2 overflow-x-auto rounded-md px-2 py-1">
+    <div data-maisaka-toolbar="true" className="bg-background mb-1.5 flex min-w-0 items-center gap-2 overflow-x-auto rounded-md px-2 py-1">
       {actions}
       <div className="flex shrink-0 items-center gap-1.5">
         <Badge variant="default" className="gap-1 border-0! px-1.5 text-[10px]">
@@ -834,6 +835,7 @@ function MessageMediaItem({ item }: { item: MaisakaMessageMedia }) {
     showOriginal && !inlineSource ? 'loading' : 'idle'
   )
   const [loadRequestId, setLoadRequestId] = useState(showOriginal && !inlineSource ? 1 : 0)
+  const [isPreviewOpen, setIsPreviewOpen] = useState(false)
   const label = item.kind === 'emoji' ? '表情包' : '图片'
 
   useEffect(() => {
@@ -873,59 +875,86 @@ function MessageMediaItem({ item }: { item: MaisakaMessageMedia }) {
   }, [inlineSource, label, loadRequestId, remoteSource])
 
   return (
-    <button
-      type="button"
-      className={cn(
-        'group max-w-full overflow-hidden rounded-md text-left transition-opacity hover:opacity-80'
-      )}
-      title={`点击切换为${showOriginal ? '识别文本' : '原文件'}`}
-      onClick={() => {
-        if (!canShowOriginal) {
-          return
-        }
-        if (!showOriginal) {
-          if (!inlineSource && !resolvedSource && loadState !== 'loading') {
-            setLoadState('loading')
-            setLoadRequestId((current) => current + 1)
-          }
-        }
-        setShowOriginal((current) => !current)
-      }}
-    >
-      {showOriginal ? (
-        resolvedSource ? (
-          <img
-            src={resolvedSource}
-            alt={`${label}原文件`}
-            className={cn(
-              'block rounded object-contain',
-              item.kind === 'emoji' ? 'max-h-24 max-w-24' : 'max-h-56 max-w-full'
+    <>
+      <div className="relative max-w-full rounded-md">
+        {showOriginal ? (
+          <button
+            type="button"
+            className="focus-visible:ring-ring block max-w-full cursor-zoom-in rounded-md text-left focus-visible:ring-2 disabled:cursor-default"
+            title={`放大查看${label}`}
+            aria-label={`放大查看${label}`}
+            disabled={!resolvedSource}
+            onClick={() => setIsPreviewOpen(true)}
+          >
+            {resolvedSource ? (
+              <img
+                src={resolvedSource}
+                alt={`${label}原文件`}
+                className={cn(
+                  'block rounded object-contain',
+                  item.kind === 'emoji' ? 'max-h-24 max-w-24' : 'max-h-56 max-w-full'
+                )}
+                onError={() => {
+                  setResolvedSource('')
+                  setLoadState('error')
+                }}
+              />
+            ) : loadState === 'error' ? (
+              <span className="text-destructive flex min-h-8 items-center gap-1.5 py-1 pr-9 pl-1 text-xs">
+                <ImageOff className="h-3.5 w-3.5 shrink-0" />
+                原文件读取失败
+              </span>
+            ) : (
+              <span className="text-muted-foreground flex min-h-8 items-center gap-1.5 py-1 pr-9 pl-1 text-xs">
+                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                正在读取{label}…
+              </span>
             )}
-            onError={() => {
-              setResolvedSource('')
-              setLoadState('error')
-            }}
-          />
-        ) : loadState === 'error' ? (
-          <span className="text-destructive flex min-h-8 items-center gap-1.5 px-1 text-xs">
-            <ImageOff className="h-3.5 w-3.5 shrink-0" />
-            原文件读取失败
-          </span>
+          </button>
         ) : (
-          <span className="text-muted-foreground flex min-h-8 items-center gap-1.5 px-1 text-xs">
-            <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
-            正在读取{label}…
+          <span className="text-muted-foreground flex min-h-8 max-w-sm items-center gap-1.5 py-1 pr-9 text-xs">
+            <ImageIcon className="h-3.5 w-3.5 shrink-0" />
+            <span className="min-w-0 break-words whitespace-pre-wrap">
+              {item.text || `[${label}]`}
+            </span>
           </span>
-        )
-      ) : (
-        <span className="text-muted-foreground flex max-w-sm items-center gap-1.5 text-xs">
-          <ImageIcon className="h-3.5 w-3.5 shrink-0" />
-          <span className="min-w-0 break-words whitespace-pre-wrap">
-            {item.text || `[${label}]`}
-          </span>
-        </span>
-      )}
-    </button>
+        )}
+        {canShowOriginal && (
+          <button
+            type="button"
+            className={cn(
+              'focus-visible:ring-ring absolute top-1 right-1 flex h-6 w-6 items-center justify-center rounded border text-xs font-medium shadow-sm focus-visible:ring-2',
+              showOriginal ? 'bg-background/90 text-foreground hover:bg-background' : 'bg-primary text-primary-foreground'
+            )}
+            title={`切换为${showOriginal ? '识别文本' : '原文件'}`}
+            aria-label={`切换为${showOriginal ? '识别文本' : '原文件'}`}
+            aria-pressed={!showOriginal}
+            onClick={() => {
+              if (!showOriginal && !inlineSource && !resolvedSource && loadState !== 'loading') {
+                setLoadState('loading')
+                setLoadRequestId((current) => current + 1)
+              }
+              setShowOriginal((current) => !current)
+            }}
+          >
+            文
+          </button>
+        )}
+      </div>
+      <Dialog open={isPreviewOpen} onOpenChange={setIsPreviewOpen}>
+        <DialogContent className="border-0 bg-black/95 p-2 text-white shadow-2xl [--dialog-width:72rem]">
+          <DialogTitle className="sr-only">{label}预览</DialogTitle>
+          <DialogDescription className="sr-only">正在查看放大的{label}。</DialogDescription>
+          <div className="flex max-h-[calc(100vh-3rem)] min-h-0 w-full items-center justify-center">
+            <img
+              src={resolvedSource}
+              alt={`${label}大图`}
+              className="max-h-[calc(100vh-4rem)] max-w-full rounded-md object-contain"
+            />
+          </div>
+        </DialogContent>
+      </Dialog>
+    </>
   )
 }
 
@@ -1181,6 +1210,16 @@ function PlannerResponseCard({ data }: { data: PlannerResponseEvent }) {
   )
 }
 
+function ModelNameBadge({ modelName }: { modelName?: string | null }) {
+  if (!modelName) return null
+
+  return (
+    <Badge variant="outline" className="min-w-0 max-w-full text-[10px] font-normal" title={modelName}>
+      <span className="max-w-64 truncate">模型: {modelName}</span>
+    </Badge>
+  )
+}
+
 function PlannerFinalizedCard({
   data,
   onOpenReasoning,
@@ -1198,6 +1237,7 @@ function PlannerFinalizedCard({
         <div data-maisaka-trace-meta="true" className="flex flex-wrap items-center gap-2">
           <Brain className="h-4 w-4 text-emerald-500" />
           <CardTitle className="text-sm font-medium">Planner</CardTitle>
+          <ModelNameBadge modelName={planner?.model_name} />
           <Badge variant="outline" className="ml-auto text-xs font-normal">
             {formatMs(planner?.duration_ms ?? 0)}
           </Badge>
@@ -1248,6 +1288,161 @@ function formatToolValue(value: unknown) {
 }
 
 type DisplayTool = MaisakaFinalizedToolResult & { status?: 'running' | 'pending' }
+
+type MonitorMessage = MessageIngestedEvent | MessageSentEvent
+type ReplyToolMessageProps = {
+  messages?: Map<string, MonitorMessage>
+  onJumpToMessage?: (messageId: string) => void
+}
+
+/** reply 的 at 和附图参数引用的是消息编号，按真实消息解析发送者与媒体。 */
+function ReplyToolArguments({
+  tool,
+  messages,
+  onJumpToMessage,
+}: ReplyToolMessageProps & {
+  tool: DisplayTool
+}) {
+  const args = tool.tool_args ?? {}
+  const messageId = String(args.msg_id ?? '')
+  const message = messages?.get(messageId)
+  const atTargets = Array.isArray(args.attach_at) ? args.attach_at : []
+  const pictures = Array.isArray(args.attach_pic) ? args.attach_pic : []
+  const intentLabels: Record<string, string> = {
+    focus: '表达重点',
+    reply_act: '回复目的',
+    scene: '场景',
+    tone: '语气',
+    prefer: '偏好',
+    avoid: '避免',
+  }
+  const handledArguments = new Set([
+    'msg_id',
+    'attach_at',
+    'attach_pic',
+    'expression_intent',
+    'reply_reference',
+    'set_quote',
+  ])
+
+  return (
+    <div className="space-y-2 text-xs">
+      <div className="flex flex-wrap items-center gap-2">
+        {messageId && (
+          <div className="min-w-0 max-w-xl [&>button]:mb-0 [&>div]:mb-0">
+          <ReplyPreviewBlock
+            onJumpToMessage={onJumpToMessage}
+            replyTo={{
+              message_id: messageId,
+              sender_name: message?.speaker_name ?? '',
+              content: message?.content ?? '',
+            }}
+          />
+          </div>
+        )}
+        {atTargets.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-muted-foreground">at 对象：</span>
+            {atTargets.map((target, index) => {
+            const targetId = String(target)
+            return (
+              <button
+                key={`${targetId}-${index}`}
+                type="button"
+                className="text-primary bg-primary/10 hover:bg-primary/20 rounded-md px-2 py-0.5"
+                title={`跳转到目标消息 #${targetId}`}
+                onClick={() => onJumpToMessage?.(targetId)}
+              >
+                @{messages?.get(targetId)?.speaker_name || `消息 #${targetId} 的发送者`}
+              </button>
+            )
+            })}
+          </div>
+        )}
+        {args.set_quote === true && (
+          <span className="shrink-0 rounded-md bg-muted/70 px-2.5 py-1.5 text-xs text-muted-foreground">
+            引用
+          </span>
+        )}
+        {!tool.status && <ToolFullJsonBlock tool={tool} />}
+      </div>
+      {args.expression_intent != null && (
+        <details className="group rounded-md border px-2.5 py-1.5">
+          <summary className="text-muted-foreground flex cursor-pointer list-none items-center gap-1">
+            <ChevronRight className="h-3 w-3 transition-transform group-open:rotate-90" />
+            表达倾向
+          </summary>
+          <div className="mt-2 space-y-1 break-words whitespace-pre-wrap">
+            {typeof args.expression_intent === 'object' && !Array.isArray(args.expression_intent)
+              ? Object.entries(args.expression_intent).map(([name, value]) => (
+                  <div key={name}>
+                    <span className="text-muted-foreground">{intentLabels[name] ?? name}：</span>
+                    {Array.isArray(value)
+                      ? value.map(formatToolValue).join('、')
+                      : formatToolValue(value)}
+                  </div>
+                ))
+              : formatToolValue(args.expression_intent)}
+          </div>
+        </details>
+      )}
+      {typeof args.reply_reference === 'string' && args.reply_reference.trim() && (
+        <div className="bg-muted/50 rounded-md px-2.5 py-2">
+          <span className="text-muted-foreground mb-1 block">回复参考信息</span>
+          <p className="leading-5 break-words whitespace-pre-wrap">
+            {args.reply_reference}
+          </p>
+        </div>
+      )}
+      {pictures.length > 0 && (
+        <div className="space-y-1.5">
+          <span className="text-muted-foreground">附加图片</span>
+          <div className="flex flex-wrap items-start gap-2">
+            {pictures.map((picture, index) => {
+              if (!picture || typeof picture !== 'object') {
+                return <ToolArgumentBlock key={index} name="图片" value={picture} />
+              }
+              const reference = picture as Record<string, unknown>
+              const sourceId = String(reference.msg_id ?? '')
+              const imageIndex = Number(reference.index ?? 0)
+              const sourceMessage = messages?.get(sourceId)
+              // 工具 index 是图片序号，监控媒体的 index 则是原始消息组件序号。
+              const media = sourceMessage?.media?.filter((item) => item.kind === 'image')[
+                imageIndex
+              ]
+              return (
+                <div key={index} className="max-w-sm space-y-1 rounded-md border p-2">
+                  {sourceId ? (
+                    <button
+                      type="button"
+                      className="text-primary hover:underline"
+                      title="跳转到图片来源消息"
+                      onClick={() => onJumpToMessage?.(sourceId)}
+                    >
+                      {sourceMessage?.speaker_name || `消息 #${sourceId}`} · 第 {imageIndex + 1}{' '}
+                      张图片
+                    </button>
+                  ) : (
+                    <p className="break-all">工具媒体：{String(reference.media_index ?? '')}</p>
+                  )}
+                  {media && <MessageMediaItem item={{ ...media, default_original: true }} />}
+                  {sourceId && !media && (
+                    <p className="text-muted-foreground">图片不在当前监控记录中</p>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+        </div>
+      )}
+      {Object.entries(args)
+        .filter(([name]) => !handledArguments.has(name))
+        .map(([name, value]) => (
+          <ToolArgumentBlock key={name} name={name} value={value} />
+        ))}
+    </div>
+  )
+}
 
 function ToolArgumentBlock({ name, value }: { name: string; value: unknown }) {
   const formattedValue = formatToolValue(value)
@@ -1310,13 +1505,53 @@ function ToolFullJsonBlock({
   )
 }
 
+function ToolResultImage({ image }: { image: NonNullable<MaisakaFinalizedToolResult['images']>[number] }) {
+  const [failed, setFailed] = useState(false)
+
+  if (failed || image.error || !image.thumbnail_url) {
+    return (
+      <span className="text-muted-foreground flex items-center gap-1.5 text-xs" title={image.label}>
+        <ImageOff className="h-3.5 w-3.5 shrink-0" />
+        {image.error || '图片读取失败'}
+      </span>
+    )
+  }
+
+  return (
+    <img
+      src={image.thumbnail_url}
+      alt={image.label}
+      title={image.label}
+      loading="lazy"
+      decoding="async"
+      referrerPolicy="no-referrer"
+      className="max-h-48 max-w-full rounded-md border object-contain sm:max-w-48"
+      onError={() => setFailed(true)}
+    />
+  )
+}
+
+function ToolResultImages({ images }: { images: MaisakaFinalizedToolResult['images'] }) {
+  if (!images?.length) return null
+
+  return (
+    <div className="flex flex-wrap items-start gap-2 pt-1" aria-label="工具返回图片">
+      {images.map((image, index) => (
+        <ToolResultImage key={index} image={image} />
+      ))}
+    </div>
+  )
+}
+
 function PlannerToolResultCard({
   tool,
   index,
   hideSourceLabel = false,
   hideHeader = false,
   onOpenReasoning,
-}: {
+  messages,
+  onJumpToMessage,
+}: ReplyToolMessageProps & {
   tool: DisplayTool
   index: number
   /** 所有工具来源一致时由卡片右上角统一展示，单条工具不再重复 */
@@ -1343,26 +1578,29 @@ function PlannerToolResultCard({
   const newlyDiscoveredTools = new Set(tool.newly_discovered_tool_names)
 
   if (isWaitTool(tool.tool_name)) {
-    if (hideHeader) return null
+    if (hideHeader) return <ToolResultImages images={tool.images} />
     return (
-      <div data-maisaka-trace-meta="true" className="flex flex-wrap items-center gap-1.5">
-        <Hourglass className="text-muted-foreground h-3.5 w-3.5" />
-        <span className="text-foreground text-sm font-medium">
-          {formatWaitToolText(tool.tool_args)}
-        </span>
-        <span className="text-muted-foreground ml-auto text-[10px]">#{index + 1}</span>
-        {canOpenReasoning && (
-          <Button
-            variant="ghost"
-            size="sm"
-            className="h-6 px-1.5 text-[10px]"
-            onClick={() => onOpenReasoning(promptHtmlUri)}
-            title="查看这个工具对应的推理"
-          >
-            <FileCode2 className="mr-1 h-3 w-3" />
-            推理
-          </Button>
-        )}
+      <div className="space-y-1.5">
+        <div data-maisaka-trace-meta="true" className="flex flex-wrap items-center gap-1.5">
+          <Hourglass className="text-muted-foreground h-3.5 w-3.5" />
+          <span className="text-foreground text-sm font-medium">
+            {formatWaitToolText(tool.tool_args)}
+          </span>
+          <span className="text-muted-foreground ml-auto text-[10px]">#{index + 1}</span>
+          {canOpenReasoning && (
+            <Button
+              variant="ghost"
+              size="sm"
+              className="h-6 px-1.5 text-[10px]"
+              onClick={() => onOpenReasoning(promptHtmlUri)}
+              title="查看这个工具对应的推理"
+            >
+              <FileCode2 className="mr-1 h-3 w-3" />
+              推理
+            </Button>
+          )}
+        </div>
+        <ToolResultImages images={tool.images} />
       </div>
     )
   }
@@ -1374,6 +1612,7 @@ function PlannerToolResultCard({
           <span className="text-foreground font-mono text-sm font-semibold">
             {tool.tool_name || 'unknown'}
           </span>
+          <ModelNameBadge modelName={tool.model_name} />
           {tool.status && (
             <Badge variant="secondary" className="h-5 px-1.5 text-[10px]">
               {statusText}
@@ -1427,7 +1666,10 @@ function PlannerToolResultCard({
             {!tool.status && <ToolFullJsonBlock tool={tool} />}
           </div>
         )}
-        {!isToolSearch && argumentEntries.length > 0 && (
+        {tool.tool_name === 'reply' && (
+          <ReplyToolArguments tool={tool} messages={messages} onJumpToMessage={onJumpToMessage} />
+        )}
+        {!isToolSearch && tool.tool_name !== 'reply' && argumentEntries.length > 0 && (
           <div className="flex flex-wrap items-center gap-1.5">
             {argumentEntries.map(([name, value]) => (
               <ToolArgumentBlock key={name} name={name} value={value} />
@@ -1454,16 +1696,19 @@ function PlannerToolResultCard({
               <span className="text-muted-foreground">未找到匹配工具</span>
             )}
           </div>
-        ) : !tool.status && (
-          <div className="flex flex-wrap items-baseline gap-x-1.5">
-            <span className="text-muted-foreground shrink-0 text-[10px] leading-4 font-medium">
-              执行结果
-            </span>
-            <p className="text-muted-foreground min-w-0 flex-1 text-xs leading-4 break-words whitespace-pre-wrap">
-              {tool.summary || '未返回结果摘要。'}
-            </p>
-          </div>
+        ) : (
+          !tool.status && (
+            <div className="flex flex-wrap items-baseline gap-x-1.5">
+              <span className="text-muted-foreground shrink-0 text-[10px] leading-4 font-medium">
+                执行结果
+              </span>
+              <p className="text-muted-foreground min-w-0 flex-1 text-xs leading-4 break-words whitespace-pre-wrap">
+                {tool.summary || '未返回结果摘要。'}
+              </p>
+            </div>
+          )
         )}
+        <ToolResultImages images={tool.images} />
       </div>
     </div>
   )
@@ -1473,7 +1718,9 @@ function PlannerToolCallsBlock({
   data,
   isProgress,
   onOpenReasoning,
-}: {
+  messages,
+  onJumpToMessage,
+}: ReplyToolMessageProps & {
   data: PlannerFinalizedEvent
   isProgress: boolean
   onOpenReasoning: (promptHtmlUri: string) => void
@@ -1507,7 +1754,9 @@ function PlannerToolCallsBlock({
           }))
   const isFinishTool = (toolName?: string) => toolName?.trim().toLowerCase() === 'finish'
   const finishTools = displayTools.filter((tool) => isFinishTool(tool.tool_name))
-  const regularTools = displayTools.filter((tool) => !isFinishTool(tool.tool_name) || tool.status)
+  const regularTools = displayTools.filter(
+    (tool) => !isFinishTool(tool.tool_name) || tool.status || tool.images?.length
+  )
   const plannerStopped =
     finishTools.some((tool) => !tool.status) ||
     data.final_state.end_reason === 'tool_stop_after_execution'
@@ -1558,6 +1807,7 @@ function PlannerToolCallsBlock({
               ? formatWaitToolText(singleTool?.tool_args)
               : regularTools.map((tool) => tool.tool_name || 'unknown').join('、')}
           </CardTitle>
+          <ModelNameBadge modelName={singleTool?.model_name} />
           {singleTool?.status && (
             <Badge variant="secondary" className="px-1.5 text-[10px]">
               {singleTool.status === 'running' ? '执行中' : '等待执行'}
@@ -1612,12 +1862,14 @@ function PlannerToolCallsBlock({
             <span className="text-muted-foreground">等待新的消息。</span>
           </div>
         )}
-        {!singleToolIsWait && (
+        {(!singleToolIsWait || Boolean(singleTool?.images?.length)) && (
         <div className="space-y-2">
           {regularTools.map((tool, idx) => (
             <div key={`${tool.tool_call_id || tool.tool_name}-${idx}`} className="space-y-2">
               {idx > 0 && <Separator />}
               <PlannerToolResultCard
+                messages={messages}
+                onJumpToMessage={onJumpToMessage}
                 tool={tool}
                 index={idx}
                 hideSourceLabel={Boolean(sharedSourceLabel)}
@@ -1838,8 +2090,10 @@ function TimelineEventRenderer({
   entry,
   onJumpToMessage,
   onOpenReasoning,
+  messages,
 }: {
   entry: TimelineEntry
+  messages?: Map<string, MonitorMessage>
   onJumpToMessage: (messageId: string) => void
   onOpenReasoning: (promptHtmlUri: string) => void
 }) {
@@ -1875,6 +2129,8 @@ function TimelineEventRenderer({
           />
           <PlannerNativeToolCallsBlock data={entry.data as PlannerFinalizedEvent} />
           <PlannerToolCallsBlock
+            messages={messages}
+            onJumpToMessage={onJumpToMessage}
             data={entry.data as PlannerFinalizedEvent}
             isProgress={entry.type === 'planner.progress'}
             onOpenReasoning={onOpenReasoning}
@@ -1900,18 +2156,13 @@ interface MaisakaMonitorProps {
   reasoningReturnTo?: string
 }
 
-export function MaisakaMonitor({ embedded = false, reasoningReturnTo }: MaisakaMonitorProps = {}) {
+const MonitorTimeline = memo(function MonitorTimeline({
+  embedded = false,
+  reasoningReturnTo,
+}: MaisakaMonitorProps) {
   const navigate = useNavigate()
   const { toast } = useToast()
-  const {
-    timeline,
-    sessions,
-    stageStatuses,
-    selectedSession,
-    setSelectedSession,
-    connected,
-    clearTimeline,
-  } = useMaisakaMonitor()
+  const { timeline, selectedSession, selectedStageStatus, clearTimeline } = useMaisakaMonitorSession()
 
   const scrollRef = useRef<HTMLDivElement>(null)
   const [scrollViewport, setScrollViewport] = useState<HTMLDivElement | null>(null)
@@ -1923,10 +2174,6 @@ export function MaisakaMonitor({ embedded = false, reasoningReturnTo }: MaisakaM
   const previousSelectedSessionRef = useRef<string | null | undefined>(undefined)
   /** 用户向上浏览时记录视口顶部的锚点条目，列表变化后据此恢复位置，避免内容被顶走 */
   const scrollAnchorRef = useRef<{ key: Key; offset: number } | null>(null)
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
-    const saved = localStorage.getItem('maisaka-monitor-sidebar-collapsed')
-    return saved !== 'false'
-  })
 
   const handleOpenReasoning = useCallback(
     (promptHtmlUri: string) => {
@@ -1945,10 +2192,6 @@ export function MaisakaMonitor({ embedded = false, reasoningReturnTo }: MaisakaM
     },
     [navigate, reasoningReturnTo]
   )
-
-  useEffect(() => {
-    localStorage.setItem('maisaka-monitor-sidebar-collapsed', String(sidebarCollapsed))
-  }, [sidebarCollapsed])
 
   useEffect(
     () => () => {
@@ -2032,6 +2275,17 @@ export function MaisakaMonitor({ embedded = false, reasoningReturnTo }: MaisakaM
       }
     })
     return indexes
+  }, [visibleTimelineEntries])
+
+  const monitorMessages = useMemo(() => {
+    const messages = new Map<string, MonitorMessage>()
+    visibleTimelineEntries.forEach((entry) => {
+      if (isMessageTimelineEntry(entry)) {
+        const message = entry.data as MonitorMessage
+        messages.set(message.message_id, message)
+      }
+    })
+    return messages
   }, [visibleTimelineEntries])
 
   /** 滚动到指定时间线位置，并短暂高亮该条消息（供消息跳转与“查找上条”共用） */
@@ -2253,9 +2507,173 @@ export function MaisakaMonitor({ embedded = false, reasoningReturnTo }: MaisakaM
 
     return currentStats
   }, [timeline])
-  const selectedStageStatus = selectedSession ? stageStatuses.get(selectedSession) : undefined
   const virtualItems = timelineVirtualizer.getVirtualItems()
 
+  // 主时间线区域
+  return (
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+      {/* 时间线 */}
+      <StageStatusPanel
+        autoScroll={autoScroll}
+        sessionId={selectedSession}
+        onClearTimeline={clearTimeline}
+        onFindPreviousBotMessage={handleFindPreviousBotMessage}
+        onScrollToTop={scrollToTop}
+        onScrollToBottom={() => scrollToBottom('smooth')}
+        stats={stats}
+        status={selectedStageStatus}
+      />
+
+      <Card
+        className={cn(
+          'min-w-0 flex-1 overflow-hidden',
+          embedded ? 'min-h-0' : 'min-h-[420px] lg:min-h-0'
+        )}
+      >
+        <ScrollArea className="h-full" ref={scrollRef} onScrollCapture={handleScroll}>
+          <div className="min-w-0 p-4">
+            {visibleTimelineEntries.length === 0 ? (
+              <div className="text-muted-foreground flex flex-col items-center justify-center gap-3 py-20">
+                <Clock className="h-10 w-10 opacity-30" />
+                <p className="text-sm">等待 MaiSaka 推理事件…</p>
+                <p className="text-xs opacity-60">
+                  当 MaiSaka 处理新消息时，推理过程会实时展示在这里
+                </p>
+              </div>
+            ) : (
+              <div
+                className="relative min-w-0"
+                style={{ height: `${timelineVirtualizer.getTotalSize()}px` }}
+              >
+                {virtualItems.map((virtualItem) => {
+                  const entry = visibleTimelineEntries[virtualItem.index]
+                  if (!entry) return null
+                  const entryData = entry.data as unknown as Record<string, unknown>
+                  const entryMessageId =
+                    typeof entryData.message_id === 'string' ? entryData.message_id : undefined
+                  // 推理与推理、推理与消息之间用细横线分隔，连续消息之间不加
+                  const previousEntry = visibleTimelineEntries[virtualItem.index - 1]
+                  const showDivider =
+                    Boolean(previousEntry) &&
+                    !(isMessageTimelineEntry(entry) && isMessageTimelineEntry(previousEntry))
+                  return (
+                    <div
+                      key={virtualItem.key}
+                      ref={timelineVirtualizer.measureElement}
+                      data-index={virtualItem.index}
+                      className="absolute top-0 right-0 left-0 pb-3"
+                      style={{ transform: `translateY(${virtualItem.start}px)` }}
+                    >
+                      {showDivider && (
+                        <div
+                          data-maisaka-timeline-divider="true"
+                          className="border-border mb-3 border-t"
+                        />
+                      )}
+                      <div
+                        data-maisaka-message-id={entryMessageId}
+                        data-jump-highlighted={
+                          entryMessageId && focusedMessageId === entryMessageId
+                            ? 'true'
+                            : undefined
+                        }
+                        className={cn(
+                          'animate-in fade-in-0 slide-in-from-bottom-2 rounded-md duration-300',
+                          entryMessageId &&
+                            focusedMessageId === entryMessageId &&
+                            'bg-primary/5 ring-primary/55 ring-offset-background ring-2 ring-offset-2'
+                        )}
+                      >
+                        <TimelineEventRenderer
+                          messages={monitorMessages}
+                          entry={entry}
+                          onJumpToMessage={handleJumpToMessage}
+                          onOpenReasoning={handleOpenReasoning}
+                        />
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+          </div>
+        </ScrollArea>
+      </Card>
+    </div>
+  )
+})
+
+// 会话摘要与详情分别订阅，其他群的状态更新不会穿透到虚拟时间线。
+function MonitorSidebar() {
+  const { sessions, stageStatuses, selectedSession, setSelectedSession, connected } =
+    useMaisakaMonitorOverview()
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
+    const saved = localStorage.getItem('maisaka-monitor-sidebar-collapsed')
+    return saved !== 'false'
+  })
+
+  useEffect(() => {
+    localStorage.setItem('maisaka-monitor-sidebar-collapsed', String(sidebarCollapsed))
+  }, [sidebarCollapsed])
+
+  // 会话侧边栏
+  return (
+    <aside
+      className={cn(
+        'border-border bg-background/45 flex min-w-0 shrink-0 flex-col overflow-hidden border transition-[width] duration-200',
+        sidebarCollapsed ? 'w-full lg:w-16' : 'w-full lg:w-52'
+      )}
+    >
+      <div className={cn('py-2', sidebarCollapsed ? 'px-2' : 'px-3')}>
+        <h2
+          className={cn(
+            'flex items-center gap-2 text-sm font-medium',
+            sidebarCollapsed && 'justify-center text-[0px]'
+          )}
+        >
+          {!sidebarCollapsed && <Activity className="h-4 w-4" />}
+          聊天流
+          {connected && (
+            <span
+              className={cn(
+                'flex h-2 w-2 rounded-full bg-emerald-500',
+                !sidebarCollapsed && 'ml-auto'
+              )}
+            />
+          )}
+          <Button
+            variant="ghost"
+            size="icon"
+            className="h-6 w-6 shrink-0"
+            onClick={() => setSidebarCollapsed((value) => !value)}
+            title={sidebarCollapsed ? '展开侧边栏' : '折叠侧边栏'}
+          >
+            {sidebarCollapsed ? (
+              <ChevronRight className="h-3.5 w-3.5" />
+            ) : (
+              <ChevronLeft className="h-3.5 w-3.5" />
+            )}
+          </Button>
+        </h2>
+      </div>
+      <Separator />
+      <ScrollArea className="max-h-40 flex-1 lg:max-h-none">
+        <SessionSidebar
+          sessions={sessions}
+          stageStatuses={stageStatuses}
+          selectedSession={selectedSession}
+          onSelect={setSelectedSession}
+          collapsed={sidebarCollapsed}
+        />
+      </ScrollArea>
+    </aside>
+  )
+}
+
+export const MaisakaMonitor = memo(function MaisakaMonitor({
+  embedded = false,
+  reasoningReturnTo,
+}: MaisakaMonitorProps = {}) {
   return (
     <div
       className={cn(
@@ -2263,148 +2681,8 @@ export function MaisakaMonitor({ embedded = false, reasoningReturnTo }: MaisakaM
         embedded ? 'h-full min-h-0 p-2 sm:p-3' : 'gap-4 lg:h-[calc(100vh-116px)] lg:flex-row'
       )}
     >
-      {/* 会话侧边栏 */}
-      {!embedded && (
-        <aside
-          className={cn(
-            'border-border bg-background/45 flex min-w-0 shrink-0 flex-col overflow-hidden border transition-[width] duration-200',
-            sidebarCollapsed ? 'w-full lg:w-16' : 'w-full lg:w-52'
-          )}
-        >
-          <div className={cn('py-2', sidebarCollapsed ? 'px-2' : 'px-3')}>
-            <h2
-              className={cn(
-                'flex items-center gap-2 text-sm font-medium',
-                sidebarCollapsed && 'justify-center text-[0px]'
-              )}
-            >
-              {!sidebarCollapsed && <Activity className="h-4 w-4" />}
-              聊天流
-              {connected && (
-                <span
-                  className={cn(
-                    'flex h-2 w-2 rounded-full bg-emerald-500',
-                    !sidebarCollapsed && 'ml-auto'
-                  )}
-                />
-              )}
-              <Button
-                variant="ghost"
-                size="icon"
-                className="h-6 w-6 shrink-0"
-                onClick={() => setSidebarCollapsed((value) => !value)}
-                title={sidebarCollapsed ? '展开侧边栏' : '折叠侧边栏'}
-              >
-                {sidebarCollapsed ? (
-                  <ChevronRight className="h-3.5 w-3.5" />
-                ) : (
-                  <ChevronLeft className="h-3.5 w-3.5" />
-                )}
-              </Button>
-            </h2>
-          </div>
-          <Separator />
-          <ScrollArea className="max-h-40 flex-1 lg:max-h-none">
-            <SessionSidebar
-              sessions={sessions}
-              stageStatuses={stageStatuses}
-              selectedSession={selectedSession}
-              onSelect={setSelectedSession}
-              collapsed={sidebarCollapsed}
-            />
-          </ScrollArea>
-        </aside>
-      )}
-
-      {/* 主时间线区域 */}
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-        {/* 时间线 */}
-        <StageStatusPanel
-          autoScroll={autoScroll}
-          sessionId={selectedSession}
-          onClearTimeline={clearTimeline}
-          onFindPreviousBotMessage={handleFindPreviousBotMessage}
-          onScrollToTop={scrollToTop}
-          onScrollToBottom={() => scrollToBottom('smooth')}
-          stats={stats}
-          status={selectedStageStatus}
-        />
-
-        <Card
-          className={cn(
-            'min-w-0 flex-1 overflow-hidden',
-            embedded ? 'min-h-0' : 'min-h-[420px] lg:min-h-0'
-          )}
-        >
-          <ScrollArea className="h-full" ref={scrollRef} onScrollCapture={handleScroll}>
-            <div className="min-w-0 p-4">
-              {visibleTimelineEntries.length === 0 ? (
-                <div className="text-muted-foreground flex flex-col items-center justify-center gap-3 py-20">
-                  <Clock className="h-10 w-10 opacity-30" />
-                  <p className="text-sm">等待 MaiSaka 推理事件…</p>
-                  <p className="text-xs opacity-60">
-                    当 MaiSaka 处理新消息时，推理过程会实时展示在这里
-                  </p>
-                </div>
-              ) : (
-                <div
-                  className="relative min-w-0"
-                  style={{ height: `${timelineVirtualizer.getTotalSize()}px` }}
-                >
-                  {virtualItems.map((virtualItem) => {
-                    const entry = visibleTimelineEntries[virtualItem.index]
-                    if (!entry) return null
-                    const entryData = entry.data as unknown as Record<string, unknown>
-                    const entryMessageId =
-                      typeof entryData.message_id === 'string' ? entryData.message_id : undefined
-                    // 推理与推理、推理与消息之间用细横线分隔，连续消息之间不加
-                    const previousEntry = visibleTimelineEntries[virtualItem.index - 1]
-                    const showDivider =
-                      Boolean(previousEntry) &&
-                      !(isMessageTimelineEntry(entry) && isMessageTimelineEntry(previousEntry))
-                    return (
-                      <div
-                        key={virtualItem.key}
-                        ref={timelineVirtualizer.measureElement}
-                        data-index={virtualItem.index}
-                        className="absolute top-0 right-0 left-0 pb-3"
-                        style={{ transform: `translateY(${virtualItem.start}px)` }}
-                      >
-                        {showDivider && (
-                          <div
-                            data-maisaka-timeline-divider="true"
-                            className="border-border mb-3 border-t"
-                          />
-                        )}
-                        <div
-                          data-maisaka-message-id={entryMessageId}
-                          data-jump-highlighted={
-                            entryMessageId && focusedMessageId === entryMessageId
-                              ? 'true'
-                              : undefined
-                          }
-                          className={cn(
-                            'animate-in fade-in-0 slide-in-from-bottom-2 rounded-md duration-300',
-                            entryMessageId &&
-                              focusedMessageId === entryMessageId &&
-                              'bg-primary/5 ring-primary/55 ring-offset-background ring-2 ring-offset-2'
-                          )}
-                        >
-                          <TimelineEventRenderer
-                            entry={entry}
-                            onJumpToMessage={handleJumpToMessage}
-                            onOpenReasoning={handleOpenReasoning}
-                          />
-                        </div>
-                      </div>
-                    )
-                  })}
-                </div>
-              )}
-            </div>
-          </ScrollArea>
-        </Card>
-      </div>
+      {!embedded && <MonitorSidebar />}
+      <MonitorTimeline embedded={embedded} reasoningReturnTo={reasoningReturnTo} />
     </div>
   )
-}
+})
