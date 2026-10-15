@@ -382,3 +382,14 @@ grep "工具意图重试" logs/app_*.log.jsonl | tail -20
 - ：保留事实性工具隔离与白名单，接入上游 。
 - ：保留 bot 自身无发言时的身份提醒，接入上游 。
 - 全面清空旧记忆库（A_Memorix 与 MaiBot.db 记忆表），备份存放在 。
+
+---
+
+## 2026-10-15 sync 记录
+
+- 上游 157 commits（1.3.5→1.3.9，MaiCore 1.3.9，DB v43，bot_config 8.15.4）
+- 冲突 4 文件：prompts/en-US+ja-JP/maisaka_chat.prompt（take upstream，上游重写头部；seren 身份锚定残留已无"群友"字样，三语统一上游格式）、generator_base.py（upstream attention_drift + seren §33 reference_info 双拼）、reply.py（upstream reply_reason="" + seren reference_info 通道；旧条件表达式已随上游退役）
+- 自动合并 22 文件，seren 定制 10 项全保留（§21 PLANNER_TOOL_HINT、§27 generate_for_image、§31 runner-stdout、§11 开关、§12 AT正则、§19 reconcile、§25 busy_timeout、§28 x_search、§2 东雪莲 fallback）
+- 测试 495 passed / 12 failed，全为上游基线（subagent_rule等，上游原版同样失败）
+- Dashboard wheel 1.8.4.dev→1.9.3 正式版已重装
+- 备份分支 backup/pre-sync-20261015-1524

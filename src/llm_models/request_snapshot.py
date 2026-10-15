@@ -12,6 +12,7 @@ import re
 import time
 import uuid
 
+from src.common.paths import get_instance_root
 from src.common.logger import get_logger
 from src.common.operation_timing import log_operation, timed_operation
 from src.config.model_configs import APIProvider, ModelInfo
@@ -49,7 +50,7 @@ from src.llm_models.payload_content.context_item import (
 from src.llm_models.payload_content.resp_format import RespFormat, RespFormatType
 from src.llm_models.payload_content.tool_option import ToolCall, ToolOption, normalize_tool_options
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+PROJECT_ROOT = get_instance_root()
 LLM_REQUEST_LOG_DIR = PROJECT_ROOT / "logs" / "maisaka_prompt" / "llm_error"
 LLM_REQUEST_AUDIO_DIR = PROJECT_ROOT / "data" / "prompt_audio"
 REPLAY_SCRIPT_RELATIVE_PATH = Path("scripts") / "replay_llm_request.py"
@@ -614,6 +615,7 @@ def serialize_model_info_snapshot(model_info: ModelInfo) -> dict[str, Any]:
         "force_stream_mode": model_info.force_stream_mode,
         "max_tokens": model_info.max_tokens,
         "model_identifier": model_info.model_identifier,
+        "model_type": model_info.model_type,
         "name": model_info.name,
         "send_temperature": model_info.send_temperature,
         "temperature": model_info.temperature,
@@ -632,6 +634,7 @@ def deserialize_model_info_snapshot(raw_model_info: Any) -> ModelInfo:
         force_stream_mode=bool(raw_model_info.get("force_stream_mode", False)),
         max_tokens=raw_model_info.get("max_tokens"),
         model_identifier=str(raw_model_info.get("model_identifier") or ""),
+        model_type=raw_model_info["model_type"],
         name=str(raw_model_info.get("name") or ""),
         send_temperature=bool(raw_model_info.get("send_temperature", True)),
         temperature=raw_model_info.get("temperature"),
@@ -980,8 +983,7 @@ def _build_display_path(file_path: Path) -> str:
 
 
 def _read_snapshot(snapshot_path: Path) -> Dict[str, Any]:
-    with log_operation(logger, "snapshot.read", path=str(snapshot_path)):
-        return json.loads(snapshot_path.read_text(encoding="utf-8"))
+    return json.loads(snapshot_path.read_text(encoding="utf-8"))
 
 
 def _append_snapshot_event(
@@ -1006,13 +1008,16 @@ def read_request_snapshot(snapshot_path: Path) -> Dict[str, Any]:
     """读取原始快照并在内存汇总事件；兼容没有事件流的旧快照。"""
     from src.maisaka.display.prompt_preview_logger import PromptPreviewLogger
 
-    # 与追加互斥，保证 WebUI 不会读到只写了一半的事件行。
-    with PromptPreviewLogger._timed_storage_lock("snapshot.read_events"):
-        return _read_request_snapshot_events(snapshot_path)
+    with log_operation(logger, "snapshot.read", quiet=True, path=str(snapshot_path)):
+        payload = _read_snapshot(snapshot_path)
+        # 普通预览与不可变快照无需存储锁；只有实际存在事件流时才与追加互斥。
+        if not snapshot_path.with_suffix(".events.jsonl").exists():
+            return payload
+        with PromptPreviewLogger._timed_storage_lock("snapshot.read_events", quiet=True):
+            return _read_request_snapshot_events(snapshot_path, payload)
 
 
-def _read_request_snapshot_events(snapshot_path: Path) -> Dict[str, Any]:
-    payload = _read_snapshot(snapshot_path)
+def _read_request_snapshot_events(snapshot_path: Path, payload: Dict[str, Any]) -> Dict[str, Any]:
     event_path = snapshot_path.with_suffix(".events.jsonl")
     if not event_path.exists():
         return payload
