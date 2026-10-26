@@ -50,6 +50,7 @@ async def test_isolated_reply_passes_only_host_extracted_tool_facts_to_replyer(m
         "global_config",
         SimpleNamespace(
             experimental=SimpleNamespace(enable_rich_reply=False),
+            debug=SimpleNamespace(replyer_retro_prompt=False),
             chat=SimpleNamespace(
                 enable_planner_reasoning_to_replyer=False,
                 reply_style=SimpleNamespace(enable_reply_quote=True),
@@ -97,6 +98,7 @@ async def test_upstream_mode_never_pushes_memory_reference_to_replyer(monkeypatc
         "global_config",
         SimpleNamespace(
             experimental=SimpleNamespace(enable_rich_reply=False),
+            debug=SimpleNamespace(replyer_retro_prompt=False),
             chat=SimpleNamespace(
                 enable_planner_reasoning_to_replyer=True,
                 reply_style=SimpleNamespace(enable_reply_quote=True),
@@ -197,10 +199,13 @@ def _model_output(text: str) -> ModelOutputContextMessage:
 
 
 def _user_message(text: str) -> SessionBackedMessage:
+    raw_message = MessageSequence([TextComponent(text)])
     return SessionBackedMessage(
-        raw_message=MessageSequence([TextComponent(text)]),
+        raw_message=raw_message,
         visible_text=text,
         timestamp=datetime.now(),
+        message_id=f"user-{abs(hash(text)) % 100000}",
+        original_message=SimpleNamespace(raw_message=raw_message, received_at=None),
     )
 
 

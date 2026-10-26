@@ -62,6 +62,7 @@ def _build_tool_engine(results: list[ToolExecutionResult]) -> tuple[MaisakaReaso
             platform="test",
         ),
         is_action_tool_currently_available=lambda tool_name: True,
+        expand_message_id_aliases=lambda args: args,
         _update_stage_status=lambda *args, **kwargs: None,
         _reset_consecutive_wait_count=Mock(),
         _end_planner_continuation=Mock(),
@@ -72,6 +73,7 @@ def _build_tool_engine(results: list[ToolExecutionResult]) -> tuple[MaisakaReaso
     engine._record_tool_execution_effects = AsyncMock()  # type: ignore[method-assign]
     engine._append_tool_execution_result = lambda *args, **kwargs: None  # type: ignore[method-assign]
     engine._append_tool_post_history_messages = lambda messages: None  # type: ignore[method-assign]
+    engine._emit_planner_progress = AsyncMock()  # type: ignore[method-assign]
     return engine, runtime
 
 
@@ -103,6 +105,8 @@ async def test_successful_stop_request_finishes_after_full_tool_batch() -> None:
         ],
         "测试思考",
         SimpleNamespace(message_id="anchor-stop-success"),
+        SimpleNamespace(),
+        SimpleNamespace(),
     )
 
     assert should_pause is True
@@ -143,6 +147,8 @@ async def test_failed_stop_request_keeps_planner_running() -> None:
         ],
         "测试思考",
         SimpleNamespace(message_id="anchor-stop-failure"),
+        SimpleNamespace(),
+        SimpleNamespace(),
     )
 
     assert should_pause is False

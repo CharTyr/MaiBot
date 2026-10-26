@@ -12,14 +12,15 @@ from pydantic import BaseModel
 from sqlmodel import col, delete, select
 
 from src.chat.message_receive.bot import chat_bot
+from src.chat.message_receive.chat_manager import chat_manager as core_chat_manager
 from src.chat.message_receive.message import SessionMessage
 from src.chat.utils.utils import is_bot_self
 from src.common.database.database import get_db_session
 from src.common.database.database_model import Messages, PersonInfo
 from src.common.logger import get_logger
 from src.common.message_repository import find_messages
-from src.common.utils.utils_session import SessionUtils
 from src.config.config import global_config
+from src.services.bot_account_service import WEBUI_BOT_USER_ID
 
 from .serializers import serialize_message_sequence
 
@@ -188,12 +189,12 @@ class ChatHistoryManager:
                     getattr(user_info, "user_cardname", "") or ""
                 )
 
-    def _resolve_session_id(
+    def _resolve_session_ids(
         self,
         group_id: Optional[str] = None,
         user_id: Optional[str] = None,
-    ) -> Optional[str]:
-        """根据会话标识解析内部聊天会话 ID。
+    ) -> Set[str]:
+        """根据会话标识解析已存在的内部聊天会话 ID。
 
         优先按虚拟群聊解析；否则按 WebUI 私聊解析。
 
@@ -202,13 +203,16 @@ class ChatHistoryManager:
             user_id: 用户标识（私聊模式）。
 
         Returns:
-            Optional[str]: 内部聊天会话 ID；当 group_id 与 user_id 均未提供时返回 ``None``。
+            Set[str]: 已存在的聊天流 ID，包含迁移到正式账号归属前的历史聊天流。
         """
-        if group_id:
-            return SessionUtils.calculate_session_id(WEBUI_CHAT_PLATFORM, group_id=group_id)
-        if user_id:
-            return SessionUtils.calculate_session_id(WEBUI_CHAT_PLATFORM, user_id=user_id)
-        return None
+        target_id = group_id or user_id
+        if not target_id:
+            return set()
+        return core_chat_manager.resolve_session_ids_by_target(
+            platform=WEBUI_CHAT_PLATFORM,
+            target_id=target_id,
+            chat_type="group" if group_id else "private",
+        )
 
     def get_history(
         self,
@@ -226,17 +230,25 @@ class ChatHistoryManager:
         Returns:
             List[Dict[str, Any]]: 历史消息列表。
         """
-        session_id = self._resolve_session_id(group_id=group_id, user_id=user_id)
-        if session_id is None:
-            logger.debug("获取聊天历史时缺少 group_id 与 user_id，返回空列表")
+        session_ids = self._resolve_session_ids(group_id=group_id, user_id=user_id)
+        if not session_ids:
+            logger.debug("获取聊天历史时未找到已存在的聊天流，返回空列表")
             return []
         try:
-            messages = find_messages(
-                session_id=session_id,
-                limit=limit,
-                limit_mode="latest",
-                filter_command=False,
-            )
+            # 合并正式账号归属前后的真实聊天流，保持历史连续且不自行计算归属 ID。
+            messages: List[SessionMessage] = []
+            for session_id in session_ids:
+                messages.extend(
+                    find_messages(
+                        session_id=session_id,
+                        limit=limit,
+                        limit_mode="latest",
+                        filter_command=False,
+                    )
+                )
+            messages.sort(key=lambda message: (message.timestamp, message.message_id))
+            if limit > 0:
+                messages = messages[-limit:]
             # 构建 message_id -> SessionMessage 索引，用于回填历史中 reply 段的发送者/内容
             # （DB 中通常只存了 target_message_id，target_message_content/sender_* 缺失）。
             message_index: Dict[str, SessionMessage] = {}
@@ -250,7 +262,7 @@ class ChatHistoryManager:
                 item = self._message_to_dict(msg, group_id)
                 segments = item.get("segments")
                 if segments:
-                    self._enrich_reply_segments(segments, message_index, session_id)
+                    self._enrich_reply_segments(segments, message_index, msg.session_id)
                 result.append(item)
             logger.debug(
                 f"从数据库加载了 {len(result)} 条聊天记录 (group_id={group_id}, user_id={user_id})"
@@ -274,12 +286,12 @@ class ChatHistoryManager:
         Returns:
             int: 被删除的消息数量。
         """
-        session_id = self._resolve_session_id(group_id=group_id, user_id=user_id)
-        if session_id is None:
+        session_ids = self._resolve_session_ids(group_id=group_id, user_id=user_id)
+        if not session_ids:
             return 0
         try:
             with get_db_session() as session:
-                statement = delete(Messages).where(col(Messages.session_id) == session_id)
+                statement = delete(Messages).where(col(Messages.session_id).in_(session_ids))
                 result = session.exec(statement)
                 deleted = result.rowcount or 0
             logger.info(
@@ -945,24 +957,33 @@ def normalize_chat_images(raw_images: Any) -> List[Dict[str, str]]:
 
 
 def normalize_chat_files(raw_files: Any) -> List[Dict[str, Any]]:
-    if not isinstance(raw_files, list):
+    if raw_files is None:
         return []
+    if not isinstance(raw_files, list):
+        raise ValueError("附件必须是列表")
+    if len(raw_files) > 6:
+        raise ValueError("每条消息最多包含 6 个附件")
 
     files: List[Dict[str, Any]] = []
     for raw_file in raw_files[:6]:
         if not isinstance(raw_file, dict):
             continue
 
+        if raw_file.get("file_ref"):
+            files.append({"file_ref": str(raw_file["file_ref"]), "name": str(raw_file.get("name", ""))})
+            continue
+
         name = str(raw_file.get("name") or raw_file.get("file_name") or raw_file.get("filename") or "").strip()
         raw_base64 = str(raw_file.get("base64") or "").strip()
+        if len(raw_base64) > 4 * ((global_config.files.max_file_mib * 1024 ** 2 + 2) // 3):
+            raise ValueError("文件超过单文件上限，请使用文件上传入口")
         if not name or not raw_base64:
-            continue
+            raise ValueError("附件缺少文件名或内容")
 
         try:
             base64.b64decode(raw_base64, validate=True)
-        except (binascii.Error, ValueError):
-            logger.warning("WebUI chat file ignored: invalid base64 payload")
-            continue
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError("附件 Base64 内容无效") from exc
 
         files.append(
             {
@@ -1136,6 +1157,7 @@ def create_message_data(
                     "mime_type": file.get("mime_type", ""),
                     "size": file.get("size", 0),
                     "base64": file.get("base64", ""),
+                    "file_ref": file.get("file_ref", ""),
                 },
             }
         )
@@ -1143,6 +1165,8 @@ def create_message_data(
     display_content = build_display_content(content, normalized_images, normalized_emojis, normalized_files, normalized_voices)
 
     return {
+        "account_id": WEBUI_BOT_USER_ID if platform == WEBUI_CHAT_PLATFORM else None,
+        "scope": None,
         "message_info": message_info,
         "message_segment": {
             "type": "seglist",
@@ -1151,6 +1175,23 @@ def create_message_data(
         "raw_message": display_content,
         "processed_plain_text": display_content,
     }
+
+
+async def ensure_file_session(user_id: str, user_name: str, virtual_config: Optional[VirtualIdentityConfig]):
+    """上传前走正式聊天流创建链路，归属与下一条 WebUI 消息完全一致。"""
+    data = create_message_data(content="", user_id=user_id, user_name=user_name, message_id=uuid.uuid4().hex,
+                               is_at_bot=False, virtual_config=virtual_config)
+    info = data["message_info"]
+    group = info.get("group_info")
+    session = await core_chat_manager.get_or_create_session(
+        info["platform"], info["user_info"]["user_id"], group["group_id"] if group else None,
+        account_id=data["account_id"], scope=data["scope"],
+    )
+    if group:
+        session.group_name = group["group_name"]
+    else:
+        session.user_nickname = info["user_info"]["user_nickname"]
+    return session
 
 
 async def handle_chat_message(
@@ -1175,7 +1216,22 @@ async def handle_chat_message(
     content = str(data.get("content", "")).strip()
     images = normalize_chat_images(data.get("images"))
     emojis = normalize_chat_images(data.get("emojis"))
-    files = normalize_chat_files(data.get("files"))
+    files = await asyncio.to_thread(normalize_chat_files, data.get("files"))
+    if files:
+        from src.files.service import disk_call, get_file_service
+
+        file_service = get_file_service()
+        file_service.require_enabled()
+        file_session = await ensure_file_session(normalized_user_id, current_user_name, current_virtual_config)
+        normalized_files = []
+        for file in files:
+            if file.get("file_ref"):
+                asset = await disk_call(file_service.store.get, file["file_ref"], file_session.session_id)
+            else:
+                content_bytes = await disk_call(base64.b64decode, file["base64"], validate=True)
+                asset = await file_service.create(file_session.session_id, file["name"], content_bytes, file["mime_type"])
+            normalized_files.append(file_service.store.public(asset))
+        files = normalized_files
     voices = normalize_chat_voices(data.get("voices"))
     if not content and not images and not emojis and not files and not voices:
         return current_user_name

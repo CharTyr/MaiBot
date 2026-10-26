@@ -9,7 +9,7 @@ from sqlmodel import col, select
 from src.common.database.database import get_db_session
 from src.common.database.database_model import Messages, ModelUsage, OnlineTime, ToolRecord
 from src.common.logger import get_logger
-from src.common.message_repository import count_messages
+from src.common.message_repository import count_messages, message_time_expression
 from src.manager.local_store_manager import local_storage
 from src.webui.schemas.statistics import (
     DashboardData,
@@ -22,7 +22,7 @@ from src.webui.schemas.statistics import (
 logger = get_logger("statistics_service")
 
 DASHBOARD_STATISTICS_CACHE_KEY = "webui_dashboard_statistics_cache"
-DASHBOARD_STATISTICS_CACHE_VERSION = 5
+DASHBOARD_STATISTICS_CACHE_VERSION = 6
 DEFAULT_DASHBOARD_CACHE_MAX_AGE_SECONDS = 20 * 60
 DEFAULT_DASHBOARD_CACHE_HOURS = (24, 168, 720)
 _SPARSE_TIME_SERIES_FIELDS = ("hourly_data", "daily_data")
@@ -404,11 +404,14 @@ def _get_summary_statistics_sync(start_time: datetime, end_time: datetime) -> St
         if end > start:
             summary.online_time += (end - start).total_seconds()
 
-    summary.total_messages = count_messages(start_time=start_time.timestamp(), end_time=end_time.timestamp())
+    summary.total_messages = count_messages(
+        start_time=start_time.timestamp(), end_time=end_time.timestamp(), time_field="statistics_time"
+    )
     summary.total_replies = count_messages(
         start_time=start_time.timestamp(),
         end_time=end_time.timestamp(),
         has_reply_to=True,
+        time_field="statistics_time",
     )
 
     if summary.online_time > 0:
@@ -793,92 +796,48 @@ def fetch_model_duration_aggregates_since(query_start_time: datetime) -> list[di
     ]
 
 
-def fetch_model_usage_duration_aggregates(
-    query_start_time: datetime,
-) -> list[dict[str, object]]:
-    """获取指定时间之后的 LLM 使用记录的耗时聚合数据（SQL 端聚合，不加载原始行）。
+class StatisticsMessageRow(NamedTuple):
+    """统计任务所需的消息行投影。
 
-    返回按 (request_type, model_api_provider_name, model_assign_name, model_name) 分组的聚合结果。
+    仅保留统计实际使用的字段：整实体 select(Messages) 会在消息量达到
+    数十万条时把全部列（含 raw_content 二进制与 additional_config 长文本）
+    物化为 ORM 实例，造成内存暴增。
     """
-    with get_db_session(auto_commit=False) as session:
-        statement = (
-            select(
-                col(ModelUsage.request_type),
-                col(ModelUsage.model_api_provider_name),
-                col(ModelUsage.model_assign_name),
-                col(ModelUsage.model_name),
-                func.count().label("count"),
-                func.sum(col(ModelUsage.time_cost)).label("sum_time_cost"),
-                func.sum(col(ModelUsage.time_cost) * col(ModelUsage.time_cost)).label("sum_sq_time_cost"),
-            )
-            .where(
-                col(ModelUsage.timestamp) >= query_start_time,
-                col(ModelUsage.time_cost) > 0,
-            )
-            .group_by(
-                col(ModelUsage.request_type),
-                col(ModelUsage.model_api_provider_name),
-                col(ModelUsage.model_assign_name),
-                col(ModelUsage.model_name),
-            )
-        )
-        rows = session.exec(statement).all()
-        return [
-            {
-                "request_type": row[0],
-                "model_api_provider_name": row[1],
-                "model_assign_name": row[2],
-                "model_name": row[3],
-                "count": row[4],
-                "sum_time_cost": float(row[5] or 0.0),
-                "sum_sq_time_cost": float(row[6] or 0.0),
-            }
-            for row in rows
-        ]
+
+    timestamp: datetime
+    platform: str
+    user_id: str
+    group_id: str | None
+    group_name: str | None
+    user_nickname: str | None
+    received_at: datetime | None = None
+
+    @property
+    def statistics_time(self) -> datetime:
+        """新入站按接收时间分桶；旧记录、出站仍保留历史消息计数。"""
+        return self.received_at if self.received_at is not None else self.timestamp
 
 
-def fetch_messages_since(query_start_time: datetime) -> list[dict[str, object]]:
-    """获取指定时间之后的消息记录（仅统计所需字段，不加载 raw_content）。"""
+def fetch_messages_since(query_start_time: datetime) -> list[StatisticsMessageRow]:
+    """获取指定时间之后的消息记录，仅投影统计所需字段以避免整实体加载的内存峰值。"""
     with get_db_session(auto_commit=False) as session:
         statement = select(
-            col(Messages.id),
             col(Messages.timestamp),
             col(Messages.platform),
             col(Messages.user_id),
-            col(Messages.user_nickname),
             col(Messages.group_id),
             col(Messages.group_name),
-        ).where(col(Messages.timestamp) >= query_start_time)
-        rows = session.exec(statement).all()
-        return [
-            {
-                "id": row[0],
-                "timestamp": row[1],
-                "platform": row[2],
-                "user_id": row[3],
-                "user_nickname": row[4],
-                "group_id": row[5],
-                "group_name": row[6],
-            }
-            for row in rows
-        ]
+            col(Messages.user_nickname),
+            col(Messages.received_at),
+        ).where(message_time_expression("statistics_time") >= query_start_time)
+        return [StatisticsMessageRow(*row) for row in session.exec(statement).all()]
 
 
-def fetch_tool_records_since(query_start_time: datetime) -> list[dict[str, object]]:
-    """获取指定时间之后的工具调用记录（仅统计所需字段）。"""
+def fetch_tool_records_since(query_start_time: datetime) -> list[ToolRecord]:
+    """获取指定时间之后的工具调用记录。"""
     with get_db_session(auto_commit=False) as session:
-        statement = select(
-            col(ToolRecord.tool_name),
-            col(ToolRecord.timestamp),
-        ).where(col(ToolRecord.timestamp) >= query_start_time)
-        rows = session.exec(statement).all()
-        return [
-            {
-                "tool_name": row[0],
-                "timestamp": row[1],
-            }
-            for row in rows
-        ]
+        statement = select(ToolRecord).where(col(ToolRecord.timestamp) >= query_start_time)
+        return list(session.exec(statement).all())
 
 
 def get_earliest_statistics_time(fallback_time: datetime) -> datetime:
@@ -887,7 +846,7 @@ def get_earliest_statistics_time(fallback_time: datetime) -> datetime:
         with get_db_session(auto_commit=False) as session:
             start_times = [
                 session.exec(select(func.min(ModelUsage.timestamp))).first(),
-                session.exec(select(func.min(Messages.timestamp))).first(),
+                session.exec(select(func.min(message_time_expression("statistics_time")))).first(),
                 session.exec(select(func.min(OnlineTime.start_timestamp))).first(),
                 session.exec(select(func.min(ToolRecord.timestamp))).first(),
             ]

@@ -11,6 +11,7 @@ import { Layout } from './components/layout'
 import { RoutePendingFallback } from './components/route-pending-fallback'
 import { checkAuth } from './hooks/use-auth'
 import { RouteErrorBoundary } from './components/error-boundary'
+import { rememberMarketInstall } from './lib/plugin-market-navigation'
 
 // Root 路由
 const rootRoute = createRootRoute({
@@ -84,11 +85,6 @@ const statisticsRoute = createRoute({
   component: lazyRouteComponent(() => import('./routes/logs'), 'StatisticsLogViewerPage'),
 })
 
-const replyEffectsRoute = createRoute({
-  getParentRoute: () => protectedRoute,
-  path: '/reply-effects',
-  component: lazyRouteComponent(() => import('./routes/reply-effects'), 'ReplyEffectsPage'),
-})
 
 // 配置路由 - 麦麦主程序配置
 const botConfigRoute = createRoute({
@@ -120,22 +116,21 @@ const promptManagementRoute = createRoute({
   component: lazyRouteComponent(() => import('./routes/config/prompts'), 'PromptManagementPage'),
 })
 
-// 资源管理路由 - 表情包管理
+// 旧表情包地址进入学习页的表情包页签。
 const emojiManagementRoute = createRoute({
   getParentRoute: () => protectedRoute,
   path: '/resource/emoji',
-  component: lazyRouteComponent(
-    () => import('./routes/resource/emoji/index.tsx'),
-    'EmojiManagementPage'
-  ),
+  beforeLoad: () => {
+    throw redirect({ to: '/resource/learning', search: { tab: 'emoji' }, replace: true })
+  },
 })
 
-// 资源管理路由 - 学习（表达方式与黑话）
+// 资源管理路由 - 学习（表达方式、黑话与表情包）
 const learningRoute = createRoute({
   getParentRoute: () => protectedRoute,
   path: '/resource/learning',
-  validateSearch: (search: Record<string, unknown>): { tab: 'expression' | 'jargon' } => ({
-    tab: search.tab === 'jargon' ? 'jargon' : 'expression',
+  validateSearch: (search: Record<string, unknown>): { tab: 'expression' | 'jargon' | 'emoji' } => ({
+    tab: search.tab === 'jargon' || search.tab === 'emoji' ? search.tab : 'expression',
   }),
   component: lazyRouteComponent(() => import('./routes/resource/learning'), 'LearningPage'),
 })
@@ -206,6 +201,26 @@ const plannerMonitorRoute = createRoute({
   component: lazyRouteComponent(() => import('./routes/monitor/index.tsx'), 'PlannerMonitorPage'),
 })
 
+const computerRoute = createRoute({
+  getParentRoute: () => protectedRoute,
+  path: '/computer',
+  component: lazyRouteComponent(() => import('./routes/computer'), 'ComputerPage'),
+})
+
+const filesRoute = createRoute({
+  getParentRoute: () => protectedRoute,
+  path: '/files',
+  beforeLoad: () => {
+    throw redirect({ to: '/data-transfer', search: { tab: 'files' }, replace: true })
+  },
+})
+
+const agentRoute = createRoute({
+  getParentRoute: () => protectedRoute,
+  path: '/agent',
+  component: lazyRouteComponent(() => import('./routes/agent'), 'AgentPage'),
+})
+
 // 移动端管理页路由：底部标签栏「管理」，汇总侧栏的全部入口
 const manageRoute = createRoute({
   getParentRoute: () => protectedRoute,
@@ -255,8 +270,11 @@ const pluginsEmbedRoute = createRoute({
 const pluginsRoute = createRoute({
   getParentRoute: () => protectedRoute,
   path: '/plugins',
-  validateSearch: (search: Record<string, unknown>): { pluginId?: string } => ({
+  beforeLoad: ({ search }) => { rememberMarketInstall(search) },
+  validateSearch: (search: Record<string, unknown>): { pluginId?: string; installPluginId?: string; installVersion?: string } => ({
     pluginId: typeof search.pluginId === 'string' ? search.pluginId.trim() || undefined : undefined,
+    installPluginId: typeof search.installPluginId === 'string' && /^[\p{L}\p{N}_.-]{1,256}$/u.test(search.installPluginId) ? search.installPluginId : undefined,
+    installVersion: typeof search.installVersion === 'string' && /^[\w.+-]{1,80}$/.test(search.installVersion) ? search.installVersion : undefined,
   }),
   component: lazyRouteComponent(
     () => import('./routes/plugins/PluginMarketplacePage'),
@@ -321,10 +339,13 @@ const mcpSettingsRoute = createRoute({
   },
 })
 
-// 数据迁移与备份路由
+// 数据管理：迁移备份与文件管理共用入口。
 const dataTransferRoute = createRoute({
   getParentRoute: () => protectedRoute,
   path: '/data-transfer',
+  validateSearch: (search: Record<string, unknown>): { tab?: 'transfer' | 'files' } => ({
+    tab: search.tab === 'files' ? 'files' : undefined,
+  }),
   component: lazyRouteComponent(() => import('./routes/data-transfer'), 'DataTransferPage'),
 })
 
@@ -388,7 +409,6 @@ const routeTree = rootRoute.addChildren([
     pluginWebUIManagerRoute,
     indexRoute,
     statisticsRoute,
-    replyEffectsRoute,
     botConfigRoute,
     modelConfigRoute,
     promptManagementRoute,
@@ -409,6 +429,9 @@ const routeTree = rootRoute.addChildren([
     logsRoute,
     reasoningProcessRoute,
     plannerMonitorRoute,
+    agentRoute,
+    computerRoute,
+    filesRoute,
     chatManagementRoute,
     chatRoute,
     manageRoute,

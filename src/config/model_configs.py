@@ -2,6 +2,7 @@ from enum import Enum
 from typing import Any, List, Literal, Tuple
 
 from src.common.i18n import t
+from src.web_search.config import WebSearchTaskConfig
 
 from .config_base import ConfigBase, Field
 
@@ -444,6 +445,12 @@ class TaskConfig(ConfigBase):
 class ModelTaskConfig(ConfigBase):
     """模型配置类"""
 
+    web_search: WebSearchTaskConfig = Field(
+        default_factory=WebSearchTaskConfig,
+        json_schema_extra={"x-widget": "custom", "label": {"zh_CN": "联网搜索 (web_search)"}},
+    )
+    """选择已定义的联网服务，用于搜索和网页读取；未分配时不开放统一联网工具。"""
+
     replyer: TaskConfig = Field(
         default_factory=TaskConfig,
         json_schema_extra={
@@ -468,15 +475,6 @@ class ModelTaskConfig(ConfigBase):
         },
     )
     """记忆模型配置，用于长期记忆总结、抽取、写回等高记忆任务；留空时由调用方按需回退"""
-
-    mid_memory: TaskConfig = Field(
-        default_factory=TaskConfig,
-        json_schema_extra={
-            "x-widget": "custom",
-            "advanced": True,
-        },
-    )
-    """聊天回想模型配置；留空时自动继用 fast_model 模型，fast_model 留空时使用 utils 模型"""
 
     utils: TaskConfig = Field(
         default_factory=TaskConfig,

@@ -1,3 +1,6 @@
+import { ChatConversationHeader } from './ChatConversationHeader'
+import { PageFrame } from '@/components/ui/surface'
+import { ConversationTransition } from '@/components/ui/conversation'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate, useRouterState } from '@tanstack/react-router'
 import { motion } from 'motion/react'
@@ -11,10 +14,12 @@ import {
 import { MOBILE_GLASS_CLASS } from '@/components/layout/mobile-glass'
 import { useHideMobileTabBar } from '@/components/layout/mobile-nav-context'
 import { useMediaQuery } from '@/hooks/use-media-query'
+import { useFeatureFlags } from '@/hooks/use-feature-flags'
 import { useToast } from '@/hooks/use-toast'
 import { Button } from '@/components/ui/button'
 import { uploadWebuiUserAvatar } from '@/lib/avatar-url'
 import { chatWsClient } from '@/lib/chat-ws-client'
+import { uploadFile, type StoredFile } from '@/lib/files-api'
 import { getAllChatStreams } from '@/lib/chat-management-api'
 import {
   maisakaMonitorClient,
@@ -401,6 +406,10 @@ export function ChatPage() {
   // 通用状态
   const [inputValue, setInputValue] = useState('')
   const [selectedImages, setSelectedImages] = useState<ChatImageAttachment[]>([])
+  const { flags: featureFlags } = useFeatureFlags()
+  const filesEnabled = featureFlags?.files === true
+  const [filesByTab, setFilesByTab] = useState<Record<string, StoredFile[]>>({})
+  const [uploadingFiles, setUploadingFiles] = useState(false)
   const [isLoadingHistory, setIsLoadingHistory] = useState(true)
   const [userName, setUserName] = useState(getStoredUserName())
   const [userAvatarVersion, setUserAvatarVersion] = useState(getStoredUserAvatarVersion)
@@ -534,12 +543,12 @@ export function ChatPage() {
             type: 'user',
             content: data.content || '',
             message_type:
-              (data.images && data.images.length > 0) || (data.emojis && data.emojis.length > 0)
+              (data.images && data.images.length > 0) || (data.emojis && data.emojis.length > 0) || (data.files && data.files.length > 0)
                 ? 'rich'
                 : 'text',
             segments:
-              (data.images && data.images.length > 0) || (data.emojis && data.emojis.length > 0)
-                ? buildMessageSegments(data.raw_content || '', data.images || [], data.emojis || [])
+              (data.images && data.images.length > 0) || (data.emojis && data.emojis.length > 0) || (data.files && data.files.length > 0)
+                ? [...buildMessageSegments(data.raw_content || '', data.images || [], data.emojis || []), ...(data.files || []).map(file => ({ type: 'file' as const, data: file }))]
                 : undefined,
             timestamp: data.timestamp || Date.now() / 1000,
             sender: data.sender,
@@ -901,7 +910,8 @@ export function ChatPage() {
 
   // 发送消息到当前活动标签页
   const sendMessage = useCallback(async () => {
-    if ((!inputValue.trim() && selectedImages.length === 0) || !activeTab?.isConnected) {
+    const filesToSend = filesEnabled ? filesByTab[activeTabId] || [] : []
+    if (uploadingFiles || (!inputValue.trim() && selectedImages.length === 0 && filesToSend.length === 0) || !activeTab?.isConnected) {
       return
     }
 
@@ -928,9 +938,9 @@ export function ChatPage() {
       id: generateMessageId('user'),
       type: 'user',
       content: messageContent,
-      message_type: imagesToSend.length > 0 ? 'rich' : 'text',
+      message_type: imagesToSend.length > 0 || filesToSend.length > 0 ? 'rich' : 'text',
       segments:
-        imagesToSend.length > 0 ? buildMessageSegments(messageContent, imagesToSend) : undefined,
+        [...buildMessageSegments(messageContent, imagesToSend), ...filesToSend.map(file => ({ type: 'file' as const, data: file }))],
       timestamp: currentTimestamp,
       sender: {
         name: displayName,
@@ -941,10 +951,12 @@ export function ChatPage() {
 
     setInputValue('')
     setSelectedImages([])
+    setFilesByTab(previous => ({ ...previous, [activeTabId]: [] }))
 
     try {
       if (setupTrial && activeTabId === 'webui-default') trialMessagePending.current = true
       await chatWsClient.sendMessage(activeTabId, messageContent, displayName, {
+        files: filesToSend.map(file => ({ file_ref: file.file_ref, name: file.name })),
         images: imagesToSend.map((image) => ({
           name: image.name,
           mime_type: image.mime_type,
@@ -970,7 +982,23 @@ export function ChatPage() {
         variant: 'destructive',
       })
     }
-  }, [activeTab, activeTabId, addMessageToTab, inputValue, selectedImages, setupTrial, t, toast, userName])
+  }, [activeTab, activeTabId, addMessageToTab, inputValue, selectedImages, filesByTab, filesEnabled, uploadingFiles, setupTrial, t, toast, userName])
+
+  const handleAddFiles = async (files: FileList) => {
+    if (!filesEnabled) return
+    const sessionId = activeTab?.sessionInfo.session_id
+    if (!sessionId || uploadingFiles) return
+    const tabId = activeTabId
+    setUploadingFiles(true)
+    try {
+      for (const file of Array.from(files).slice(0, Math.max(0, 6 - (filesByTab[tabId]?.length || 0)))) {
+        const stored = await uploadFile(file, sessionId, true)
+        setFilesByTab(previous => ({ ...previous, [tabId]: [...(previous[tabId] || []), stored] }))
+      }
+    } catch (e) {
+      toast({ title: t('files.uploadFailed'), description: String(e), variant: 'destructive' })
+    } finally { setUploadingFiles(false) }
+  }
 
   const sendUserEmoji = useCallback(
     async (item: UserEmojiItem) => {
@@ -1112,7 +1140,7 @@ export function ChatPage() {
   )
 
   // 关闭标签页
-  const closeTab = (tabId: string, e?: React.MouseEvent | React.KeyboardEvent) => {
+  const closeTab = useCallback((tabId: string, e?: React.MouseEvent | React.KeyboardEvent) => {
     e?.stopPropagation()
 
     // 不能关闭默认本地聊天标签页
@@ -1146,33 +1174,32 @@ export function ChatPage() {
       return newTabs
     })
 
-    if (activeTabId === tabId) {
-      setActiveTabId('webui-default')
-    }
-  }
+    setActiveTabId((current) => current === tabId ? 'webui-default' : current)
+  }, [])
 
   // 切换标签页
-  const switchTab = (tabId: string) => {
+  const switchTab = useCallback((tabId: string) => {
     setActiveObservedSessionId(null)
     setActiveTabId(tabId)
-  }
+  }, [])
 
-  const selectObservedSession = (sessionId: string) => {
+  const selectObservedSession = useCallback((sessionId: string) => {
     setSelectedObservedSession(sessionId)
     setActiveObservedSessionId(sessionId)
-  }
+  }, [setSelectedObservedSession])
 
   // 在页内直接打开观察聊天流的设置弹窗，不再跳转到聊天管理页
-  const openObservedSettings = (sessionId: string) => {
-    const info = knownSessions.get(sessionId)
+  const openObservedSettings = useCallback((sessionId: string) => {
+    // 名称来自聊天流资料，不依赖实时活动时间，避免每个监控事件都改变行回调。
+    const info = knownChatStreams.find((chat) => chat.session_id === sessionId)
     setSettingsChat({
       session_id: sessionId,
-      display_name: info?.sessionName || sessionId,
+      display_name: info?.display_name || sessionId,
     })
-  }
+  }, [knownChatStreams])
 
   return (
-    <div className="bg-background flex h-full min-h-0">
+    <div data-chat-workspace="true">
       {/* 桌面端：左侧会话侧边栏 */}
       <motion.div
         className="hidden shrink-0 md:block"
@@ -1226,8 +1253,8 @@ export function ChatPage() {
       )}
 
       {/* 主聊天区 */}
-      <motion.div
-        className={cn('flex min-w-0 flex-1 flex-col', !mobileRoomOpen && 'max-md:hidden')}
+      <PageFrame asChild><motion.div
+        className={cn('flex min-h-0 min-w-0 flex-1 flex-col', !mobileRoomOpen && 'max-md:hidden')}
         variants={{
           initial: { opacity: 0, y: '100%' },
           animate: { opacity: 1, y: 0 },
@@ -1260,6 +1287,7 @@ export function ChatPage() {
             )}
           </section>
         )}
+        <ConversationTransition mode={activeObservedSessionId ? 'observe' : 'chat'}>
         {/* 移动端对话页顶栏：返回列表、会话名片与单个操作；观察页的顶栏悬浮在时间线上方 */}
         <div className="md:hidden">
           {!activeObservedSessionId && activeTab && (
@@ -1284,7 +1312,7 @@ export function ChatPage() {
 
         {activeObservedSessionId ? (
           <div className="relative min-h-0 min-w-0 flex-1" data-chat-observed-session>
-            <MaisakaMonitor
+            <MaisakaMonitor sessionName={activeObservedSession?.sessionName}
               embedded
               reasoningReturnTo={`/chat?observe=${encodeURIComponent(activeObservedSessionId)}`}
               floatingToolbarContainer={isMobileChat ? observedToolbarSlot : undefined}
@@ -1319,6 +1347,11 @@ export function ChatPage() {
           </div>
         ) : (
           <>
+            {activeTab && (
+              <div className="hidden md:block">
+                <ChatConversationHeader tab={activeTab} onClear={() => setTabs(current => current.map(tab => tab.id === activeTab.id ? { ...tab, messages: [] } : tab))} />
+              </div>
+            )}
             <MessageList
               key={activeTab?.id ?? 'empty-chat'}
               messages={activeTab?.messages ?? []}
@@ -1342,13 +1375,16 @@ export function ChatPage() {
             />
 
             <ChatComposer
+              files={filesEnabled ? filesByTab[activeTabId] || [] : []}
+              onAddFiles={filesEnabled ? handleAddFiles : undefined}
+              onRemoveFile={ref => setFilesByTab(previous => ({ ...previous, [activeTabId]: (previous[activeTabId] || []).filter(file => file.file_ref !== ref) }))}
               value={inputValue}
               onChange={setInputValue}
               onAddImages={handleAddImages}
               onRemoveImage={handleRemoveImage}
               onSendEmoji={sendUserEmoji}
               onSend={() => void sendMessage()}
-              disabled={!activeTab?.isConnected}
+              disabled={!activeTab?.isConnected || uploadingFiles}
               images={selectedImages}
               isConnected={!!activeTab?.isConnected}
               userId={userId}
@@ -1360,7 +1396,8 @@ export function ChatPage() {
             />
           </>
         )}
-      </motion.div>
+        </ConversationTransition>
+      </motion.div></PageFrame>
 
       <ChatStreamSettingsDialog
         chat={settingsChat}

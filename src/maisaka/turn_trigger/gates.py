@@ -6,7 +6,8 @@ from typing import List, Literal, Optional, Sequence, Set, TYPE_CHECKING
 import time
 
 from src.chat.message_receive.message import SessionMessage
-from src.chat.utils.utils import is_bot_self
+from src.common.logger import get_logger
+from src.services.bot_account_service import get_online_bot_accounts
 
 from .dynamic_gate import DynamicReplyGate
 from .reply_likelihood import (
@@ -21,6 +22,7 @@ if TYPE_CHECKING:
 
 
 TurnGateDecision = Literal["trigger", "wait", "delay"]
+logger = get_logger("maisaka_turn_scheduler")
 RECENT_PRESENCE_WINDOW_SECONDS = 300.0
 """统计近期消息量与麦麦发言占比的时间窗口。"""
 
@@ -31,7 +33,7 @@ class TurnGateResult:
 
     decision: TurnGateDecision
     detail: str
-    delay_seconds: Optional[float] = None
+    delay_seconds: float = 0.0
 
     @property
     def should_trigger(self) -> bool:
@@ -104,11 +106,18 @@ class DynamicReplyTurnGate:
         )
 
     def _filter_external_messages(self, pending_messages: Sequence[SessionMessage]) -> List[SessionMessage]:
-        return [
-            message
-            for message in pending_messages
-            if not is_bot_self(message.platform, message.message_info.user_info.user_id)
-        ]
+        online_accounts = {platform: get_online_bot_accounts(platform) for platform in {m.platform for m in pending_messages}}
+        external_messages: List[SessionMessage] = []
+        filtered_accounts: Set[str] = set()
+        for message in pending_messages:
+            user_id = str(message.message_info.user_info.user_id).strip()
+            if user_id in online_accounts[message.platform]:
+                filtered_accounts.add(f"platform={message.platform} 过滤bot_id = {user_id}（自身消息）")
+            else:
+                external_messages.append(message)
+        for detail in sorted(filtered_accounts):
+            logger.info(f"{self._runtime.log_prefix} {detail}")
+        return external_messages
 
     def _build_likelihood_input(
         self,
@@ -129,7 +138,8 @@ class DynamicReplyTurnGate:
         # 近期活跃度属于整个聊天流；虚拟轮次评分与放行评分必须使用同一批待处理消息统计。
         current_time = datetime.fromtimestamp(now)
         recent_pending_count = sum(
-            (current_time - message.timestamp).total_seconds() <= RECENT_PRESENCE_WINDOW_SECONDS
+            message.received_at is not None
+            and (current_time - message.received_at).total_seconds() <= RECENT_PRESENCE_WINDOW_SECONDS
             for message in pending_messages
         )
         recent_message_count = recent_history_count + recent_pending_count
@@ -154,14 +164,16 @@ class DynamicReplyTurnGate:
         for message in reversed(self._runtime._chat_history):
             if not message.count_in_context:
                 continue
-            elapsed_seconds = (current_time - message.timestamp).total_seconds()
             is_self_message = message.source == "guided_reply"
+            # 外部消息按接收时刻统计活跃度；自身发言仍按本机发送时间计算。
+            activity_time = message.timestamp if is_self_message else message.received_at
+            if activity_time is None:
+                continue
+            elapsed_seconds = (current_time - activity_time).total_seconds()
             if is_self_message and seconds_since_bot is None:
                 seconds_since_bot = max(0.0, elapsed_seconds)
             if elapsed_seconds > RECENT_PRESENCE_WINDOW_SECONDS:
-                # 窗口外只需要继续找到麦麦最近一次发言
-                if seconds_since_bot is not None:
-                    break
+                # 媒体处理可能乱序完成，历史列表不保证按接收时刻排序。
                 continue
             recent_total_count += 1
             if is_self_message:
@@ -170,83 +182,3 @@ class DynamicReplyTurnGate:
             seconds_since_bot = DEFAULT_SECONDS_SINCE_BOT_MESSAGE
         return recent_self_count, recent_total_count, seconds_since_bot
 
-
-class FrequencyThresholdTurnGate:
-    """按回复频率折算消息阈值，并用空窗补偿辅助触发。"""
-
-    def __init__(self, runtime: "MaisakaHeartFlowChatting") -> None:
-        self._runtime = runtime
-
-    def evaluate(
-        self,
-        *,
-        pending_count: int,
-        trigger_threshold: int,
-    ) -> TurnGateResult:
-        """返回频率阈值门控的触发判定。"""
-
-        if pending_count >= trigger_threshold:
-            return TurnGateResult(
-                decision="trigger",
-                detail=f"pending={pending_count} 达到阈值={trigger_threshold} 判定=进入Planner",
-            )
-
-        idle_compensation_triggered, delay_seconds, idle_detail = self._calculate_idle_compensation(
-            pending_count=pending_count,
-            trigger_threshold=trigger_threshold,
-        )
-        if idle_compensation_triggered:
-            return TurnGateResult(
-                decision="trigger",
-                detail=f"{idle_detail} 判定=空窗补偿进入Planner",
-            )
-
-        if delay_seconds is not None:
-            return TurnGateResult(
-                decision="delay",
-                detail=f"{idle_detail} 判定=延迟检查",
-                delay_seconds=delay_seconds,
-            )
-
-        return TurnGateResult(decision="wait", detail=f"{idle_detail} 判定=等待更多消息")
-
-    def _calculate_idle_compensation(
-        self,
-        *,
-        pending_count: int,
-        trigger_threshold: int,
-    ) -> tuple[bool, Optional[float], str]:
-        """在新消息不足阈值时，按空窗时间折算补齐触发条件，并返回下次检查延迟。
-
-        空窗折算量被限制在 ``trigger_threshold - 1`` 以内，确保至少要有一条真实新消息
-        才可能触发，杜绝纯靠沉默累积反复唤醒回复。
-        """
-
-        # 与下方折算封顶互为双保险：纯沉默（pending_count == 0）一律不触发。
-        if pending_count < 1:
-            return False, None, "pending=0，不允许纯沉默触发"
-
-        runtime = self._runtime
-        average_message_interval = runtime._get_recent_average_external_message_interval()
-        if average_message_interval is None or average_message_interval <= 0:
-            return False, None, "平均消息间隔不可用，无法进行空窗补偿"
-
-        last_external_received_at = runtime._last_external_message_received_at or runtime._last_message_received_at
-        idle_seconds = max(0.0, time.time() - last_external_received_at)
-        # 即便空窗无限长，也不能让纯沉默跨过阈值。
-        idle_equivalent_count = min(
-            idle_seconds / average_message_interval,
-            float(max(0, trigger_threshold - 1)),
-        )
-        equivalent_message_count = pending_count + idle_equivalent_count
-        detail = (
-            f"平均间隔={average_message_interval:.2f}s "
-            f"空窗={idle_seconds:.2f}s "
-            f"空窗折算={idle_equivalent_count:.2f} "
-            f"等效消息数={equivalent_message_count:.2f}/{trigger_threshold}"
-        )
-        if equivalent_message_count >= trigger_threshold:
-            return True, None, detail
-
-        delay_seconds = max(0.0, (trigger_threshold - pending_count) * average_message_interval - idle_seconds)
-        return False, delay_seconds, f"{detail} 延迟={delay_seconds:.2f}s"

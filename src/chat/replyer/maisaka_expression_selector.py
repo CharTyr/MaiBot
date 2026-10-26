@@ -20,7 +20,7 @@ from src.learners.expression_style_utils import (
     normalize_expression_style_for_learning,
 )
 from src.learners.weighted_sampling import weighted_sample
-from src.maisaka.context.messages import LLMContextMessage, ModelOutputContextMessage, SessionBackedMessage
+from src.maisaka.context.messages import ContentContextMessage, LLMContextMessage, ModelOutputContextMessage
 
 logger = get_logger("maisaka_expression_selector")
 
@@ -181,7 +181,7 @@ class MaisakaExpressionSelector:
             f"""- 当"{expression['situation']}"时，可以用"{expression['style']}"来表达。"""
             for expression in selected_expressions
         ]
-        return "【表达习惯参考，请视情况自然的使用】\n" + "\n".join(lines)
+        return "你可以视情况自由使用以下句式：\n" + "\n".join(lines)
 
     @staticmethod
     def _normalize_history_line(message: LLMContextMessage) -> str:
@@ -368,7 +368,7 @@ class MaisakaExpressionSelector:
     def _serialize_context_message(message: LLMContextMessage) -> dict[str, Any]:
         timestamp = message.timestamp.isoformat() if isinstance(message.timestamp, datetime) else ""
         # chat_history 还含表情候选快照、工具结果等没有 source_kind 字段的消息，这些消息改用基类的 source。
-        if isinstance(message, (SessionBackedMessage, ModelOutputContextMessage)):
+        if isinstance(message, (ContentContextMessage, ModelOutputContextMessage)):
             source_kind = message.source_kind
         else:
             source_kind = message.source
@@ -549,6 +549,13 @@ class MaisakaExpressionSelector:
         candidates: List[dict[str, Any]],
         sub_agent_runner: Optional[SubAgentRunner],
     ) -> MaisakaExpressionSelectionResult:
+        # 快速档直接使用加权抽样候选，由回复模型自行参考，不再额外请求选择模型。
+        if not self._use_vector_candidate_pool():
+            return self._build_direct_selection_result(
+                session_id=session_id,
+                candidates=candidates,
+            )
+
         if sub_agent_runner is None:
             logger.info("表达方式 LLM 选择已跳过：缺少子代理执行器，回退为直接注入")
             return self._build_direct_selection_result(

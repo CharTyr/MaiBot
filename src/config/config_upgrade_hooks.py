@@ -305,8 +305,6 @@ def _split_chat_config_sections(data: dict[str, Any]) -> list[str]:
         "private_talk_value",
         "mentioned_bot_reply",
         "inevitable_at_reply",
-        "reply_trigger_mode",
-        "planner_interrupt_max_consecutive_count",
         "max_consecutive_wait_count",
         "no_action_backoff_base_seconds",
         "no_action_backoff_cap_seconds",
@@ -428,12 +426,12 @@ def _migrate_removed_expression_selection_mode(data: dict[str, Any]) -> list[str
 
 
 def _reset_expression_defaults(data: Dict[str, Any]) -> List[str]:
-    """8.14.58: 重置精选限制，移除旧表达模式并默认启用向量表达。"""
+    """8.14.58: 重置精选限制并移除旧表达模式；缺少档位时沿用当前默认的快速档。"""
 
     reasons: List[str] = []
     if set_nested_config_value(data, ("expression", "expression_checked_only"), False):
         reasons.append("expression.expression_checked_only")
-    if set_nested_config_value(data, ("expression", "use_vector_expression"), True, force=False):
+    if set_nested_config_value(data, ("expression", "use_vector_expression"), False, force=False):
         reasons.append("expression.use_vector_expression")
     expression = data["expression"]
     if "expression_selection_mode" in expression:
@@ -442,16 +440,16 @@ def _reset_expression_defaults(data: Dict[str, Any]) -> List[str]:
     return reasons
 
 
-def _migrate_removed_reply_necessity_trigger_mode(data: dict[str, Any]) -> list[str]:
-    """8.14.54: 将已移除的 reply_necessity 回复触发模式迁移为 dynamic。"""
+def _move_planner_message_steering_to_reply_timing(data: dict[str, Any]) -> list[str]:
+    """8.15.37: 快速反应模式从实验性功能移到聊天回复时机，沿用原开关值。"""
 
-    chat = _as_dict(data.get("chat"))
-    reply_timing = _as_dict(chat.get("reply_timing")) if chat is not None else None
-    if reply_timing is None or reply_timing.get("reply_trigger_mode") != "reply_necessity":
+    experimental = _as_dict(data.get("experimental"))
+    if experimental is None or "planner_message_steering" not in experimental:
         return []
 
-    reply_timing["reply_trigger_mode"] = "dynamic"
-    return ["chat.reply_timing.reply_trigger_mode"]
+    enabled = experimental.pop("planner_message_steering")
+    set_nested_config_value(data, ("chat", "reply_timing", "planner_message_steering"), enabled)
+    return ["chat.reply_timing.planner_message_steering"]
 
 
 def _learning_default_item(source: Optional[Dict[str, Any]], rule_type: str) -> Dict[str, Any]:
@@ -604,11 +602,6 @@ BOT_CONFIG_UPGRADE_HOOKS: tuple[ConfigUpgradeHook, ...] = (
         migrate=_migrate_removed_expression_selection_mode,
     ),
     ConfigUpgradeHook(
-        target_version="8.14.54",
-        config_names=("bot_config.toml",),
-        migrate=_migrate_removed_reply_necessity_trigger_mode,
-    ),
-    ConfigUpgradeHook(
         target_version="8.14.58",
         config_names=("bot_config.toml",),
         migrate=_reset_expression_defaults,
@@ -617,6 +610,11 @@ BOT_CONFIG_UPGRADE_HOOKS: tuple[ConfigUpgradeHook, ...] = (
         target_version="8.14.60",
         config_names=("bot_config.toml",),
         migrate=_merge_wildcard_learning_rules_into_defaults,
+    ),
+    ConfigUpgradeHook(
+        target_version="8.15.37",
+        config_names=("bot_config.toml",),
+        migrate=_move_planner_message_steering_to_reply_timing,
     ),
 )
 

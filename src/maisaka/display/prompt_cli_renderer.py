@@ -67,36 +67,9 @@ class PromptPreviewRouteTarget:
 def _build_webui_local_base_url() -> str:
     """构建终端可直接打开的本机 WebUI 地址。"""
 
-    try:
-        from src.config.config import global_config
+    from src.config.startup_bindings import get_local_http_base_url
 
-        host = _select_webui_local_host(global_config.webui.host)
-        port = int(global_config.webui.port or 8001)
-    except Exception:
-        host = "127.0.0.1"
-        port = 8001
-
-    if host in {"0.0.0.0", "::"}:
-        host = "127.0.0.1"
-    if ":" in host and not host.startswith("["):
-        host = f"[{host}]"
-    return f"http://{host}:{port}"
-
-
-def _select_webui_local_host(hosts: Any) -> str:
-    """从 WebUI 监听地址中选择适合终端打开的本机地址。"""
-
-    if isinstance(hosts, str):
-        return hosts.strip() or "127.0.0.1"
-    if isinstance(hosts, list):
-        normalized_hosts = [host.strip() for host in hosts if isinstance(host, str) and host.strip()]
-        if "127.0.0.1" in normalized_hosts:
-            return "127.0.0.1"
-        if "::1" in normalized_hosts:
-            return "::1"
-        if normalized_hosts:
-            return normalized_hosts[0]
-    return "127.0.0.1"
+    return get_local_http_base_url()
 
 
 def _resolve_prompt_preview_route_target(file_path: Path) -> PromptPreviewRouteTarget | None:
@@ -178,6 +151,12 @@ class PromptCLIVisualizer:
         if model_name:
             normalized["model_name"] = model_name
 
+        if isinstance(metadata.get("prompt_cache_reported"), bool):
+            normalized["prompt_cache_reported"] = metadata["prompt_cache_reported"]
+        for key in ("tool_choice", "request_source"):
+            if isinstance(metadata.get(key), str):
+                normalized[key] = metadata[key]
+
         raw_duration_ms = metadata.get("duration_ms")
         if raw_duration_ms is not None:
             try:
@@ -185,7 +164,10 @@ class PromptCLIVisualizer:
             except (TypeError, ValueError):
                 pass
 
-        for token_key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+        for token_key in (
+            "prompt_tokens", "completion_tokens", "total_tokens",
+            "prompt_cache_hit_tokens", "prompt_cache_miss_tokens",
+        ):
             raw_token_count = metadata.get(token_key)
             if isinstance(raw_token_count, int) and not isinstance(raw_token_count, bool):
                 normalized[token_key] = max(raw_token_count, 0)
@@ -718,7 +700,9 @@ class PromptCLIVisualizer:
         """只接受运行时 Context Items 或已序列化 Item 快照。"""
 
         # 延迟导入以避开 request_snapshot -> model_client -> display 的初始化环。
-        from src.llm_models.request_snapshot import deserialize_context_item_snapshot
+        from src.llm_models.payload_content.context_snapshot import (
+            deserialize_context_item_snapshot,
+        )
 
         normalized_items: list[ContextItem] = []
         for item in items:
@@ -756,7 +740,9 @@ class PromptCLIVisualizer:
     ) -> list[dict[str, Any]]:
         """构建 Item-first 结构化记录；图片只在持久化边界替换为安全引用。"""
 
-        from src.llm_models.request_snapshot import serialize_context_item_snapshot
+        from src.llm_models.payload_content.context_snapshot import (
+            serialize_context_item_snapshot,
+        )
 
         structured_items: list[dict[str, Any]] = []
         for item in items:

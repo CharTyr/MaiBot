@@ -1,4 +1,5 @@
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Tuple
 
@@ -28,6 +29,7 @@ from src.plugin_runtime import (
     ENV_BLOCKED_PLUGIN_REASONS,
     ENV_EXTERNAL_PLUGIN_IDS,
     ENV_FORCE_PLUGIN_COMPATIBILITY,
+    ENV_HOST_PID,
     ENV_HOST_VERSION,
     ENV_IPC_ADDRESS,
     ENV_LOCAL_PLUGIN_SDK_PATH,
@@ -187,10 +189,13 @@ class PluginRunnerSupervisor:
             codec=codec,
             host_version=self._host_version,
             logger_name=self._logger_name,
+            connection_lost_callback=self._handle_usage_connection_lost,
         )
 
         self._runner_process: Optional[asyncio.subprocess.Process] = None
         self._registered_plugins: Dict[str, RegisterPluginPayload] = {}
+        # 注册早于 on_load 完成；只在 Runner 确认加载成功后才开始累计使用时长。
+        self._usage_loaded_plugin_ids: Set[str] = set()
         self._message_gateway_states: Dict[str, Dict[str, _MessageGatewayRuntimeState]] = {}
         self._external_available_plugins: Dict[str, str] = {}
         self._blocked_plugin_reasons: Dict[str, str] = {}
@@ -306,6 +311,21 @@ class PluginRunnerSupervisor:
 
         return sorted(self._registered_plugins.keys())
 
+    def get_usage_active_plugin_ids(self) -> Set[str]:
+        """返回当前真正完成加载且 Runner 仍存活、连接正常的插件。"""
+        process = self._runner_process
+        if not self._running or process is None or process.returncode is not None or not self._rpc_server.is_connected:
+            return set()
+        return {
+            plugin_id for plugin_id in self._usage_loaded_plugin_ids
+            if (registration := self._registered_plugins.get(plugin_id)) is not None and not registration.config_error
+        }
+
+    def _handle_usage_connection_lost(self) -> None:
+        """断连时立即停止累计，避免把等待健康检查和重启的间隔算作使用时长。"""
+        self._usage_loaded_plugin_ids.clear()
+        self._notify_status_changed()
+
     def get_plugin_config_error(self, plugin_id: str) -> str:
         """返回已加载插件的配置错误；非空时业务组件未注册。"""
         registration = self._registered_plugins.get(plugin_id)
@@ -402,6 +422,8 @@ class PluginRunnerSupervisor:
 
         disabled_set.update(explicitly_disabled_plugins)
         self._plugin_recovery_targets.difference_update(explicitly_disabled_plugins)
+        self._usage_loaded_plugin_ids.update(reloaded_plugins)
+        self._usage_loaded_plugin_ids.difference_update(inactive_plugins, explicitly_disabled_plugins, failed_plugins)
 
         self._runner_ready_payloads = RunnerReadyPayload(
             loaded_plugins=sorted(loaded_set),
@@ -417,6 +439,7 @@ class PluginRunnerSupervisor:
         """从最近一次 Runner 加载状态中移除已卸载插件。"""
 
         unloaded_set = set(unloaded_plugins)
+        self._usage_loaded_plugin_ids.difference_update(unloaded_set)
         self._plugin_recovery_targets.difference_update(unloaded_set)
         self._runner_ready_payloads = RunnerReadyPayload(
             loaded_plugins=sorted(set(self._runner_ready_payloads.loaded_plugins) - unloaded_set),
@@ -610,6 +633,8 @@ class PluginRunnerSupervisor:
             return
 
         self._running = False
+        self._usage_loaded_plugin_ids.clear()
+        self._notify_status_changed()
         self._plugin_recovery_targets.clear()
         self._plugin_recovery_attempts.clear()
         self._rpc_server.abort_pending_requests("PluginRunnerSupervisor 正在停止")
@@ -1260,6 +1285,7 @@ class PluginRunnerSupervisor:
             removed_llm_providers = client_registry.unregister_plugin_providers(payload.plugin_id)
         self._authorization.revoke_permission_token(payload.plugin_id)
         removed_registration = self._registered_plugins.pop(payload.plugin_id, None) is not None
+        self._usage_loaded_plugin_ids.discard(payload.plugin_id)
         await self._unregister_all_message_gateway_drivers_for_plugin(payload.plugin_id)
         self._message_gateway_states.pop(payload.plugin_id, None)
         self._notify_status_changed()
@@ -1742,6 +1768,7 @@ class PluginRunnerSupervisor:
             Envelope: 注入结果响应。
         """
 
+        received_at = datetime.now()
         try:
             payload = RouteMessagePayload.model_validate(envelope.payload)
         except Exception as exc:
@@ -1792,6 +1819,7 @@ class PluginRunnerSupervisor:
             payload.message["account_id"] = route_key.account_id
             payload.message["scope"] = route_key.scope
             session_message = self._message_gateway.build_session_message(payload.message)
+            session_message.received_at = received_at
             self._attach_inbound_route_metadata(session_message, route_key, payload.route_metadata)
         except Exception as exc:
             return envelope.make_error_response(ErrorCode.E_BAD_PAYLOAD.value, str(exc))
@@ -1805,6 +1833,7 @@ class PluginRunnerSupervisor:
                 external_message_id=payload.external_message_id or str(payload.message.get("message_id") or "") or None,
                 dedupe_key=payload.dedupe_key or None,
                 session_message=session_message,
+                received_at=received_at,
                 payload=payload.message,
                 metadata={
                     "plugin_id": envelope.plugin_id,
@@ -1839,6 +1868,7 @@ class PluginRunnerSupervisor:
             return envelope.make_error_response(ErrorCode.E_BAD_PAYLOAD.value, str(exc))
 
         self._runner_ready_payloads = payload
+        self._usage_loaded_plugin_ids = set(payload.loaded_plugins)
         if payload.failed_plugins:
             failed_details = [
                 f"{plugin_id}: {payload.failed_plugin_reasons.get(plugin_id, '未知原因')}"
@@ -1866,6 +1896,7 @@ class PluginRunnerSupervisor:
                 is_force_plugin_compatibility_enabled()
             ),
             ENV_HOST_VERSION: self._host_version,
+            ENV_HOST_PID: str(os.getpid()),
             ENV_IPC_ADDRESS: self._transport.get_address(),
             ENV_PLUGIN_DIRS: os.pathsep.join(str(path) for path in self._plugin_dirs),
             ENV_PLUGIN_TYPE_FILTER: self._plugin_type_filter,
@@ -1889,6 +1920,8 @@ class PluginRunnerSupervisor:
             env["PYTHONPATH"] = local_sdk_pythonpath
             self._logger.info(f"Runner 将优先使用本地插件 SDK: {env.get(ENV_LOCAL_PLUGIN_SDK_PATH)}")
 
+        spawn_started_at = time.monotonic()
+        self._logger.info("开始拉起 Runner 子进程")
         self._runner_process = await asyncio.create_subprocess_exec(
             sys.executable,
             "-m",
@@ -1910,7 +1943,10 @@ class PluginRunnerSupervisor:
                 name="PluginRunnerSupervisor.stderr",
             )
 
-        self._logger.debug(f"Runner 已拉起，pid={self._runner_process.pid}")
+        self._logger.info(
+            f"Runner 已拉起，pid={self._runner_process.pid} "
+            f"耗时={time.monotonic() - spawn_started_at:.3f}s returncode={self._runner_process.returncode}"
+        )
 
     async def _drain_runner_stdout(self, stream: asyncio.StreamReader) -> None:
         """持续排空并转发 Runner 的 stdout，保留启动失败原因。"""
@@ -1950,6 +1986,8 @@ class PluginRunnerSupervisor:
         Args:
             reason: 关停原因。
         """
+        self._usage_loaded_plugin_ids.clear()
+        self._notify_status_changed()
         process = self._runner_process
         if process is None:
             return
@@ -2009,15 +2047,23 @@ class PluginRunnerSupervisor:
                     with contextlib.suppress(Exception):
                         await asyncio.wait_for(process.wait(), timeout=kill_timeout_sec)
 
+        self._logger.info(f"Runner 退出: pid={process.pid} returncode={process.returncode} reason={reason}")
         self._runner_process = None
 
         for task_attr in ("_stdout_drain_task", "_stderr_drain_task"):
             drain_task = getattr(self, task_attr)
             if drain_task is None:
                 continue
-            drain_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await drain_task
+            if task_attr == "_stderr_drain_task" and process.returncode is not None:
+                # 已退出进程的 stderr 可能仍有缓冲；立即 cancel 会丢失最关键的异常堆栈。
+                try:
+                    await asyncio.wait_for(drain_task, timeout=1.0)
+                except asyncio.TimeoutError:
+                    self._logger.warning("Runner 已退出，但等待 stderr 排空超时")
+            else:
+                drain_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await drain_task
             setattr(self, task_attr, None)
 
         for plugin_id in list(self._message_gateway_states.keys()):
@@ -2265,6 +2311,7 @@ class PluginRunnerSupervisor:
         self._api_registry.clear()
         self._component_registry.clear()
         self._registered_plugins.clear()
+        self._usage_loaded_plugin_ids.clear()
         self._message_gateway_states.clear()
         self._runner_ready_events = asyncio.Event()
         self._runner_ready_payloads = RunnerReadyPayload()

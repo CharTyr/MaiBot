@@ -17,7 +17,7 @@ from src.plugin_runtime.webui_schema import WebUIExtension
 
 # ====== 协议常量 ======
 PROTOCOL_VERSION = "1.0.0"
-# 支持的 SDK 版本范围（Host 在握手时校验）
+# 建议的 SDK 版本范围（Host 握手时超出范围仅警告，不拒绝连接）
 MIN_SDK_VERSION = "1.0.0"
 MAX_SDK_VERSION = "2.99.99"
 
@@ -227,6 +227,7 @@ class RegisterPluginPayload(BaseModel):
 
     plugin_id: str = Field(description="插件 ID")
     """插件 ID"""
+    display_name: str = Field(default="", description="插件清单中的可读名称")
     webui: Optional[WebUIExtension] = None
     """可选的声明式 WebUI 扩展，随插件注册和卸载同步。"""
     plugin_version: str = Field(default="1.0.0", description="插件版本")

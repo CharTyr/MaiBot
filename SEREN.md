@@ -393,3 +393,29 @@ grep "工具意图重试" logs/app_*.log.jsonl | tail -20
 - 测试 495 passed / 12 failed，全为上游基线（subagent_rule等，上游原版同样失败）
 - Dashboard wheel 1.8.4.dev→1.9.3 正式版已重装
 - 备份分支 backup/pre-sync-20261015-1524
+
+## 2026-10-27 sync 记录
+
+- 上游 211 commits（1.3.9→1.3.16，MaiCore 1.3.16，DB v43→v46，bot_config 8.15.4→8.15.54，model_config 1.17.17→1.17.24）
+- 冲突 13 文件：
+  - `prompts/{zh-CN,en-US,ja-JP}/maisaka_chat*.prompt` ×4 → **全跟上游**。focus prompt 被重写为「Focus 共享思考」结构并引入 `{personality}`；seren 旧「身份锚定」块引用的 `(你的发言)` 标记早已随 `is_self_message` 属性退役，属残留而非活定制。
+  - `reasoning_engine.py` → **结构跟上游**（passive replyer / `_reply_from_planner_content`）。嵌回 §21 工具意图检测：重试计数改为实例属性 `_tool_intent_retry_count`（上游已无 `planner_no_tool_count`），命中后 `return False` 继续循环，未命中则落入上游收尾分支。退役 `_handle_planner_no_tool_retry`（上游 `passive_replyer` + `planner_unsent_reply_retry` 已接管）与 mid-term memory 参考方法（上游删除该通道，且早已无调用方）。§24 `anchor_message` 透传链自动合入保持完整。
+  - `reply.py` → **结构跟上游**（reply 适配 + 共用回复执行服务、`supplement_runner` 并行补充器）。上游把 `reply_reason` 固定为空串、彻底退役 planner 推理通道，故删除 seren 的 `latest_thought` 分支；§11/§30/§34 事实参考统一走 `reference_info`；§16 thought 清洗、§28 `x_search` 白名单、`_FACTUAL_TOOL_NAMES`/`merge_heuristic_memory_reference_for_replyer` 全部保留。
+  - `planner_messages.py` → 上游结构；保留 §15 `(@了你)`/`(提及了你)` 前缀（改为在 `build_planner_user_prefix_from_session_message` 内 `prefix = ...` 后追加）；删除上游已移除的死代码 `build_session_backed_text_message` 与无用的 `is_bot_self` 探测。
+  - `official_configs.py` → 跟上游。`reply_trigger_mode` / `planner_interrupt_max_consecutive_count` / `max_consecutive_wait_count` 上游退役；§11 `enable_planner_reasoning_to_replyer` 保留在 `ChatConfig`。
+  - `statistic.py` / `statistics_service.py` → **全跟上游**。上游已自带 column-based select + `StatisticsMessageRow` 投影，§6 的本地内存优化正式退役。
+  - `supervisor.py` → §31 stdout PIPE + `[runner-stdout]` 转发保留，并入上游「Runner 已退出时先等 stderr 排空 1 秒再收尾」语义（退出进程的 stderr 缓冲里往往就是真正的异常堆栈）。
+  - `pytests/maisaka/test_reasoning_engine.py` → 保留 seren 的 stop-batch 两项测试并补回被上游删掉的 import；`pytests/plugin_runtime/test_runtime_group_logging.py` → 上游删文件，§31 仍在，保留。
+- 上游行为变化（值得注意）：
+  - **消息防抖** `chat.reply_timing.message_debounce_mode`（off/fast/natural/steady，默认 natural）替代原 `reply_trigger_mode`：新消息先合并成一批再送 Planner 判断，@/提及 1 秒上限、整批 8 秒上限。
+  - **`planner_message_steering`**（代码默认 false，本机升级钩子写成了 true）：强制 Planner 流式请求，思考或输出期间收到新消息立即打断并带新消息重来，wait 也可被新消息提前结束。
+  - **`passive_replyer`**（默认 false，本机未开）：Planner 不调工具而输出正文时，直接把正文当自然语言指导起一次回复，并并行跑回复补充器（引用/图片/表情/@ 编排）。
+  - 插件：SDK 新增 `files.list/read_text/download/upload/send`、`web.search`/`web.fetch`；独立文件服务（默认关闭）；插件市场评论与网页安装；插件重载与停用区分（`on_unload(for_reload=...)`）。
+  - 记忆：人物写回按用户 ID 去重、摘要窗口串行锁、引用原文与昵称映射、身份登记校验。
+- Dashboard：上游 pin `maibot-dashboard==1.9.10.dev20261026555` 未发布 → `pyproject.toml` 改 `==1.9.9` + `uv lock`，venv 用官方 wheel 重装 1.9.9（源码 `dashboard/` 是 1.9.10，未本地 build；若后续上游发布 1.9.10 再对齐）。
+- 测试：`pytests/maisaka` + `pytests/plugin_runtime` → **572 passed / 7 failed**，7 项均非本次合并缺陷：
+  - `test_behavior_style_prompt[zh-CN-maisaka_chat]`、`test_stop_tool[maisaka_chat-zh-CN]`：live `data/custom_prompts/zh-CN/maisaka_chat.prompt` 是用户自维护版，缺 `{personality}` 与 `- stop()` 行。
+  - `test_image_memory_injector` ×2：本机 `[a_memorix.image_memory].enabled=false`。
+  - `test_message_route_identity`、`test_runner_startup_diagnostics` ×2：origin/dev 原版同样失败（`git worktree` 跑 origin/dev 对照验证）。
+- 测试夹具跟进（mock 落后于新签名，非行为改动）：`test_reasoning_engine`/`test_stop_tool` 补 `anchor_message`/`state`/`reasoning`/`_max_internal_rounds`/`expand_message_id_aliases`；`test_reply_tool_fact_only_isolation`/`test_replyer_reference_info_assembly` 补 `debug` 与 `SessionBackedMessage(message_id, original_message)`；`test_runner_recovery` 补 `stdout=None`；`test_wait_turn_lifecycle` stub 补 `_last_processed_index`/`message_cache`（`planner_message_steering=true` 时新代码路径会读）。
+- 备份分支 `backup/pre-sync-20261027-013345`。合并后用户自行重启（screen `mai`）。

@@ -24,6 +24,7 @@ def _make_generator(monkeypatch):
             bot=SimpleNamespace(nickname="BOT", alias_names=[]),
             personality=SimpleNamespace(personality="", reply_style="", multiple_reply_style=[]),
             experimental=SimpleNamespace(emotion_trait="", replyer_retro_prompt=False),
+            debug=SimpleNamespace(replyer_retro_prompt=False),
             visual=SimpleNamespace(max_image_num=0),
         ),
     )
