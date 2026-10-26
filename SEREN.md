@@ -347,6 +347,9 @@ grep "工具意图重试" logs/app_*.log.jsonl | tail -20
 
 ### §35 实验：恢复上游信息通道（2026-09-19）
 
+> **现状（2026-10-27 核对）：已回滚，`chat.enable_planner_reasoning_to_replyer = false`，实际跑的是 §30 隔离模式。**
+> 本节以下记录的是当时的实验过程，不要再据此推断当前配置。
+
 **类型**：配置 + 提示词，非代码。
 
 **改动**
@@ -416,6 +419,6 @@ grep "工具意图重试" logs/app_*.log.jsonl | tail -20
 - 测试：`pytests/maisaka` + `pytests/plugin_runtime` → **574 passed / 5 failed**，5 项均非本次合并缺陷：
   - `test_image_memory_injector` ×2：本机 `[a_memorix.image_memory].enabled=false`。
   - `test_message_route_identity`、`test_runner_startup_diagnostics` ×2：origin/dev 原版同样失败（`git worktree` 跑 origin/dev 对照验证）。
-- live planner prompt 已跟进（`data/custom_prompts/zh-CN/maisaka_chat.prompt`，备份 `.bak.20261027-015845-sync20261027`）：补 `{personality}`/`{bot_alias_notice}`/`{bot_nickname_notice}`、补 `- stop()`、`reply_reference` 收紧为「客观事实/引用要点 + 一句方向」，方向只写「做什么」不写「怎么说」，禁具体台词、完整句子、语气词、口癖、示例回复，并加自检「有没有一句能直接粘进群里的」，并把原来「不要指导回复」的绝对化措辞改成「不替它写台词，最多一句方向」——否则 `enable_planner_reasoning_to_replyer=true` 时 replyer 拿不到任何方向。原本因此红的 `test_behavior_style_prompt` / `test_stop_tool` 现已通过。
+- live planner prompt 已跟进（`data/custom_prompts/zh-CN/maisaka_chat.prompt`，备份 `.bak.20261027-015845-sync20261027`）：补 `{personality}`/`{bot_alias_notice}`/`{bot_nickname_notice}`、补 `- stop()`、`reply_reference` 收紧为**只写客观事实与引用要点**（必填非空以过工具校验），**禁止任何回复方向/倾向/台词**——因为实际是 §30 隔离模式，`reply_reference` 进 replyer 前就被剥掉，写方向纯属浪费；加自检「有没有一句能直接粘进群里的」，并把原来「不要指导回复」的绝对化措辞改成「不替它写台词，最多一句方向」——否则 `enable_planner_reasoning_to_replyer=true` 时 replyer 拿不到任何方向。原本因此红的 `test_behavior_style_prompt` / `test_stop_tool` 现已通过。
 - 测试夹具跟进（mock 落后于新签名，非行为改动）：`test_reasoning_engine`/`test_stop_tool` 补 `anchor_message`/`state`/`reasoning`/`_max_internal_rounds`/`expand_message_id_aliases`；`test_reply_tool_fact_only_isolation`/`test_replyer_reference_info_assembly` 补 `debug` 与 `SessionBackedMessage(message_id, original_message)`；`test_runner_recovery` 补 `stdout=None`；`test_wait_turn_lifecycle` stub 补 `_last_processed_index`/`message_cache`（`planner_message_steering=true` 时新代码路径会读）。
 - 备份分支 `backup/pre-sync-20261027-013345`。合并后用户自行重启（screen `mai`）。
