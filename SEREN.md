@@ -413,9 +413,9 @@ grep "工具意图重试" logs/app_*.log.jsonl | tail -20
   - 插件：SDK 新增 `files.list/read_text/download/upload/send`、`web.search`/`web.fetch`；独立文件服务（默认关闭）；插件市场评论与网页安装；插件重载与停用区分（`on_unload(for_reload=...)`）。
   - 记忆：人物写回按用户 ID 去重、摘要窗口串行锁、引用原文与昵称映射、身份登记校验。
 - Dashboard：上游 pin `maibot-dashboard==1.9.10.dev20261026555` 未发布 → `pyproject.toml` 改 `==1.9.9` + `uv lock`，venv 用官方 wheel 重装 1.9.9（源码 `dashboard/` 是 1.9.10，未本地 build；若后续上游发布 1.9.10 再对齐）。
-- 测试：`pytests/maisaka` + `pytests/plugin_runtime` → **572 passed / 7 failed**，7 项均非本次合并缺陷：
-  - `test_behavior_style_prompt[zh-CN-maisaka_chat]`、`test_stop_tool[maisaka_chat-zh-CN]`：live `data/custom_prompts/zh-CN/maisaka_chat.prompt` 是用户自维护版，缺 `{personality}` 与 `- stop()` 行。
+- 测试：`pytests/maisaka` + `pytests/plugin_runtime` → **574 passed / 5 failed**，5 项均非本次合并缺陷：
   - `test_image_memory_injector` ×2：本机 `[a_memorix.image_memory].enabled=false`。
   - `test_message_route_identity`、`test_runner_startup_diagnostics` ×2：origin/dev 原版同样失败（`git worktree` 跑 origin/dev 对照验证）。
+- live planner prompt 已跟进（`data/custom_prompts/zh-CN/maisaka_chat.prompt`，备份 `.bak.20261027-015845-sync20261027`）：补 `{personality}`/`{bot_alias_notice}`/`{bot_nickname_notice}`、补 `- stop()`、`reply_reference` 改为「上下文关键信息 + 一句方向（禁写具体台词）」，并把原来「不要指导回复」的绝对化措辞改成「不替它写台词，最多一句方向」——否则 `enable_planner_reasoning_to_replyer=true` 时 replyer 拿不到任何方向。原本因此红的 `test_behavior_style_prompt` / `test_stop_tool` 现已通过。
 - 测试夹具跟进（mock 落后于新签名，非行为改动）：`test_reasoning_engine`/`test_stop_tool` 补 `anchor_message`/`state`/`reasoning`/`_max_internal_rounds`/`expand_message_id_aliases`；`test_reply_tool_fact_only_isolation`/`test_replyer_reference_info_assembly` 补 `debug` 与 `SessionBackedMessage(message_id, original_message)`；`test_runner_recovery` 补 `stdout=None`；`test_wait_turn_lifecycle` stub 补 `_last_processed_index`/`message_cache`（`planner_message_steering=true` 时新代码路径会读）。
 - 备份分支 `backup/pre-sync-20261027-013345`。合并后用户自行重启（screen `mai`）。
