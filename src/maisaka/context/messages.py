@@ -523,6 +523,7 @@ class ReferenceMessageType(str, Enum):
     JARGON = "jargon"
     MEMORY = "memory"
     TOOL_HINT = "tool_hint"
+    PLANNER_TOOL_HINT = "planner_tool_hint"  # seren §21：Planner 工具意图重试提示专用
 
 
 class LLMContextMessage(ABC):

@@ -68,6 +68,7 @@ from src.maisaka.context.messages import (
     ComplexSessionMessage,
     LLMContextMessage,
     ReferenceMessage,
+    ReferenceMessageType,
     SessionBackedMessage,
     ToolResultMediaMessage,
     ToolResultMessage,
@@ -77,6 +78,7 @@ from src.maisaka.context.post_processor import process_chat_history_after_cycle
 from src.maisaka.context.history import (
     build_prefixed_message_sequence,
     build_session_message_visible_text,
+    drop_unanswered_tool_calls,
 )
 from src.maisaka.jargon_context_matcher import (
     build_jargon_reference_message,
@@ -1800,43 +1802,28 @@ class MaisakaReasoningEngine:
 
 
     def _trim_unexecuted_tool_calls_from_history(self, unexecuted_tool_calls: list[ToolCall]) -> None:
-        """从最近的 AssistantMessage 中移除未执行的工具调用，保持 history 一致性。
+        """把没有工具结果的 tool_call 从历史里剔除，保持 tool_call/result 成对。
 
-        当 pause_execution 中断工具批量执行时，部分 tool_call 已写入 AssistantMessage
-        但没有对应的 ToolResultMessage。LLM 看到悬空 tool_call 会报错或行为异常，
-        所以需要从 AssistantMessage.tool_calls 中移除这些未执行的调用。
+        历史已是 item 粒度（`ModelOutputContextMessage`），`tool_calls` 是只读属性，
+        不能像旧版消息类那样原地裁剪；因此复用上游的
+        `drop_unanswered_tool_calls`，按 item/turn 粒度整体丢弃未应答的调用。
 
         Args:
-            unexecuted_tool_calls: 未执行的工具调用列表。
+            unexecuted_tool_calls: 本次未执行的工具调用列表（仅用于日志）。
         """
+
         if not unexecuted_tool_calls:
             return
 
-        unexecuted_call_ids = {
-            str(tc.call_id).strip()
-            for tc in unexecuted_tool_calls
-            if str(tc.call_id).strip()
-        }
-        if not unexecuted_call_ids:
+        filtered_history, removed_count = drop_unanswered_tool_calls(self._runtime._chat_history)
+        if removed_count <= 0:
             return
-
-        # 从 history 末尾往前找最近的 AssistantMessage
-        for message in reversed(self._runtime._chat_history):
-            if not isinstance(message, AssistantMessage):
-                continue
-            if not message.tool_calls:
-                return
-            original_count = len(message.tool_calls)
-            message.tool_calls = [
-                tc for tc in message.tool_calls
-                if str(tc.call_id).strip() not in unexecuted_call_ids
-            ]
-            trimmed_count = original_count - len(message.tool_calls)
-            if trimmed_count > 0:
-                logger.info(
-                    f"{self._runtime.log_prefix} 已从 AssistantMessage 中移除 {trimmed_count} 个未执行的工具调用"
-                )
-            return
+        self._runtime._chat_history = filtered_history
+        skipped = ", ".join(str(tc.call_id) for tc in unexecuted_tool_calls)
+        logger.info(
+            f"{self._runtime.log_prefix} 已移除 {removed_count} 条未应答的工具调用消息"
+            f"（未执行: {skipped}）"
+        )
 
     def _append_tool_post_history_messages(self, messages: list[Any]) -> None:
         """Append tool-provided normal user messages after tool results."""
