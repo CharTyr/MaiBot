@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from typing import Dict, List, Sequence, Tuple
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ValidationError, ConfigDict, field_validator
 import asyncio
 import json
 
@@ -213,6 +213,90 @@ def _build_compaction_request(
     return request
 
 
+
+def _strip_code_fence(raw: str) -> str:
+    """去掉模型可能包上的 ```json 围栏与首尾空白。"""
+
+    text = (raw or "").strip()
+    if text.startswith("```"):
+        first_newline = text.find("\n")
+        if first_newline != -1:
+            text = text[first_newline + 1 :]
+        if text.rstrip().endswith("```"):
+            text = text.rstrip()[:-3]
+    return text.strip()
+
+
+def _escape_stray_quotes(text: str) -> str:
+    """修复字符串内部未转义的英文双引号。
+
+    仅在严格解析失败后兜底：扫描到字符串内的 `"` 时看它后面第一个非空白字符，
+    若不是合法的字符串收尾（`,` `:` `]` `}` 或结尾），就把它转义掉。
+    中文群聊里引号引用昵称（如 群名片"有爱家庭"）是主要来源。
+    """
+
+    out: list[str] = []
+    in_string = False
+    escaped = False
+    length = len(text)
+    for index, char in enumerate(text):
+        if not in_string:
+            out.append(char)
+            if char == '"':
+                in_string = True
+            continue
+        if escaped:
+            out.append(char)
+            escaped = False
+            continue
+        if char == "\\":
+            out.append(char)
+            escaped = True
+            continue
+        if char != '"':
+            out.append(char)
+            continue
+        lookahead = index + 1
+        while lookahead < length and text[lookahead] in " \t\r\n":
+            lookahead += 1
+        next_char = text[lookahead] if lookahead < length else ""
+        if next_char in ",:]}" or next_char == "":
+            out.append(char)
+            in_string = False
+        else:
+            out.append('\\"')
+    return "".join(out)
+
+
+def _parse_conversation_state(raw: str) -> ConversationState:
+    """解析压缩模型返回的对话状态 JSON，对漏转义的引号做保守修复。"""
+
+    text = _strip_code_fence(raw)
+    if not text:
+        raise ValueError("上下文压缩响应为空")
+    try:
+        return ConversationState.model_validate_json(text)
+    except ValidationError as strict_error:
+        pass
+
+    start = text.find("{")
+    end = text.rfind("}")
+    if start == -1 or end <= start:
+        raise strict_error from None
+
+    candidate = text[start : end + 1]
+    try:
+        return ConversationState.model_validate_json(candidate)
+    except ValidationError:
+        repaired = _escape_stray_quotes(candidate)
+        try:
+            state = ConversationState.model_validate_json(repaired)
+        except ValidationError:
+            raise strict_error from None
+        logger.warning("上下文压缩响应含未转义双引号，已修复后解析")
+        return state
+
+
 async def build_context_summary(
     removed_messages: Sequence[LLMContextMessage],
     *,
@@ -244,7 +328,7 @@ async def build_context_summary(
         logger.exception("上下文压缩请求记录保存失败")
     if result.tool_calls or result.native_tool_calls:
         raise ValueError("压缩响应包含被禁止的工具调用，拒绝提交摘要")
-    rendered = ConversationState.model_validate_json(result.response).render()
+    rendered = _parse_conversation_state(result.response).render()
     if not rendered or len(rendered) > max_summary_chars:
         raise ValueError(f"状态摘要为空或超过字符预算: {len(rendered)}/{max_summary_chars}")
     logger.info(

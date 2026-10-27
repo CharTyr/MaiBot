@@ -366,6 +366,22 @@ grep "工具意图重试" logs/app_*.log.jsonl | tail -20
 **观察点**：回复是否变成复述 planner；检索类问题是否更准；是否出现重复或啰嗦。
 
 
+### §36 上下文压缩 JSON 容错解析（2026-10-27）
+
+**文件**：`src/maisaka/context/compaction.py`
+
+**背景**：上游 1.3.16 新增上下文压缩（`build_context_summary`，复用 planner 模型 + `context_compaction` 提示词，要求模型只输出 JSON）。实测本机 planner 模型（deepseek-v4.1-flash）在 JSON 字符串里**直接写未转义的英文双引号**——中文群聊引用群名片/昵称时高频发生（实例：`群名片'发挥"有爱家庭"作用'`）。严格 `model_validate_json` 在第一个内层引号处报 `Invalid JSON`，压缩整体失败并回退到硬裁切旧原文。合并当天 41 次失败 / 5 次成功。
+
+**修复**：`_parse_conversation_state()` 三段式——
+1. 严格 `model_validate_json`（行为不变）；
+2. 失败则剥 ```json 围栏、只取最外层 `{...}` 再试；
+3. 仍失败则 `_escape_stray_quotes()` 逐字符扫描：字符串内的 `"` 若后面第一个非空白字符不是 `,:]}`（即不是合法收尾）就转义掉。
+不重试、不追加提示词、不额外消耗 token（单次压缩请求约 2 万 prompt token，重试代价过高）。修复成功时记 warning 日志「已修复后解析」。
+
+**验证**：用落盘的真实失败响应（1012 字符）跑通，解析出 3 topics / 5 background / 3 progress / 2 pending / 1 agreements，render 979 字符；合法 JSON 与围栏 JSON 回归均不受影响。
+
+**冲突原则**：若上游自己加了容错解析（或改用结构化输出/json schema 强约束），本补丁退役。不要改成"失败后重试一次"——token 成本翻倍。
+
 ### 历史退役清单
 
 - §3 配置快照文件传输（2026-05-21 退役，上游移除了传递机制）
@@ -374,6 +390,7 @@ grep "工具意图重试" logs/app_*.log.jsonl | tail -20
 - §9/§10 Bot 自身消息标记（2026-06-21 退役，全跟上游 `is_self_message`）
 - §14 上游功能摘要（历史信息，已过时）
 - §22/§23 sync 记录（已汇总到上表）
+- §19 Tool Call 链路完整性修正（2026-10-27 退役：`reconcile_incomplete_tool_call_chains` 无调用方，且引用了上游已改名的 `AssistantMessage`；上游 `normalize_tool_call_result_pairs` 已覆盖，函数与测试一并删除）
 - §26 Mai-History-Search SDK 工厂修正（一次性修复，已落地）
 - §29 sync 记录（已汇总到上表，其中 `{identity}` 补回做法已过时）
 
@@ -422,3 +439,4 @@ grep "工具意图重试" logs/app_*.log.jsonl | tail -20
 - live planner prompt 已跟进（`data/custom_prompts/zh-CN/maisaka_chat.prompt`，备份 `.bak.20261027-015845-sync20261027`）：补 `{personality}`/`{bot_alias_notice}`/`{bot_nickname_notice}`、补 `- stop()`、`reply_reference` 收紧为**只写客观事实与引用要点**（必填非空以过工具校验），**禁止任何回复方向/倾向/台词**——因为实际是 §30 隔离模式，`reply_reference` 进 replyer 前就被剥掉，写方向纯属浪费；加自检「有没有一句能直接粘进群里的」，并把原来「不要指导回复」的绝对化措辞改成「不替它写台词，最多一句方向」——否则 `enable_planner_reasoning_to_replyer=true` 时 replyer 拿不到任何方向。原本因此红的 `test_behavior_style_prompt` / `test_stop_tool` 现已通过。
 - 测试夹具跟进（mock 落后于新签名，非行为改动）：`test_reasoning_engine`/`test_stop_tool` 补 `anchor_message`/`state`/`reasoning`/`_max_internal_rounds`/`expand_message_id_aliases`；`test_reply_tool_fact_only_isolation`/`test_replyer_reference_info_assembly` 补 `debug` 与 `SessionBackedMessage(message_id, original_message)`；`test_runner_recovery` 补 `stdout=None`；`test_wait_turn_lifecycle` stub 补 `_last_processed_index`/`message_cache`（`planner_message_steering=true` 时新代码路径会读）。
 - 备份分支 `backup/pre-sync-20261027-013345`。合并后用户自行重启（screen `mai`）。
+- **合并后热修（2026-10-27 09:2x）**：① §21 `ReferenceMessageType` 未 import + 上游删掉 `PLANNER_TOOL_HINT` 枚举成员 → 补回独立成员并 import（否则任何工具调用轮都 `NameError` 崩循环）；② `_trim_unexecuted_tool_calls_from_history` 引用已改名的 `AssistantMessage` 且试图改只读属性 → 改为复用上游 `drop_unanswered_tool_calls`；③ 删除 §19 死代码；④ 新增 §36 压缩 JSON 容错解析。`uvx ruff check --select F821 src/` 已归零。
