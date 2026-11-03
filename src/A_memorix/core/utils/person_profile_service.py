@@ -177,6 +177,21 @@ class PersonProfileService:
         except (TypeError, ValueError):
             return 1200
 
+    def _profile_classification_temperature(self) -> Optional[float]:
+        """读取人物画像证据分类温度。
+
+        默认 None 表示不强制指定——此时回落到模型/任务池自带温度，
+        避免对锁定默认温度的模型（如 gpt-6-luna 只接受 1）传入非法值。
+        需要固定温度时在 bot_config 里设 person_profile.evidence_classification_temperature。
+        """
+        raw_value = self._cfg("person_profile.evidence_classification_temperature", None)
+        if raw_value is None:
+            return None
+        try:
+            return max(0.0, min(2.0, float(raw_value)))
+        except (TypeError, ValueError):
+            return None
+
     def _build_retriever(self) -> Optional[DualPathRetriever]:
         """按需构建检索器（无依赖时返回 None）。"""
         if not all(
@@ -946,7 +961,7 @@ class PersonProfileService:
                 model,
                 PROFILE_CLASSIFICATION_REQUEST_TYPE,
                 prompt,
-                temperature=0.1,
+                temperature=self._profile_classification_temperature(),
                 max_tokens=self._profile_classification_max_tokens(),
             )
         except Exception as exc:

@@ -440,3 +440,11 @@ grep "工具意图重试" logs/app_*.log.jsonl | tail -20
 - 测试夹具跟进（mock 落后于新签名，非行为改动）：`test_reasoning_engine`/`test_stop_tool` 补 `anchor_message`/`state`/`reasoning`/`_max_internal_rounds`/`expand_message_id_aliases`；`test_reply_tool_fact_only_isolation`/`test_replyer_reference_info_assembly` 补 `debug` 与 `SessionBackedMessage(message_id, original_message)`；`test_runner_recovery` 补 `stdout=None`；`test_wait_turn_lifecycle` stub 补 `_last_processed_index`/`message_cache`（`planner_message_steering=true` 时新代码路径会读）。
 - 备份分支 `backup/pre-sync-20261027-013345`。合并后用户自行重启（screen `mai`）。
 - **合并后热修（2026-10-27 09:2x）**：① §21 `ReferenceMessageType` 未 import + 上游删掉 `PLANNER_TOOL_HINT` 枚举成员 → 补回独立成员并 import（否则任何工具调用轮都 `NameError` 崩循环）；② `_trim_unexecuted_tool_calls_from_history` 引用已改名的 `AssistantMessage` 且试图改只读属性 → 改为复用上游 `drop_unanswered_tool_calls`；③ 删除 §19 死代码；④ 新增 §36 压缩 JSON 容错解析。`uvx ruff check --select F821 src/` 已归零。
+
+## 37. A_Memorix 人物画像证据分类温度硬编码 → 可配置回落
+
+- **问题**： 证据分类调用写死 ；当  池抽到锁定温度的模型（如  仅接受 1）时上游 400 ，间歇性取决于 random 命中。
+- **定制**：新增 ，读 ；**默认 None 即不显式传温**，沿温度解析链回落到  →  → 任务池温度（与 max_tokens 读取同模式）。配数值则强制该值（clamp 0–2）。
+- **文件**：（helper + 调用点一处）。
+- **授权**：用户批准（B 方案，2026-11-03）。
+- **注意**： 另有  硬编码（去重链路，未见报错，暂不扩展）。
