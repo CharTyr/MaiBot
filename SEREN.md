@@ -443,8 +443,8 @@ grep "工具意图重试" logs/app_*.log.jsonl | tail -20
 
 ## 37. A_Memorix 人物画像证据分类温度硬编码 → 可配置回落
 
-- **问题**： 证据分类调用写死 ；当  池抽到锁定温度的模型（如  仅接受 1）时上游 400 ，间歇性取决于 random 命中。
-- **定制**：新增 ，读 ；**默认 None 即不显式传温**，沿温度解析链回落到  →  → 任务池温度（与 max_tokens 读取同模式）。配数值则强制该值（clamp 0–2）。
-- **文件**：（helper + 调用点一处）。
+- **问题**：'person_profile_service.py' 证据分类调用写死 'temperature=0.1'；当 'model_task_config.memory' 池抽到锁定温度的模型（如 'gpt-6-luna' 仅接受 1）时上游 400 'Unsupported value: temperature'，间歇性取决于 random 命中。
+- **定制**：新增 '_profile_classification_temperature()'，读 'a_memorix.person_profile.evidence_classification_temperature'；**默认 None 即不显式传温**，沿温度解析链回落到 'model_info.temperature' → 'extra_params.temperature' → 任务池温度（与 max_tokens 读取同模式）。配数值则强制该值（clamp 0-2）。
+- **文件**：'src/A_memorix/core/utils/person_profile_service.py'（helper + 调用点一处）。
 - **授权**：用户批准（B 方案，2026-11-03）。
-- **注意**： 另有  硬编码（去重链路，未见报错，暂不扩展）。
+- **注意**：'fact_deduplication.py:337' 另有 'temperature=0.0' 硬编码（去重链路，未见报错，暂不扩展）。
