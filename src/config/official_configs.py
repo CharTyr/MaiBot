@@ -145,11 +145,45 @@ class BotConfig(ConfigBase):
     """别人可能用来称呼麦麦的名字，用于辅助识别提及。"""
 
 
+class PersonalityProfile(ConfigBase):
+    """可手动切换的人设快照。"""
+
+    name: str = Field(min_length=1, pattern=r"\S")
+    """人设名称。"""
+    personality: str
+    """人格和身份设定。"""
+    behavior_style: str
+    """行为风格。"""
+    reply_style: str
+    """表达风格。"""
+    group_chat_prompt: str
+    """群聊提示词。"""
+    private_chat_prompts: str
+    """私聊提示词。"""
+    multiple_reply_style: List[str] = Field(default_factory=list)
+    """备用表达风格。"""
+    multiple_probability: float = Field(default=0, ge=0, le=1)
+    """备用表达风格触发概率。"""
+
+
 class PersonalityConfig(ConfigBase):
     """人格配置类"""
 
     __ui_parent__ = "bot"
     __ui_label__ = "人格"
+
+    profiles: List[PersonalityProfile] = Field(default_factory=list, json_schema_extra={"x-widget": "custom"})
+    """备选人设库，由 WebUI 保存与切换；运行时使用下方当前人设字段。"""
+
+    selected_profile: str = Field(default="", json_schema_extra={"x-widget": "custom"})
+    """当前编辑的人设名称，空字符串表示尚未存入人设库。"""
+
+    def model_post_init(self, context: Optional[object] = None) -> None:
+        """名称作为切换标识，不能重复。"""
+        super().model_post_init(context)
+        names = [profile.name for profile in self.profiles]
+        if len(names) != len(set(names)):
+            raise ValueError("备选人设名称不能重复")
 
     personality: str = Field(
         default="是女大学生，现在正在上网聊天。一般不包容且善良，但有时候有点一反常态，表现出锐利攻击性。善于用人类的角度思考问题，聊天比较日常。",
@@ -505,10 +539,11 @@ class ChatReplyTimingConfig(ConfigBase):
     message_debounce_mode: Literal["off", "fast", "natural", "steady"] = Field(
         default="natural",
         json_schema_extra={
+            "x-chat-settings": {"scope": "group", "row": 20},
             "label": {
-                "zh_CN": "消息防抖",
-                "en_US": "Message debouncing",
-                "ja_JP": "メッセージのデバウンス",
+                "zh_CN": "群聊消息防抖",
+                "en_US": "Group message debouncing",
+                "ja_JP": "グループメッセージのデバウンス",
             },
             "x-widget": "discrete-slider",
             "x-option-labels": {"off": "关闭", "fast": "快速", "natural": "自然", "steady": "沉稳"},
@@ -520,16 +555,42 @@ class ChatReplyTimingConfig(ConfigBase):
             },
         },
     )
-    """默认自然，只需选择关闭、快速、自然或沉稳，无需另开开关。
+    """仅作用于群聊，默认自然，只需选择关闭、快速、自然或沉稳，无需另开开关。
     一批指合并后一起送入判断的消息；新批次按上一条有效消息的间隔选择初始等待：超过 30 秒或没有历史为安静，否则为活跃。同人/换人均与紧邻的上一条消息比较，重新从新消息起计算等待，可提前或延后结束。
     快速为安静 1 秒、活跃 3 秒、同人 1 秒、换人 0.5 秒：更快，但更容易漏接分段补充。自然为 2/5/2/0.5 秒：默认折中。沉稳为 4/7/4/2 秒：减少更多判断、多留补充机会，也会让没有补充的消息多等，不能保证每个群、每次都更完整。
     三档共用：裸图开启新批次时至少等 4 秒，后续消息仍按续发规则重算；批次内纯表情包不能延长等待，但可以提前结束；整批从第一条实际收到起最多 8 秒，@或提及后最多 1 秒，连续提及取最早上限。上限优先于其他等待规则。
     更换等待档位从下一条有效消息起生效，不重置批次或提及上限，不延长已到期批次；选择关闭会结束正在进行的等待，之后新消息不再等待。这里的时间仅指防抖排队，不包含模型生成和发送耗时。
     """
 
+    private_message_debounce_mode: Literal["off", "fast", "natural", "steady"] = Field(
+        default="natural",
+        json_schema_extra={
+            "x-chat-settings": {"scope": "private", "row": 20},
+            "label": {
+                "zh_CN": "私聊消息防抖",
+                "en_US": "Private message debouncing",
+                "ja_JP": "プライベートメッセージのデバウンス",
+            },
+            "x-widget": "discrete-slider",
+            "x-option-labels": {"off": "关闭", "fast": "快速", "natural": "自然", "steady": "沉稳"},
+            "x-option-descriptions": {
+                "off": "关闭私聊防抖，新消息不等待，直接进入判断。",
+                "fast": "安静 1 秒、活跃 3 秒，连续补充 1 秒。等待更少，但更容易漏接分段补充。",
+                "natural": "默认：安静 2 秒、活跃 5 秒，连续补充 2 秒。兼顾等待时间和补充消息。",
+                "steady": "安静 4 秒、活跃 7 秒，连续补充 4 秒。多留补充时间，但没有补充时也更慢。",
+            },
+        },
+    )
+    """仅作用于私聊，与群聊档位独立，默认自然。
+    超过 30 秒没有有效消息时按安静开批，否则按活跃开批；连续补充从新消息起重算等待。
+    裸图开批至少等 4 秒，批次内纯表情包不延长等待，整批最多 8 秒，@或提及后最多 1 秒，上限优先。
+    更换档位从下一条有效消息起生效，不重置批次或提及上限，不延长已到期批次；选择关闭会结束正在进行的等待。时间不包含模型生成和发送耗时。
+    """
+
     planner_message_steering: bool = Field(
         default=False,
         json_schema_extra={
+            "x-chat-settings": {"scope": "group", "row": 10},
             "label": {
                 "zh_CN": "快速反应模式",
                 "en_US": "Quick reaction mode",
@@ -538,53 +599,35 @@ class ChatReplyTimingConfig(ConfigBase):
             "x-widget": "switch",
         },
     )
-    """强制 Planner 使用流式请求；思考或输出期间收到新消息立即打断并带上新消息重新请求，wait 等待也可被新消息提前结束。"""
+    """仅群聊生效：强制 Planner 使用流式请求，思考或输出期间收到新消息立即打断并带上新消息重新请求。私聊及 wait 等待唤醒不受此开关控制。"""
 
     talk_value: float = Field(
         default=1,
         ge=0,
         le=1,
         json_schema_extra={
+            "x-chat-settings": {"scope": "group", "row": 10, "quick": True},
             "label": {
                 "zh_CN": "群聊频率",
                 "en_US": "Group talk frequency",
                 "ja_JP": "グループ発言頻度",
             },
             "x-widget": "slider",
-            "x-row": "talk-values",
             "step": 0.001,
         },
     )
     """群聊里麦麦主动说话的频率；越小越安静。"""
 
-    private_talk_value: float = Field(
-        default=1,
-        ge=0,
-        le=1,
-        deprecated=True,
-        json_schema_extra={
-            "label": {
-                "zh_CN": "私聊频率",
-                "en_US": "Private talk frequency",
-                "ja_JP": "個別チャット発言頻度",
-            },
-            "x-widget": "slider",
-            "x-row": "talk-values",
-            "step": 0.001,
-        },
-    )
-    """旧版私聊频率，仅保留配置兼容，不再生效；请使用 private_reply_paused。"""
-
     private_reply_paused: bool = Field(
         default=False,
         json_schema_extra={
+            "x-chat-settings": {"scope": "private", "row": 10, "quick": True},
             "label": {
                 "zh_CN": "暂停私聊回复",
                 "en_US": "Pause private replies",
                 "ja_JP": "個別チャットの返信を一時停止",
             },
             "x-widget": "switch",
-            "x-row": "talk-values",
         },
     )
     """开启后私聊只接收消息并维护历史，不进入思考；单个私聊可通过暂停规则覆盖此设置。"""
@@ -592,6 +635,7 @@ class ChatReplyTimingConfig(ConfigBase):
     private_reply_pause_rules: List[PrivateReplyPauseRule] = Field(
         default_factory=list,
         json_schema_extra={
+            "x-chat-settings": {"scope": "private", "row": 30},
             "label": {
                 "zh_CN": "单个私聊暂停规则",
                 "en_US": "Private reply pause overrides",
@@ -605,13 +649,13 @@ class ChatReplyTimingConfig(ConfigBase):
     mentioned_bot_reply: bool = Field(
         default=True,
         json_schema_extra={
+            "x-chat-settings": {"scope": "group", "row": 40, "quick": True},
             "label": {
                 "zh_CN": "提及必回复",
                 "en_US": "Always reply when mentioned",
                 "ja_JP": "メンション時に必ず返信",
             },
             "x-widget": "switch",
-            "x-row": "reply-switches",
         },
     )
     """开启后，只要消息提到麦麦名字就更容易回复。"""
@@ -619,13 +663,13 @@ class ChatReplyTimingConfig(ConfigBase):
     inevitable_at_reply: bool = Field(
         default=True,
         json_schema_extra={
+            "x-chat-settings": {"scope": "group", "row": 40, "quick": True},
             "label": {
                 "zh_CN": "At 必回复",
                 "en_US": "Always reply to @",
                 "ja_JP": "@ に必ず返信",
             },
             "x-widget": "switch",
-            "x-row": "reply-switches",
         },
     )
     """开启后，被 @ 时会尽量回复。"""
@@ -634,6 +678,7 @@ class ChatReplyTimingConfig(ConfigBase):
         default=15,
         ge=0,
         json_schema_extra={
+            "x-chat-settings": {"scope": "group", "row": 50},
             "label": {
                 "zh_CN": "空闲退避基准",
                 "en_US": "Idle backoff base",
@@ -652,6 +697,7 @@ class ChatReplyTimingConfig(ConfigBase):
         default=300,
         ge=0,
         json_schema_extra={
+            "x-chat-settings": {"scope": "group", "row": 50},
             "label": {
                 "zh_CN": "空闲退避上限",
                 "en_US": "Idle backoff cap",
@@ -668,6 +714,7 @@ class ChatReplyTimingConfig(ConfigBase):
         default=2,
         ge=1,
         json_schema_extra={
+            "x-chat-settings": {"scope": "group", "row": 60},
             "label": {
                 "zh_CN": "空闲退避起点",
                 "en_US": "Idle backoff start",
@@ -684,6 +731,7 @@ class ChatReplyTimingConfig(ConfigBase):
         default=6,
         ge=0,
         json_schema_extra={
+            "x-chat-settings": {"scope": "group", "row": 60},
             "label": {
                 "zh_CN": "空闲退避绕过消息数",
                 "en_US": "Idle backoff bypass messages",
@@ -699,6 +747,7 @@ class ChatReplyTimingConfig(ConfigBase):
     enable_talk_value_rules: bool = Field(
         default=False,
         json_schema_extra={
+            "x-chat-settings": {"scope": "group", "row": 70},
             "label": {
                 "zh_CN": "启用动态发言频率规则",
                 "en_US": "Enable dynamic talk frequency rules",
@@ -715,6 +764,7 @@ class ChatReplyTimingConfig(ConfigBase):
             TalkRulesItem(platform="", item_id="", rule_type="group", time="09:00-18:59", value=1.0),
         ],
         json_schema_extra={
+            "x-chat-settings": {"scope": "group", "row": 80, "dialog": "动态发言规则"},
             "label": {
                 "zh_CN": "动态发言频率规则",
                 "en_US": "Dynamic talk frequency rules",
@@ -737,6 +787,7 @@ class ChatReplyStyleConfig(ConfigBase):
     group_quote_frequency: Literal["never", "occasionally", "often"] = Field(
         default="occasionally",
         json_schema_extra={
+            "x-chat-settings": {"scope": "group", "row": 20},
             "label": {
                 "zh_CN": "群聊引用频率",
                 "en_US": "Group reply quote frequency",
@@ -751,6 +802,7 @@ class ChatReplyStyleConfig(ConfigBase):
     private_quote_frequency: Literal["never", "occasionally", "often"] = Field(
         default="occasionally",
         json_schema_extra={
+            "x-chat-settings": {"scope": "private", "row": 20},
             "label": {
                 "zh_CN": "私聊引用频率",
                 "en_US": "Private reply quote frequency",
@@ -819,9 +871,20 @@ class ChatConfig(ConfigBase):
     __ui_use_subtabs__ = True
     __ui_root_sub_label__ = "聊天设置"
 
+    creative_mode: bool = Field(
+        default=True,
+        json_schema_extra={
+            "x-chat-settings": {"scope": "common", "row": 10},
+            "label": {"zh_CN": "创意模式", "en_US": "Creative mode", "ja_JP": "クリエイティブモード"},
+            "x-widget": "switch",
+        },
+    )
+    """使用单次构建的prompt，激发模型回复表现的创造力，减少AI刻板句式。关闭可能提高缓存率。"""
+
     enable_reply_at: bool = Field(
         default=True,
         json_schema_extra={
+            "x-chat-settings": {"scope": "group", "row": 30},
             "label": {
                 "zh_CN": "允许回复时 @ 用户",
                 "en_US": "Allow mentions in replies",
@@ -833,8 +896,9 @@ class ChatConfig(ConfigBase):
     """允许麦麦在回复开头 @ 一个或多个用户，由模型根据聊天内容决定是否使用。"""
 
     max_context_size: int = Field(
-        default=30,
+        default=50,
         json_schema_extra={
+            "x-chat-settings": {"scope": "group", "row": 10, "quick": True},
             "label": {
                 "zh_CN": "群聊上下文",
                 "en_US": "Group context size",
@@ -843,14 +907,14 @@ class ChatConfig(ConfigBase):
             "x-widget": "input",
             "x-layout": "inline-right",
             "x-input-width": "6.5rem",
-            "x-row": "chat-context-controls",
         },
     )
     """群聊回复时参考的最近消息数量；越大越懂上下文，也更耗模型。"""
 
     max_private_context_size: int = Field(
-        default=60,
+        default=75,
         json_schema_extra={
+            "x-chat-settings": {"scope": "private", "row": 10, "quick": True},
             "label": {
                 "zh_CN": "私聊上下文",
                 "en_US": "Private context size",
@@ -859,47 +923,15 @@ class ChatConfig(ConfigBase):
             "x-widget": "input",
             "x-layout": "inline-right",
             "x-input-width": "6.5rem",
-            "x-row": "chat-context-controls",
         },
     )
     """私聊回复时参考的最近消息数量。"""
-
-    context_compaction_summary_max_chars: int = Field(
-        default=6000,
-        ge=1000,
-        le=8000,
-        json_schema_extra={
-            "label": {
-                "zh_CN": "状态摘要字符上限",
-                "en_US": "State summary character limit",
-                "ja_JP": "状態要約の文字数上限",
-            },
-            "x-widget": "input",
-            "advanced": True,
-        },
-    )
-    """滚动状态摘要的最大字符数；使用 utils 模型生成，摘要始终随 Planner 上下文发送。"""
 
     reply_timing: ChatReplyTimingConfig = Field(default_factory=ChatReplyTimingConfig)
     """什么时候回复、回复频率与等待退避配置。"""
 
     reply_style: ChatReplyStyleConfig = Field(default_factory=ChatReplyStyleConfig)
     """如何回复、引用回复与聊天 Prompt 配置。"""
-
-    enable_planner_reasoning_to_replyer: bool = Field(
-        default=False,
-        json_schema_extra={
-            "label": {
-                "zh_CN": "Planner推理传递给Replyer",
-                "en_US": "Pass planner reasoning to replyer",
-            },
-            "x-widget": "switch",
-            "x-icon": "brain",
-            "advanced": True,
-        },
-    )
-    """是否将planner的推理结果传递给replyer作为回复参考"""
-
 
 class AttentionDriftConfig(ConfigBase):
     """注意力漂移实验功能配置。"""
@@ -969,6 +1001,18 @@ class AttentionDriftConfig(ConfigBase):
     """控制短句、吐槽、语气词等短反应在漂移风格中的使用方式。"""
 
 
+class GroupAttentionDriftConfig(AttentionDriftConfig):
+    """群聊注意力漂移配置。"""
+
+    __ui_label__ = "群聊注意力漂移"
+
+
+class PrivateAttentionDriftConfig(AttentionDriftConfig):
+    """私聊注意力漂移配置。"""
+
+    __ui_label__ = "私聊注意力漂移"
+
+
 class CapabilitiesConfig(ConfigBase):
     """能力配置类"""
 
@@ -1027,20 +1071,7 @@ class CapabilitiesConfig(ConfigBase):
             "x-widget": "switch",
         },
     )
-    """给 Planner 提供 subagent 工具：把自包含的查询或整理任务交给子代理，子代理在独立上下文里多轮调用被授权的工具，只把结论交还给 Planner。"""
-
-    advanced_sub_agent: bool = Field(
-        default=False,
-        json_schema_extra={
-            "label": {
-                "zh_CN": "高级子代理",
-                "en_US": "Advanced sub-agents",
-                "ja_JP": "高度なサブエージェント",
-            },
-            "x-widget": "switch",
-        },
-    )
-    """子代理改为在后台运行：派发后立刻返回任务 id，麦麦可以继续聊天，子代理结束时结论作为一条新消息送回并唤醒 Planner；同时提供查看和终止后台任务的工具。需要先开启“子代理任务派发”。"""
+    """给 Planner 提供 subagent 工具：把自包含的查询或整理任务交给子代理，子代理在独立上下文里后台多轮调用被授权的工具，派发后立即返回任务 id，结束时回传结论并唤醒 Planner；支持查看状态和终止任务。"""
 
 
 class ExperimentalConfig(ConfigBase):
@@ -1063,8 +1094,39 @@ class ExperimentalConfig(ConfigBase):
     )
     """仅作用于普通聊天模式：Planner 不调用工具而输出正文时，将正文作为自然语言指导启动一次回复；篇幅、表达偏好和插件相关需求直接写入指导，引用与附件由并行回复补充器编排。关闭时使用原有 reply 工具。切换从下一轮思考生效，Focus 不受影响。"""
 
-    attention_drift: AttentionDriftConfig = Field(default_factory=AttentionDriftConfig)
-    """注意力漂移实验模式；让麦麦在群聊/私聊中表现出更活跃的联想和轻微话题漂移。"""
+    reply_cache: bool = Field(
+        default=False,
+        json_schema_extra={
+            "label": {"zh_CN": "回复缓存模式", "en_US": "Reply cache mode", "ja_JP": "返信キャッシュモード"},
+            "x-widget": "switch",
+        },
+    )
+    """复用本轮 Planner 请求前缀及实际模型，在末尾追加创意模式 Replyer 的完整 system/user 内容生成回复。
+    独立于被动式 replyer；不使用 Replyer 模型配置，强制使用创意模板。缓存命中由服务端决定，缺少 Planner 快照时明确失败。"""
+
+    group_attention_drift: GroupAttentionDriftConfig = Field(
+        default_factory=GroupAttentionDriftConfig,
+        json_schema_extra={
+            "label": {
+                "zh_CN": "群聊注意力漂移",
+                "en_US": "Group chat attention drift",
+                "ja_JP": "グループチャットの注意ドリフト",
+            },
+        },
+    )
+    """群聊注意力漂移实验模式；让麦麦在群聊中表现出更活跃的联想和轻微话题漂移。"""
+
+    private_attention_drift: PrivateAttentionDriftConfig = Field(
+        default_factory=PrivateAttentionDriftConfig,
+        json_schema_extra={
+            "label": {
+                "zh_CN": "私聊注意力漂移",
+                "en_US": "Private chat attention drift",
+                "ja_JP": "個人チャットの注意ドリフト",
+            },
+        },
+    )
+    """私聊注意力漂移实验模式；让麦麦在私聊中表现出更活跃的联想和轻微话题漂移。"""
 
     focus_mode: bool = Field(
         default=False,
@@ -1103,7 +1165,7 @@ class ExperimentalConfig(ConfigBase):
             "x-widget": "custom",
         },
     )
-    """_wrap_Focus 白名单。配置后只有命中的群聊或私聊会进入 Focus；留空表示所有符合聊天类型开关的聊天都可进入 Focus。"""
+    """_wrap_Focus 白名单。在已匹配共享组的聊天中进一步限制 Focus 范围；留空表示不额外限制，仍须匹配共享组。"""
 
     focus_groups: list["ChatStreamGroup"] = Field(
         default_factory=list,
@@ -1116,26 +1178,16 @@ class ExperimentalConfig(ConfigBase):
             "x-widget": "custom",
         },
     )
-    """_wrap_同组聊天共享 Planner 与完整上下文，不同组独立运行；未匹配的聊天各自形成独立组。"""
+    """_wrap_同组聊天共享 Planner 与完整上下文，不同组独立运行；未匹配任何共享组的聊天使用原本模式。留空时所有聊天均使用原本模式。"""
 
 
 class MessageReceiveConfig(ConfigBase):
     """消息接收配置类"""
 
-    __ui_label__ = "消息接收"
+    __ui_label__ = "消息处理"
+    __ui_section_label__ = "消息接收"
     __ui_advanced__ = True
     __ui_order__ = 70
-
-    image_parse_threshold: int = Field(
-        default=5,
-        json_schema_extra={
-            "x-widget": "input",
-            "advanced": True,
-        },
-    )
-    """
-    单条消息图片数不超过这个值时才识图，避免图片太多拖慢处理。
-    """
 
     ban_words: set[str] = Field(
         default_factory=lambda: set(),
@@ -4017,6 +4069,13 @@ class LearningItem(ConfigBase):
 ExperimentalConfig.model_rebuild()
 
 
+class LearningBlacklistUser(ConfigBase):
+    """按平台和用户 ID 精确匹配学习来源，不影响正常聊天。"""
+
+    platform: str = Field(min_length=1, pattern=r"^\S+$", json_schema_extra={"label": "平台"})
+    user_id: str = Field(min_length=1, pattern=r"^\S+$", json_schema_extra={"label": "用户 ID"})
+
+
 class ExpressionConfig(ConfigBase):
     """表达配置类"""
 
@@ -4071,7 +4130,7 @@ class ExpressionConfig(ConfigBase):
             "advanced": False,
         },
     )
-    """表达选择档位：false 为快速，加权随机抽样后直接注入，不额外调用选择 LLM；true 为精细，使用表达意图与嵌入召回，再由 LLM 筛选，需要配置嵌入模型。复古回复不使用表达选择。"""
+    """表达选择档位：false 为快速，加权随机抽样后直接注入，不额外调用选择 LLM；true 为精细，使用表达意图与嵌入召回，再由 LLM 筛选，需要配置嵌入模型。Mai Replier 专用适配不使用表达选择，创意模式保留表达选择。"""
 
     expression_vector_index_path: str = Field(
         default="data/expression_selection/expression_vector_index.json",
@@ -4151,6 +4210,12 @@ class ExpressionConfig(ConfigBase):
     )
     """_wrap_让多个群聊或私聊共享学到的表达方式。"""
 
+    learning_blacklist: List[LearningBlacklistUser] = Field(
+        default_factory=list,
+        json_schema_extra={"label": "学习黑名单", "x-widget": "custom"},
+    )
+    """不学习来源指向这些用户消息的表达；按平台和用户 ID 精确匹配，仍保留聊天上下文。"""
+
 
 class JargonConfig(ConfigBase):
     """黑话配置类"""
@@ -4193,17 +4258,28 @@ class JargonConfig(ConfigBase):
     )
     """_wrap_让多个群聊或私聊共享学到的黑话。"""
 
+    learning_blacklist: List[LearningBlacklistUser] = Field(
+        default_factory=list,
+        json_schema_extra={"label": "学习黑名单", "x-widget": "custom"},
+    )
+    """不学习原消息指向这些用户的黑话；按平台和用户 ID 精确匹配，仍保留聊天上下文。"""
+
 
 class VoiceConfig(ConfigBase):
     """语音识别配置类"""
 
-    __ui_parent__ = "message_receive"
+    __ui_parent__ = "capabilities"
     __ui_label__ = "语音"
     __ui_advanced__ = True
 
     enable_asr: bool = Field(
         default=False,
         json_schema_extra={
+            "label": {
+                "zh_CN": "启用语音识别",
+                "en_US": "Enable speech recognition",
+                "ja_JP": "音声認識を有効化",
+            },
             "x-widget": "switch",
         },
     )
@@ -4492,6 +4568,7 @@ class ResponsePostProcessConfig(ConfigBase):
     """回复后处理配置类"""
 
     __ui_label__ = "后处理"
+    __ui_parent__ = "message_receive"
     __ui_advanced__ = True
     __ui_order__ = 100
 
@@ -4934,10 +5011,12 @@ class LogConfig(ConfigBase):
         default_factory=lambda: [
             "faiss",
             "httpx",
+            "httpx2",
             "urllib3",
             "asyncio",
             "websockets",
             "httpcore",
+            "httpcore2",
             "requests",
             "sqlalchemy",
             "openai",
@@ -4996,18 +5075,19 @@ class DebugConfig(ConfigBase):
     __ui_parent__ = "log"
     __ui_label__ = "其他"
 
-    replyer_retro_prompt: bool = Field(
+    gemini_reply_compatibility: bool = Field(
         default=False,
         json_schema_extra={
             "label": {
-                "zh_CN": "复古回复提示词",
-                "en_US": "Retro reply prompt",
-                "ja_JP": "レトロ返信プロンプト",
+                "zh_CN": "兼容 Gemini 回复输出",
+                "en_US": "Gemini reply output compatibility",
+                "ja_JP": "Gemini 返信出力の互換処理",
             },
             "x-widget": "switch",
         },
     )
-    """按旧版（0.12.x）的方式组织 replyer 提示词：全部回复指令集中在一份完整模板里，用块占位符填充，群聊/私聊/简短回复各用一套模板，并整段作为一条 user 消息发送。仅检查实际分配给 replyer 的模型：名称或标识包含 mai_replier（兼容 mai-replier），或为 v2p1-contract、v2p1-raw 时自动开启且不可关闭；解除这些模型的 replyer 分配后清除自动开关，未分配的模型不影响此设置。其他模型可手动开启。"""
+    """兼容回复正文中的显式思考标签及 Gemini 非标准思考分隔符，适用于原生和转接接口。
+    无法可靠分离正文时重生成一次，仍异常则阻止发送；不依赖回复后处理开关。不保证识别无标签草稿。"""
 
     enable_console_input: bool = Field(
         default=True,
@@ -5296,7 +5376,8 @@ class MaimMessageConfig(ConfigBase):
 class WebUIConfig(ConfigBase):
     """WebUI配置类"""
 
-    __ui_label__ = "WebUI"
+    __ui_label__ = "网络"
+    __ui_section_label__ = "WebUI"
     __ui_advanced__ = True
     __ui_order__ = 110
 
@@ -5424,42 +5505,6 @@ class WebUIConfig(ConfigBase):
     )
     """限制 WebUI 访问外部 URL，降低访问内网地址的风险。"""
 
-    enable_paragraph_content: bool = Field(
-        default=False,
-        json_schema_extra={
-            "label": {
-                "zh_CN": "加载段落全文",
-                "en_US": "Load full paragraph content",
-                "ja_JP": "段落全文を読み込む",
-            },
-            "x-widget": "switch",
-        },
-    )
-    """知识图谱里是否加载段落全文；更完整但更占内存。"""
-
-
-class DatabaseConfig(ConfigBase):
-    """数据库配置类"""
-
-    __ui_parent__ = "debug"
-
-    save_binary_data: bool = Field(
-        default=False,
-        json_schema_extra={
-            "label": {
-                "zh_CN": "保存二进制原文件",
-                "en_US": "Save binary source files",
-                "ja_JP": "バイナリ原本を保存",
-            },
-            "x-widget": "switch",
-            "advanced": True,
-        },
-    )
-    """
-    是否保存语音等二进制原文件；更占空间，但方便以后重新识别。
-    """
-
-
 class MCPAuthorizationConfig(ConfigBase):
     """MCP HTTP 认证配置。"""
 
@@ -5572,16 +5617,6 @@ class MCPSamplingConfig(ConfigBase):
         },
     )
     """MCP Sampling 调用模型时使用的任务名。"""
-
-    include_context_support: bool = Field(
-        default=False,
-        json_schema_extra={
-            "label": {"zh_CN": "携带上下文（暂未支持）"},
-            "x-widget": "switch",
-            "advanced": True,
-        },
-    )
-    """是否允许 Sampling 请求带上下文。"""
 
     tool_support: bool = Field(
         default=False,

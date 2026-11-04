@@ -122,7 +122,7 @@
       "last_hour": "過去1時間", "last_15_minutes": "過去15分"
     },
     "tabs": { "trends": "データグラフ", "metrics": "指標トレンド" },
-    "sections": { "breakdowns": "分類統計", "distributions": "データ分布" },
+    "sections": { "breakdowns": "分類統計", "embeddings": "埋め込み統計", "distributions": "データ分布" },
     "breakdowns": {
       "taskGroups": "タスクグループ別",
       "models": "モデル別",
@@ -141,7 +141,7 @@
     "table": {
       "name": "名前", "requests": "呼び出し回数", "inputTokens": "入力Token", "outputTokens": "出力Token",
       "totalTokens": "総Token", "cacheHitTokens": "キャッシュヒットToken", "cacheMissTokens": "キャッシュミスToken",
-      "cacheHitRate": "キャッシュヒット率", "cost": "累計費用", "avgTime": "平均時間", "stdTime": "時間標準偏差",
+      "cacheHitRate": "キャッシュヒット率", "cost": "累計費用", "time": "所要時間",
       "callsPerReply": "返信あたりの呼び出し", "tokensPerReply": "返信あたりのToken", "tokensPerCall": "呼び出しあたりのToken",
       "chat": "連絡先/グループ", "messages": "メッセージ数"
     },
@@ -634,6 +634,11 @@
       "confirmRerunSetup": "再構成を確認",
       "confirmRerunSetupDesc": "初回設定ウィザードに戻ります。システムの基本設定を再設定できます。続けますか？",
       "devToolsDesc": "以下の機能は開発・デバッグ目的のみです。クラッシュや異常動作を引き起こす可能性があります。",
+      "resetNotificationStates": "すべての通知状態をリセット",
+      "resetNotificationStatesDesc": "ニュースの既読記録、ホームのニュースバーの非表示状態、各ページの通知の非表示記録を消去し、再び表示されるようにします。完了したガイドはそのままです。",
+      "resetNotificationStatesAction": "リセット",
+      "notificationsResetDone": "通知状態をリセットしました",
+      "notificationsResetDoneDesc": "{{count}} 件の状態を消去しました。該当ページを開き直すと反映されます。",
       "alwaysShowUpdateButton": "更新ボタンを常に表示",
       "alwaysShowUpdateButtonDesc": "更新が検出されていなくても、右上に本体の更新ボタンを常に表示します。すぐに反映されます。",
       "alwaysShowUpdateNotice": "更新ログを常に表示",
@@ -1630,7 +1635,9 @@
       "openLink": "原文リンクを開く",
       "openPlugin": "プラグインを見る",
       "pinned": "ピン留め",
-      "empty": "ニュースはまだありません"
+      "empty": "ニュースはまだありません",
+      "dismiss": "ニュースバーを閉じる",
+      "next": "次のニュース"
     },
     "storage": {
       "title": "ストレージ使用量",

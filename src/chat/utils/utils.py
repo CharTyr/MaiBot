@@ -33,6 +33,8 @@ class ProcessedResponseSegment:
     quote_previous: bool = False
     # 原始文本中紧跟本段的分隔符；多条消息被压缩合并为一条时，用它恢复句间的停顿
     separator: str = ""
+    # 纠正内容始终独占一条消息，不依赖是否启用引用。
+    is_correction: bool = False
 
 
 def is_english_letter(char: str) -> bool:
@@ -94,7 +96,7 @@ def get_configured_bot_accounts() -> dict[str, str]:
     platform_accounts = parse_platform_accounts(platforms_list)
 
     for platform_name, account in platform_accounts.items():
-        if platform_name in {"qq", "webui"}:
+        if platform_name in {"qq", "webui", "internal"}:
             continue
         bot_accounts[platform_name] = account
 
@@ -142,118 +144,11 @@ def _has_at_component_targeting_bot(message: SessionMessage, platform: str) -> b
     return False
 
 
-def is_mentioned_bot_in_message(message: SessionMessage) -> tuple[bool, bool, float]:
-    """检查消息是否提到了机器人（统一多平台实现）"""
-    text = message.processed_plain_text or ""
-    platform = str(message.platform or "").strip().lower()
+def is_mentioned_bot_in_message(message: SessionMessage, *, is_group_chat: bool = True) -> Tuple[bool, bool, float]:
+    """兼容统一多平台入口，识别行为由对应聊天场景负责。"""
+    from src.maisaka.scenes.factory import get_scene
 
-    current_accounts = get_bot_accounts(platform)
-
-    nickname = global_config.bot.nickname
-    alias_names = global_config.bot.alias_names
-    keywords = [nickname] + alias_names
-
-    reply_probability = 0.0
-    is_at = False
-    is_mentioned = False
-
-    # 1) 直接的 additional_config 标记
-    add_cfg = getattr(message.message_info, "additional_config", None) or {}
-    if isinstance(add_cfg, dict):
-        if add_cfg.get("at_bot") or add_cfg.get("is_mentioned"):
-            is_mentioned = True
-            if add_cfg.get("at_bot"):
-                is_at = True
-            # 当提供数值型 is_mentioned 时，当作概率提升；布尔提及标记只负责标记命中。
-            raw_mention_boost = add_cfg.get("is_mentioned")
-            if raw_mention_boost not in (None, "") and not isinstance(raw_mention_boost, bool):
-                reply_probability = float(raw_mention_boost)
-
-    # 2) 已经在上游设置过的 message.is_at / message.is_mentioned
-    if getattr(message, "is_at", False):
-        is_at = True
-        is_mentioned = True
-    if getattr(message, "is_mentioned", False):
-        is_mentioned = True
-
-    # 3) 扫描分段：是否包含 mention_bot（适配器插入）
-    def _has_mention_bot(seg) -> bool:
-        try:
-            if seg is None:
-                return False
-            if getattr(seg, "type", None) == "mention_bot":
-                return True
-            if getattr(seg, "type", None) == "seglist":
-                for s in getattr(seg, "data", []) or []:
-                    if _has_mention_bot(s):
-                        return True
-            return False
-        except Exception:
-            return False
-
-    if _has_mention_bot(getattr(message, "message_segment", None)):
-        is_at = True
-        is_mentioned = True
-
-    # 4) 结构化 @ 组件检测。处理后的文本可能只剩群名片，不能依赖文本里的显示名判断。
-    if not is_at and _has_at_component_targeting_bot(message, platform):
-        is_at = True
-        is_mentioned = True
-
-    # 5) 统一的 @ 检测逻辑
-    if current_accounts and not is_at and not is_mentioned:
-        for current_account in current_accounts:
-            pattern = (
-                rf"@<(.+?):{re.escape(current_account)}>"
-                if platform == "qq"
-                else rf"@{re.escape(current_account)}(\b|$)"
-            )
-            if re.search(pattern, text, flags=re.IGNORECASE):
-                is_at = True
-                is_mentioned = True
-                break
-
-    # 6) 统一的回复检测逻辑
-    if not is_mentioned:
-        # 通用回复格式：包含 "(你)" 或 "（你）"
-        if re.search(r"\[回复 .*?\(你\)：", text) or re.search(r"\[回复 .*?（你）：", text):
-            is_mentioned = True
-        # ID 形式的回复检测
-        elif current_accounts:
-            for current_account in current_accounts:
-                if re.search(rf"\[回复 (.+?)\({re.escape(current_account)}\)：(.+?)\]，说：", text):
-                    is_mentioned = True
-                    break
-                if re.search(
-                    rf"\[回复<(.+?)(?=:{re.escape(current_account)}>)\:{re.escape(current_account)}>：(.+?)\]，说：",
-                    text,
-                ):
-                    is_mentioned = True
-                    break
-
-    # 7) 名称/别名 提及（去除 @/回复标记后再匹配）
-    if not is_mentioned and keywords:
-        msg_content = text
-        # 去除各种 @ 与 回复标记，避免误判
-        msg_content = re.sub(r"@(.+?)（(\d+)）", "", msg_content)
-        msg_content = re.sub(r"@<(.+?)(?=:(\d+))\:(\d+)>", "", msg_content)
-        msg_content = re.sub(r"\[回复 (.+?)\(((\d+)|未知id|你)\)：(.+?)\]，说：", "", msg_content)
-        msg_content = re.sub(r"\[回复<(.+?)(?=:(\d+))\:(\d+)>：(.+?)\]，说：", "", msg_content)
-        for kw in keywords:
-            if kw and kw in msg_content:
-                is_mentioned = True
-                break
-
-    # 8) 概率设置
-    reply_timing_config = global_config.chat.reply_timing
-    if is_at and reply_timing_config.inevitable_at_reply:
-        reply_probability = 1.0
-        logger.debug("被@，回复概率设置为100%")
-    elif is_mentioned and reply_timing_config.mentioned_bot_reply:
-        reply_probability = max(reply_probability, 1.0)
-        logger.debug("被提及，回复概率设置为100%")
-
-    return is_mentioned, is_at, reply_probability
+    return get_scene(is_group_chat).detect_mentions(message)
 
 
 async def get_embedding(text: str, request_type: str = "embedding") -> Optional[List[float]]:
@@ -274,7 +169,6 @@ async def get_embedding(text: str, request_type: str = "embedding") -> Optional[
         logger.error(f"获取embedding失败: {str(e)}")
         embedding = None
     return embedding
-
 
 def _split_into_sentence_segments(text: str) -> list[tuple[str, str]]:
     """将文本分割成 (句子, 尾随分隔符) 元组，并根据概率合并
@@ -465,10 +359,10 @@ def split_into_sentences_w_remove_punctuation(text: str) -> list[str]:
 
 
 def _merge_processed_segments_to_max_count(
-    segments: list[ProcessedResponseSegment],
+    segments: List[ProcessedResponseSegment],
     max_count: int,
-) -> list[ProcessedResponseSegment]:
-    """压缩回复段数量，并优先让需要引用的纠正内容保持在消息开头。"""
+) -> List[ProcessedResponseSegment]:
+    """压缩回复段数量；纠正内容独占消息所需的边界优先于条数上限。"""
 
     if len(segments) <= max_count:
         return segments
@@ -476,11 +370,16 @@ def _merge_processed_segments_to_max_count(
         return []
 
     segment_count = len(segments)
-    required_starts = [index for index, segment in enumerate(segments) if index > 0 and segment.quote_previous]
-    group_starts = {0, *required_starts[: max_count - 1]}
+    group_starts = {0}
+    for index, segment in enumerate(segments):
+        if segment.is_correction or segment.quote_previous:
+            # 同时保留纠正段前后的边界，避免它吞入后续正文；上限不足时也不能舍弃。
+            group_starts.add(index)
+            if index + 1 < segment_count:
+                group_starts.add(index + 1)
 
     # 在保留纠正消息边界后，沿用原来的均匀分组策略填充其余可用分组。
-    evenly_spaced_starts: list[int] = []
+    evenly_spaced_starts: List[int] = []
     start_index = 0
     for group_index in range(max_count):
         remaining_segments = segment_count - start_index
@@ -495,12 +394,12 @@ def _merge_processed_segments_to_max_count(
         group_starts.add(candidate_start)
 
     sorted_starts = sorted(group_starts)
-    merged_segments: list[ProcessedResponseSegment] = []
+    merged_segments: List[ProcessedResponseSegment] = []
     for group_index, group_start in enumerate(sorted_starts):
         group_end = sorted_starts[group_index + 1] if group_index + 1 < len(sorted_starts) else segment_count
         group = segments[group_start:group_end]
         # 组内多段被压缩为一条消息时，补回各段尾随的分隔符，避免多句硬拼接成无标点的一整坨
-        merged_text_parts: list[str] = []
+        merged_text_parts: List[str] = []
         for position, segment in enumerate(group):
             merged_text_parts.append(segment.text)
             if position < len(group) - 1:
@@ -510,6 +409,7 @@ def _merge_processed_segments_to_max_count(
                 text="".join(merged_text_parts),
                 quote_previous=group[0].quote_previous,
                 separator=group[-1].separator,
+                is_correction=group[0].is_correction,
             )
         )
 
@@ -555,7 +455,9 @@ def _apply_response_post_processing(
                         and random.random() < global_config.chinese_typo.correction_quote_probability
                     )
                     segments.append(ProcessedResponseSegment(typoed_text, separator=sentence_separator))
-                    segments.append(ProcessedResponseSegment(typo_corrections, quote_previous=quote_previous))
+                    segments.append(
+                        ProcessedResponseSegment(typo_corrections, quote_previous=quote_previous, is_correction=True)
+                    )
                 else:
                     segments.append(ProcessedResponseSegment(sentence, separator=sentence_separator))
             else:
@@ -635,6 +537,7 @@ def process_llm_response_segments(
                 text=recovered_text,
                 quote_previous=segment.quote_previous,
                 separator=segment.separator,
+                is_correction=segment.is_correction,
             )
             for segment, recovered_text in zip(segments, recovered_sentences, strict=True)
         ]

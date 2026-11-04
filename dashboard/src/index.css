@@ -2,6 +2,20 @@
 @source './**/*.{js,ts,jsx,tsx}';
 @custom-variant dark (&:where(.dark, .dark *));
 
+/* 全主题统一关闭焦点框；重要声明放入独立层，覆盖主题中的重要样式。
+   只清除轮廓和 Tailwind 光圈，保留控件原有的立体阴影与选中状态。 */
+@layer dashboard-focus {
+  :focus,
+  :focus-visible,
+  :focus::before,
+  :focus::after {
+    outline: none !important;
+    --tw-ring-shadow: 0 0 #0000 !important;
+    --tw-ring-offset-shadow: 0 0 #0000 !important;
+    --tw-inset-ring-shadow: 0 0 #0000 !important;
+  }
+}
+
 @theme inline {
   --color-border: hsl(var(--border));
   --color-input: hsl(var(--input));
@@ -1025,7 +1039,7 @@
 }
 
 :root[data-dashboard-style='future-retro'] [data-dashboard-main='true'] [data-plugin-config-title] {
-  font-size: clamp(1.8rem, 2.1vw, 2.25rem) !important;
+  font-size: clamp(1.5rem, 1.8vw, 1.875rem) !important;
   line-height: 1.08 !important;
 }
 
@@ -1368,7 +1382,8 @@
 
 :root[data-dashboard-style='future-retro'] [data-dashboard-input='true'],
 :root[data-dashboard-style='future-retro'] textarea:not([data-textarea-variant="composer"]),
-:root[data-dashboard-style='future-retro'] [data-dashboard-select-trigger='true'] {
+:root[data-dashboard-style='future-retro'] [data-dashboard-select-trigger='true'],
+:root[data-dashboard-style='future-retro'] [data-dashboard-switch-field='true'] {
   border: var(--retro-stroke) solid var(--retro-line) !important;
   border-radius: 2px !important;
   background: var(--retro-recessed) !important;

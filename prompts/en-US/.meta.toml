@@ -182,3 +182,73 @@ description = "Asks the model to remove unsupported content and rewrite the fina
 display_name = "WebUI AI Search Evidence Message"
 advanced = true
 description = "Wraps read-only tool results from AI search as evidence messages usable in requests without tools."
+
+[a_memorix_fact_deduplication]
+display_name = "Long-term memory fact deduplication"
+advanced = true
+description = "Compare new facts with existing memories while preserving distinct events, state changes, and conflicting information."
+
+[agent_acp]
+display_name = "External agent policy"
+advanced = true
+description = "External agent policy。"
+
+[agent_acp_computer]
+display_name = "External agent computer usage"
+advanced = true
+description = "External agent computer usage。"
+
+[agent_acp_environment]
+display_name = "External agent environment"
+advanced = true
+description = "External agent environment。"
+
+[agent_acp_failure]
+display_name = "External agent failure report"
+advanced = true
+description = "External agent failure report。"
+
+[agent_planner]
+display_name = "External planner policy"
+advanced = true
+description = "External planner policy。"
+
+[agent_planner_resume]
+display_name = "External planner recovery"
+advanced = true
+description = "External planner recovery。"
+
+[agent_planner_continue]
+display_name = "External planner continuation"
+advanced = true
+description = "External planner continuation。"
+
+[planner_reply_capabilities]
+display_name = "Planner reply capabilities"
+advanced = true
+description = "Available plugin reply capabilities for the current chat."
+
+[reply_cache]
+display_name = "Cached reply task"
+advanced = true
+description = "Switches to creative Replyer generation at the end of the Planner context."
+
+[desktop_pet_proactive_wake]
+display_name = "Desktop pet periodic reflection"
+advanced = false
+description = "Internal prompt for periodic reflection, autonomous exploration, and optional conversation."
+
+[desktop_pet_screen_read]
+display_name = "Desktop pet screen reading"
+advanced = false
+description = "Understand a local primary-screen capture, once or continuously."
+
+[desktop_pet_todo_context]
+display_name = "Resident owner todos"
+advanced = false
+description = "Refresh todos every turn and guide condition-based triggering."
+
+[desktop_pet_exploration]
+display_name = "Desktop pet exploration"
+advanced = false
+description = "Explore tool combinations for a human-defined goal and save evidence-backed candidate workflows."

@@ -123,7 +123,7 @@ function PrimitiveArrayEditor({
       onFocus={() => {
         isFocusedRef.current = true
       }}
-      rows={Math.max(4, draftRows, arrayValue.length || 4)}
+      rows={Math.max(4, draftRows, arrayValue.length)}
     />
   )
 }
@@ -399,6 +399,7 @@ export const DynamicField: React.FC<DynamicFieldProps> = ({
           return (
             <DiscreteSlider
               label={fieldLabel}
+              disabled={schema.readOnly}
               value={String(value ?? schema.default ?? '')}
               options={(schema.options ?? []).map(option => ({
                 value: option,

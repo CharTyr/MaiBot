@@ -18,6 +18,7 @@ import { Badge } from '@/components/ui/badge'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
 import { ListFieldEditor } from '@/components/ListFieldEditor'
+import { ChatStreamSelect } from '@/components/ChatStreamSelect'
 import { MultiSelect } from '@/components/ui/multi-select'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { CodeEditor } from '@/components/CodeEditor'
@@ -89,6 +90,7 @@ import type {
 import { PluginIcon } from './plugins/PluginIcon'
 import { ZipInstallDialog } from './plugins/ZipInstallDialog'
 import { getPluginType, getPluginTypeLabel } from './plugins/types'
+import { ConfigWidgetsPanel } from './plugin-config/ConfigWidgetsPanel'
 import { AdapterHostPolicyPanel } from './plugin-config/AdapterHostPolicyPanel'
 import { AdapterManagementView } from './plugin-config/AdapterManagementView'
 import { AdapterPolicyDefaultsCard } from './plugin-config/AdapterPolicyDefaultsCard'
@@ -194,6 +196,25 @@ function FieldRenderer({ field, value, onChange }: FieldRendererProps) {
 
   // 根据 ui_type 渲染不同的控件
   switch (field.ui_type) {
+    case 'chat-stream': {
+      const current = value ?? field.default
+      const multiple = field.type === 'array'
+      const selected = Array.isArray(current) ? current.map(String) : current ? [String(current)] : []
+      return (
+        <div className="space-y-2">
+          <Label>{label}</Label>
+          <ChatStreamSelect
+            value={selected}
+            onChange={ids => onChange(multiple ? ids : ids[0] ?? '')}
+            multiple={multiple}
+            disabled={field.disabled}
+            placeholder={placeholder}
+          />
+          {hint && <p className="text-muted-foreground text-xs">{hint}</p>}
+        </div>
+      )
+    }
+
     case 'switch':
       return (
         <div className="flex items-center justify-between">
@@ -388,7 +409,7 @@ interface SectionRendererProps {
 }
 
 function getFieldGridClassName(field: ConfigFieldSchema): string {
-  if (field.ui_type === 'textarea' || field.ui_type === 'list' || field.ui_type === 'slider') {
+  if (field.ui_type === 'textarea' || field.ui_type === 'list' || field.ui_type === 'slider' || field.ui_type === 'chat-stream') {
     return 'lg:col-span-2'
   }
 
@@ -396,11 +417,15 @@ function getFieldGridClassName(field: ConfigFieldSchema): string {
 }
 
 function SectionRenderer({ sectionName, section, config, onChange, initiallyExpanded = false }: SectionRendererProps) {
-  const [isOpen, setIsOpen] = useState(initiallyExpanded || !section.collapsed)
+  const resolvedSectionName = section.name || sectionName
+  // SDK 把顶层标量配置归入 general 展示，实际值仍保存在配置根部。
+  const configPath = resolvedSectionName === 'general' && !getNestedRecord(config, 'general') ? '' : resolvedSectionName
+  const [isOpen, setIsOpen] = useState(
+    resolvedSectionName !== 'plugin' && (initiallyExpanded || !section.collapsed)
+  )
   const { i18n } = useTranslation()
   const language = i18n.resolvedLanguage || i18n.language || 'zh'
-  const resolvedSectionName = section.name || sectionName
-  const sectionConfig = getNestedRecord(config, resolvedSectionName)
+  const sectionConfig = configPath ? getNestedRecord(config, configPath) : config
   const title = resolveLocalizedText(section.title, language, sectionName, section.i18n, 'title')
   const description = resolveLocalizedText(
     section.description,
@@ -414,6 +439,13 @@ function SectionRenderer({ sectionName, section, config, onChange, initiallyExpa
   const sortedFields = Object.entries(section.fields)
     .filter(([, field]) => !field.hidden)
     .sort(([, a], [, b]) => (a.order ?? 0) - (b.order ?? 0))
+  const fieldGroups = new Map<string, typeof sortedFields>()
+  for (const entry of sortedFields) {
+    const group = resolveLocalizedText(entry[1].group, language, '', entry[1].i18n, 'group')
+    const fields = fieldGroups.get(group) ?? []
+    fields.push(entry)
+    fieldGroups.set(group, fields)
+  }
 
   return (
     <Collapsible open={isOpen} onOpenChange={setIsOpen}>
@@ -435,14 +467,21 @@ function SectionRenderer({ sectionName, section, config, onChange, initiallyExpa
         </CollapsibleTrigger>
         <CollapsibleContent>
           <CardContent className="grid grid-cols-1 gap-4 pt-0 lg:grid-cols-2">
-            {sortedFields.map(([fieldName, field]) => (
-              <div key={fieldName} className={getFieldGridClassName(field)}>
-                <FieldRenderer
-                  field={field}
-                  value={sectionConfig?.[fieldName]}
-                  onChange={(value) => onChange(resolvedSectionName, fieldName, value)}
-                  sectionName={resolvedSectionName}
-                />
+            {Array.from(fieldGroups, ([group, fields]) => (
+              <div key={group} className="space-y-3 lg:col-span-2">
+                {group && <h3 className="border-b pb-2 text-sm font-medium">{group}</h3>}
+                <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+                  {fields.map(([fieldName, field]) => (
+                    <div key={fieldName} className={getFieldGridClassName(field)}>
+                      <FieldRenderer
+                        field={field}
+                        value={sectionConfig?.[fieldName]}
+                        onChange={(value) => onChange(configPath, fieldName, value)}
+                        sectionName={resolvedSectionName}
+                      />
+                    </div>
+                  ))}
+                </div>
               </div>
             ))}
           </CardContent>
@@ -465,7 +504,6 @@ interface PluginDetailsPanelProps {
   repositoryUrl?: string
   documentationUrl?: string
   issuesUrl?: string
-  changelog?: string | null
 }
 
 type ComponentDisplayGroup = 'tool' | 'command'
@@ -665,17 +703,22 @@ function PluginDetailsPanel({
   repositoryUrl,
   documentationUrl,
   issuesUrl,
-  changelog,
 }: PluginDetailsPanelProps) {
   const [readme, setReadme] = useState('')
   const [readmeLoading, setReadmeLoading] = useState(true)
   const [readmeError, setReadmeError] = useState('')
+  const [changelog, setChangelog] = useState('')
+  const [changelogLoading, setChangelogLoading] = useState(true)
+  const [changelogError, setChangelogError] = useState('')
   const [loadedPluginId, setLoadedPluginId] = useState(plugin.id)
   if (loadedPluginId !== plugin.id) {
     setLoadedPluginId(plugin.id)
     setReadme('')
     setReadmeLoading(true)
     setReadmeError('')
+    setChangelog('')
+    setChangelogLoading(true)
+    setChangelogError('')
   }
 
   useEffect(() => {
@@ -696,6 +739,17 @@ function PluginDetailsPanel({
         if (!cancelled) {
           setReadmeLoading(false)
         }
+      })
+
+    fetchPluginDocument(plugin.id, 'changelog', { preferLocal: true })
+      .then((content) => {
+        if (!cancelled) setChangelog(content)
+      })
+      .catch((error) => {
+        if (!cancelled) setChangelogError(error instanceof Error ? error.message : '更新日志加载失败')
+      })
+      .finally(() => {
+        if (!cancelled) setChangelogLoading(false)
       })
 
     return () => {
@@ -828,7 +882,11 @@ function PluginDetailsPanel({
               <CardDescription>插件作者提供的版本变更记录。</CardDescription>
             </CardHeader>
             <CardContent className="p-3 pt-0 sm:p-3 sm:pt-0">
-              {changelog ? (
+              {changelogLoading ? (
+                <Loader2 className="text-muted-foreground h-5 w-5 animate-spin" />
+              ) : changelogError ? (
+                <p className="text-destructive text-sm">{changelogError}</p>
+              ) : changelog ? (
                 <ScrollArea className="h-[min(48vh,540px)] pr-4">
                   <MarkdownRenderer content={changelog} />
                 </ScrollArea>
@@ -880,7 +938,7 @@ interface PluginDocumentFloatingPanelProps {
 function PluginDocumentFloatingPanel({ plugin, onClose }: PluginDocumentFloatingPanelProps) {
   const [mode, setMode] = useState<PluginDocumentMode>('readme')
   const [readme, setReadme] = useState('')
-  const [changelog, setChangelog] = useState(plugin.changelog ?? '')
+  const [changelog, setChangelog] = useState('')
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [dragging, setDragging] = useState(false)
@@ -907,9 +965,7 @@ function PluginDocumentFloatingPanel({ plugin, onClose }: PluginDocumentFloating
           return
         }
 
-        const localChangelog = plugin.changelog?.trim()
-          ? plugin.changelog
-          : await fetchPluginDocument(plugin.id, 'changelog', { preferLocal: true })
+        const localChangelog = await fetchPluginDocument(plugin.id, 'changelog', { preferLocal: true })
         if (!cancelled) {
           setChangelog(localChangelog ?? '')
         }
@@ -929,7 +985,7 @@ function PluginDocumentFloatingPanel({ plugin, onClose }: PluginDocumentFloating
     return () => {
       cancelled = true
     }
-  }, [mode, plugin.changelog, plugin.id])
+  }, [mode, plugin.id])
 
   const movePanel = (clientX: number, clientY: number) => {
     const dragState = dragRef.current
@@ -1166,7 +1222,6 @@ function PluginConfigEditor({ plugin, onBack, initialTab }: PluginConfigEditorPr
   const isMobile = useMediaQuery('(max-width: 639px)')
   const language = i18n.resolvedLanguage || i18n.language || 'zh'
   const [documentPanelOpen, setDocumentPanelOpen] = useState(false)
-  const [hostPolicyToolbar, setHostPolicyToolbar] = useState<HTMLDivElement | null>(null)
   const [configTabToolbar, setConfigTabToolbar] = useState<HTMLDivElement | null>(null)
 
   const {
@@ -1301,18 +1356,28 @@ function PluginConfigEditor({ plugin, onBack, initialTab }: PluginConfigEditorPr
             <ArrowLeft className="h-4 w-4" />
           </Button>
           <div className="flex min-w-0 flex-wrap items-center gap-2 lg:flex-nowrap">
-            <h1 className="min-w-0 truncate text-lg font-semibold sm:text-xl" data-plugin-config-title>
+            <h1 className="min-w-0 truncate text-base font-semibold sm:text-lg" data-plugin-config-title>
               {pluginName}
             </h1>
-            <Badge variant={isEnabled ? 'default' : 'secondary'} className="shrink-0">
-              {configError ? '配置错误，业务暂停' : isEnabled ? '已启用' : '已禁用'}
-            </Badge>
+            {(configError || !isEnabled) && (
+              <Badge variant="secondary" className="shrink-0">
+                {configError ? '配置错误，业务暂停' : '已禁用'}
+              </Badge>
+            )}
             <span className="text-muted-foreground shrink-0 text-sm">
               v{schema?.plugin_info.version || plugin.manifest.version}
             </span>
           </div>
         </div>
         <div className="grid min-w-0 auto-cols-fr grid-flow-col items-center gap-1 whitespace-nowrap max-lg:[&>*]:min-w-0 max-lg:[&>button]:!px-1 max-lg:[&>button]:!text-xs max-lg:[&>button>svg]:hidden lg:flex lg:shrink-0 lg:gap-3">
+          <Button
+            variant="outline"
+            size="sm"
+            className="h-8"
+            onClick={() => setPluginPageTab(pluginPageTab === 'settings' ? 'details' : 'settings')}
+          >
+            {pluginPageTab === 'settings' ? '查看详情' : '查看设置'}
+          </Button>
           {pluginPageTab !== 'details' && (
             <Button
               variant="outline"
@@ -1358,16 +1423,14 @@ function PluginConfigEditor({ plugin, onBack, initialTab }: PluginConfigEditorPr
             />
             <span className="text-xs">启用</span>
           </div>
-          {pluginPageTab !== 'host-policy' && (
-            <Button size="sm" className="h-8" onClick={handleSave} disabled={!hasChanges || saving}>
-              {saving ? (
-                <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-              ) : (
-                <Save className="mr-2 h-4 w-4" />
-              )}
-              保存
-            </Button>
-          )}
+          <Button size="sm" className="h-8" onClick={handleSave} disabled={!hasChanges || saving}>
+            {saving ? (
+              <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+            ) : (
+              <Save className="mr-2 h-4 w-4" />
+            )}
+            保存
+          </Button>
         </div>
       </div>
 
@@ -1385,131 +1448,127 @@ function PluginConfigEditor({ plugin, onBack, initialTab }: PluginConfigEditorPr
 
       <Tabs
         value={pluginPageTab}
-        onValueChange={(value) => setPluginPageTab(value as 'settings' | 'host-policy' | 'details')}
+        onValueChange={(value) => setPluginPageTab(value as 'settings' | 'details')}
         className="min-w-0"
       >
-        <div className={cn('flex min-w-0 items-center gap-3 sm:flex-wrap', pluginPageTab === 'host-policy' && 'flex-wrap')}>
-          {/* 仅移动端让两组标签共用横向滚动区域；桌面端按插件原始布局展示配置。 */}
-          <div className="min-w-0 overflow-x-auto overflow-y-hidden overscroll-x-contain sm:contents">
-            <div className="flex w-max items-center gap-3 px-1 py-1 sm:contents">
-              <TabsList aria-label="插件页面" className={cn(isMobile && 'h-auto w-max shrink-0')}>
-                <TabsTrigger value="settings">设置</TabsTrigger>
-                {showHostPolicy && <TabsTrigger value="host-policy">黑白名单规则</TabsTrigger>}
-                <TabsTrigger value="details">详情</TabsTrigger>
-              </TabsList>
-              {isMobile && showConfigTabs && (
-                <div ref={setConfigTabToolbar} className="shrink-0 border-l pl-3" />
-              )}
-            </div>
+        {/* 移动端配置标签保留横向滚动区域；桌面端按插件原始布局展示配置。 */}
+        {isMobile && showConfigTabs && (
+          <div className="min-w-0 overflow-x-auto overflow-y-hidden overscroll-x-contain">
+            <div ref={setConfigTabToolbar} className="w-max px-1 py-1" />
           </div>
-          {/* 黑白名单页的账号、分组操作与保存工具栏渲染到页签同一行，节省纵向空间 */}
-          {showHostPolicy && pluginPageTab === 'host-policy' && (
-            <div ref={setHostPolicyToolbar} className="min-w-0 flex-1" />
-          )}
-        </div>
+        )}
         <TabsContent value="settings" className="mt-4">
-          {configError && (
-            <Alert variant="destructive" className="mb-4">
-              <AlertCircle className="h-4 w-4" />
-              <AlertDescription>
-                <p>配置校验失败，工具和调度已暂停。请修正下方原始 TOML 并保存，校验通过后恢复运行。</p>
-                <pre className="mt-2 whitespace-pre-wrap break-words text-xs">{configError}</pre>
-              </AlertDescription>
-            </Alert>
-          )}
-          {/* 源代码模式 */}
-          {editMode === 'source' && (
-            <div className="space-y-4">
-              <Alert>
-                <AlertCircle className="h-4 w-4" />
-                <AlertDescription>
-                  <strong>文件模式：</strong>直接编辑原始配置文件。此功能仅适用于熟悉
-                  TOML语法的用户。只有格式完全正确才能保存。
-                  {hasTomlError && (
-                    <span className="text-destructive ml-2 font-semibold">
-                      ⚠️ 上次保存失败，请检查 TOML 格式
-                    </span>
-                  )}
-                </AlertDescription>
-              </Alert>
-
-              <CodeEditor
-                value={sourceCode}
-                onChange={handleSourceCodeChange}
-                language="toml"
-                height="calc(100vh - 350px)"
-                minHeight="500px"
-                placeholder="TOML 配置内容"
-              />
-            </div>
-          )}
-
-          {/* 可视化模式 */}
-          {editMode === 'visual' && schema && (
-            <>
-              {/* 配置区域 */}
-              {configTabs.length > 0 ? (
-                // 标签页布局
-                <Tabs value={selectedConfigTab} onValueChange={handleConfigTabChange}>
-                  {/* 移动端通过 Portal 并排显示，保留独立的配置 Tabs 上下文。 */}
-                  {isMobile
-                    ? configTabToolbar && createPortal(configTabList, configTabToolbar)
-                    : configTabList}
-                  {configTabs.map((tab) => (
-                    <TabsContent key={tab.id} value={tab.id} className="mt-0 space-y-4 sm:mt-4">
-                      {tab.sections.map((sectionName) => {
-                        const section = schema.sections[sectionName]
-                        if (!section) return null
-                        return (
-                          <SectionRenderer
-                            key={sectionName}
-                            sectionName={sectionName}
-                            section={section}
-                            config={config}
-                            onChange={handleFieldChange}
-                            initiallyExpanded={isMobile && schemaTabs.length === 0}
-                          />
-                        )
-                      })}
-                    </TabsContent>
-                  ))}
-                </Tabs>
-              ) : (
-                // 自动布局
+          <div className={cn(showHostPolicy && 'grid min-w-0 grid-cols-1 items-start gap-6 xl:grid-cols-2')}>
+            {showHostPolicy && (
+              <section className="min-w-0 space-y-4 xl:order-2" aria-label="黑白名单规则">
+                <h2 className="text-base font-medium">黑白名单规则</h2>
+                <AdapterHostPolicyPanel pluginId={plugin.id} />
+              </section>
+            )}
+            <div className="min-w-0 xl:order-1">
+              {showHostPolicy && <h2 className="mb-4 text-base font-medium">设置</h2>}
+              {!configError && !!schema?.runtime_widgets?.length && (
+                <ConfigWidgetsPanel key={plugin.id} pluginId={plugin.id} />
+              )}
+              {configError && (
+                <Alert variant="destructive" className="mb-4">
+                  <AlertCircle className="h-4 w-4" />
+                  <AlertDescription>
+                    <p>配置校验失败，工具和调度已暂停。请修正下方原始 TOML 并保存，校验通过后恢复运行。</p>
+                    <pre className="mt-2 whitespace-pre-wrap break-words text-xs">{configError}</pre>
+                  </AlertDescription>
+                </Alert>
+              )}
+              {/* 源代码模式 */}
+              {editMode === 'source' && (
                 <div className="space-y-4">
-                  {sortedSections.map(([sectionName, section]) => (
-                    <SectionRenderer
-                      key={sectionName}
-                      sectionName={sectionName}
-                      section={section}
-                      config={config}
-                      onChange={handleFieldChange}
-                    />
-                  ))}
+                  <Alert>
+                    <AlertCircle className="h-4 w-4" />
+                    <AlertDescription>
+                      <strong>文件模式：</strong>直接编辑原始配置文件。此功能仅适用于熟悉
+                      TOML语法的用户。只有格式完全正确才能保存。
+                      {hasTomlError && (
+                        <span className="text-destructive ml-2 font-semibold">
+                          ⚠️ 上次保存失败，请检查 TOML 格式
+                        </span>
+                      )}
+                    </AlertDescription>
+                  </Alert>
+
+                  <CodeEditor
+                    value={sourceCode}
+                    onChange={handleSourceCodeChange}
+                    language="toml"
+                    height="calc(100vh - 350px)"
+                    minHeight="500px"
+                    placeholder="TOML 配置内容"
+                  />
                 </div>
               )}
-            </>
-          )}
-          <div className="mt-6">
-            <PluginRuntimeComponentsPanel key={plugin.id} pluginId={plugin.id} />
-          </div>
-          <div className="mt-6 border-t pt-4">
-            <Button
-              variant="outline"
-              size="sm"
-              className="text-destructive hover:text-destructive"
-              onClick={() => setResetDialogOpen(true)}
-            >
-              <RotateCcw className="mr-2 h-4 w-4" />
-              重置
-            </Button>
+
+              {/* 可视化模式 */}
+              {editMode === 'visual' && schema && (
+                <>
+                  {/* 配置区域 */}
+                  {configTabs.length > 0 ? (
+                    // 标签页布局
+                    <Tabs value={selectedConfigTab} onValueChange={handleConfigTabChange}>
+                      {/* 移动端通过 Portal 并排显示，保留独立的配置 Tabs 上下文。 */}
+                      {isMobile
+                        ? configTabToolbar && createPortal(configTabList, configTabToolbar)
+                        : configTabList}
+                      {configTabs.map((tab) => (
+                        <TabsContent key={tab.id} value={tab.id} className="mt-0 space-y-4 sm:mt-4">
+                          {tab.sections.map((sectionName) => {
+                            const section = schema.sections[sectionName]
+                            if (!section) return null
+                            return (
+                              <SectionRenderer
+                                key={sectionName}
+                                sectionName={sectionName}
+                                section={section}
+                                config={config}
+                                onChange={handleFieldChange}
+                                initiallyExpanded={isMobile && schemaTabs.length === 0}
+                              />
+                            )
+                          })}
+                        </TabsContent>
+                      ))}
+                    </Tabs>
+                  ) : (
+                    // 自动布局
+                    <div className="space-y-4">
+                      {sortedSections.map(([sectionName, section]) => (
+                        <SectionRenderer
+                          key={sectionName}
+                          sectionName={sectionName}
+                          section={section}
+                          config={config}
+                          onChange={handleFieldChange}
+                        />
+                      ))}
+                    </div>
+                  )}
+                </>
+              )}
+              <div className="mt-6">
+                <PluginRuntimeComponentsPanel key={plugin.id} pluginId={plugin.id} />
+              </div>
+              <div className="mt-6 border-t pt-4">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="text-destructive hover:text-destructive"
+                  onClick={() => setResetDialogOpen(true)}
+                >
+                  <RotateCcw className="mr-2 h-4 w-4" />
+                  重置
+                </Button>
+              </div>
+            </div>
           </div>
         </TabsContent>
-        {showHostPolicy && (
-          <TabsContent value="host-policy" className="mt-4">
-            <AdapterHostPolicyPanel pluginId={plugin.id} toolbarContainer={hostPolicyToolbar} />
-          </TabsContent>
-        )}
         <TabsContent value="details" className="mt-4">
           <PluginDetailsPanel
             plugin={plugin}
@@ -1519,7 +1578,6 @@ function PluginConfigEditor({ plugin, onBack, initialTab }: PluginConfigEditorPr
             repositoryUrl={pluginRepositoryUrl}
             documentationUrl={manifestUrls?.documentation}
             issuesUrl={manifestUrls?.issues}
-            changelog={plugin.changelog}
           />
         </TabsContent>
       </Tabs>
@@ -1785,6 +1843,7 @@ function PluginConfigPageContent() {
 
         {adapterManagement ? (
           <AdapterManagementView
+            onInstalled={() => void loadPlugins()}
             groups={visiblePluginGroups}
             defaults={<AdapterPolicyDefaultsCard />}
             loading={loading}
@@ -2000,6 +2059,11 @@ function PluginConfigPageContent() {
                       <p className="text-muted-foreground line-clamp-2 text-sm leading-relaxed sm:truncate sm:leading-normal">
                         {plugin.manifest.description || '暂无描述'}
                       </p>
+                      {plugin.load_status === 'timed_out' && (
+                        <div role="status" className="rounded-md border border-amber-300 bg-amber-50/80 px-3 py-2 text-xs text-amber-800 dark:border-amber-900 dark:bg-amber-950/25 dark:text-amber-300">
+                          {plugin.load_error || '插件尚未完成加载，仍在后台等待；不会因加载超时停止整组插件。'}
+                        </div>
+                      )}
                       {pluginLoadFailed && (
                         <div className="flex min-w-0 flex-col gap-2 rounded-md border border-red-200 bg-red-50/80 px-3 py-2 text-xs text-red-700 dark:border-red-900 dark:bg-red-950/25 dark:text-red-300 sm:flex-row sm:items-center">
                           <div className="flex min-w-0 flex-1 items-start gap-1.5">

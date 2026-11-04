@@ -1,11 +1,9 @@
 import { useNavigate } from '@tanstack/react-router'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
   AlertTriangle,
   ArrowLeft,
-  ArrowUpLeft,
-  ArrowUpRight,
   CheckCircle2,
   ChevronDown,
   ChevronLeft,
@@ -24,6 +22,7 @@ import {
   Search,
   Timer,
   Trash2,
+  Upload,
 } from 'lucide-react'
 
 import {
@@ -51,12 +50,12 @@ import { Select, SelectContent, SelectItem, SelectTrigger } from '@/components/u
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { useToast } from '@/hooks/use-toast'
 import { resolveApiPath } from '@/lib/api-base'
-import { useAvatarFetchEnabled } from '@/lib/avatar-url'
+import { useAvatarFetchEnabled, useResolvedAvatarUrl } from '@/lib/avatar-url'
 import {
-  findReasoningToolCallRecords,
-  findReasoningToolCallSource,
+  listRelatedReasoningRecords,
   getReasoningPromptFile,
   getReasoningPromptHtmlUrl,
+  importReasoningPrompt,
   listReasoningPromptFiles,
   listReasoningPromptStages,
   clearReasoningPromptStage,
@@ -86,6 +85,7 @@ import {
   parseMessageTagAttributes,
   type ReasoningPromptMessageAvatarMap,
 } from './reasoning-process/context-items'
+import { RelatedStepsCard } from './reasoning-process/related-steps-card'
 import { GenerationAttemptTimeline } from './reasoning-process/generation-attempts'
 import {
   ReasoningReplayPanel,
@@ -101,6 +101,29 @@ const ALL_GROUP_SESSIONS = '__all_group_chats__'
 const CORE_STAGE_NAMES = ['planner', 'replyer']
 const LLM_ERROR_STAGE_NAMES = ['llm_error']
 const REMOVED_STAGE_NAMES = ['timing_gate', 'reply_effect_judge']
+
+function SessionAvatar({ sessionInfo }: { sessionInfo?: ReasoningPromptSessionInfo }) {
+  const avatarUrl = useResolvedAvatarUrl(
+    sessionInfo?.platform,
+    sessionInfo?.target_id,
+    sessionInfo?.chat_type === 'group' ? 'group' : 'user',
+    undefined,
+    { accountId: sessionInfo?.account_id }
+  )
+  const [loadedUrl, setLoadedUrl] = useState<string>()
+
+  if (!avatarUrl) return null
+
+  return (
+    <img
+      src={avatarUrl}
+      alt=""
+      className={cn('h-6 w-6 shrink-0 rounded-full object-cover', loadedUrl !== avatarUrl && 'hidden')}
+      onLoad={() => setLoadedUrl(avatarUrl)}
+      onError={() => setLoadedUrl(undefined)}
+    />
+  )
+}
 
 type StageCategoryRow = {
   key: string
@@ -159,11 +182,13 @@ function buildStageCategoryRows(stageCards: ReasoningPromptStageInfo[]): StageCa
   const learnerStages = takeMatchingStages(isLearnerStage)
   const llmErrorStages = takeNamedStages(LLM_ERROR_STAGE_NAMES)
   const removedStages = takeNamedStages(REMOVED_STAGE_NAMES)
+  const importedStages = takeNamedStages(['imported'])
   const otherStages = takeMatchingStages(() => true)
 
   return [
     { key: 'core', label: '主流程', items: coreStages },
     { key: 'learners', label: '学习器', items: learnerStages },
+    { key: 'imported', label: '导入', items: importedStages },
     { key: 'others', label: '其余', items: otherStages },
     { key: 'llm-errors', label: 'LLM 请求', items: llmErrorStages, collapsedByDefault: true },
     { key: 'removed', label: '不再使用', items: removedStages, collapsedByDefault: true },
@@ -530,8 +555,11 @@ export function ReasoningProcessPage({
   const [replayPanelOpen, setReplayPanelOpen] = useState(false)
   const [replayItems, setReplayItems] = useState<EditableReplayItem[]>([])
   const [eraseNicknameOnExport, setEraseNicknameOnExport] = useState(true)
-  const [toolCallRecords, setToolCallRecords] = useState<ReasoningToolCallRecord[]>([])
-  const [toolCallSource, setToolCallSource] = useState<ReasoningToolCallRecord | null>(null)
+  const [relatedRecords, setRelatedRecords] = useState<ReasoningToolCallRecord[]>([])
+  const [relatedLoading, setRelatedLoading] = useState(false)
+  const [relatedError, setRelatedError] = useState<string | null>(null)
+  const importInputRef = useRef<HTMLInputElement>(null)
+  const [importing, setImporting] = useState(false)
 
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE))
   const stageCards = useMemo(() => {
@@ -544,15 +572,6 @@ export function ReasoningProcessPage({
   }, [sessionInfos])
   const structuredPrompt = useMemo(() => parseStructuredPrompt(jsonContent), [jsonContent])
   const avatarFetchEnabled = useAvatarFetchEnabled()
-  const outputToolCallIds = useMemo(
-    () =>
-      (structuredPrompt?.output_items ?? []).flatMap((item) =>
-        item.item_type === 'FunctionCallItem' && isRecord(item.tool_call) && item.tool_call.call_id
-          ? [String(item.tool_call.call_id)]
-          : []
-      ),
-    [structuredPrompt]
-  )
   const hasToolbarContent = browsingStage || Boolean(returnTo)
 
   useEffect(() => {
@@ -568,40 +587,24 @@ export function ReasoningProcessPage({
     setToolbarRoot(toolbarContainerId ? document.getElementById(toolbarContainerId) : null)
   }, [toolbarContainerId])
 
-  // 输出里的工具调用（如 reply）如果留有自己的推理记录，查出它们的位置，供输出卡片上的跳转键使用
+  // 同轮次关联走索引；旧记录仍按已有的精确调用关系定位。
   const selectedSessionId = selected?.session_id
   const selectedStage = selected?.stage
   const selectedStem = selected?.stem
+  const selectedJsonPath = selected?.json_path
   useEffect(() => {
     let ignore = false
-    setToolCallRecords([])
-    if (!selectedSessionId || !selectedStage || !selectedStem || outputToolCallIds.length === 0) {
-      return
-    }
-
-    findReasoningToolCallRecords({
-      session: selectedSessionId,
-      sourceStage: selectedStage,
-      sourceStem: selectedStem,
-      callIds: outputToolCallIds,
-    })
-      .then((data) => {
-        if (ignore) return
-        setToolCallRecords(data.records)
-      })
-      .catch((err) => {
-        if (ignore) return
-        toast({
-          title: '查找工具推理记录失败',
-          description: err instanceof Error ? err.message : '请稍后再试',
-          variant: 'destructive',
-        })
-      })
-
-    return () => {
-      ignore = true
-    }
-  }, [outputToolCallIds, selectedSessionId, selectedStage, selectedStem, toast])
+    setRelatedRecords([])
+    setRelatedError(null)
+    setRelatedLoading(false)
+    if (!selectedSessionId || !selectedStage || !selectedStem || !selectedJsonPath) return
+    setRelatedLoading(true)
+    listRelatedReasoningRecords({ session: selectedSessionId, stage: selectedStage, stem: selectedStem })
+      .then((data) => { if (!ignore) setRelatedRecords(data.records) })
+      .catch((err) => { if (!ignore) setRelatedError(err instanceof Error ? err.message : '加载关联步骤失败') })
+      .finally(() => { if (!ignore) setRelatedLoading(false) })
+    return () => { ignore = true }
+  }, [selectedSessionId, selectedStage, selectedStem, selectedJsonPath, refreshKey])
 
   useEffect(() => {
     const frameId = requestAnimationFrame(() => {
@@ -969,6 +972,38 @@ export function ReasoningProcessPage({
     }
   }
 
+  async function handleImportReasoning(file: File | undefined) {
+    if (!file) return
+    setImporting(true)
+    try {
+      const payload: unknown = JSON.parse(await file.text())
+      if (!isRecord(payload)) throw new Error('文件不是有效的推理记录 JSON')
+      const result = await importReasoningPrompt(payload)
+      setStage(result.stage)
+      setSession(result.session)
+      setActionFilter('')
+      setSearch('')
+      setPage(1)
+      setSelected(null)
+      setTargetStem(result.stem)
+      setBrowsingStage(true)
+      setRefreshKey((current) => current + 1)
+      toast({ title: '已导入推理记录' })
+    } catch (err) {
+      toast({ title: '导入失败', description: err instanceof Error ? err.message : '请检查 JSON 文件', variant: 'destructive' })
+    } finally {
+      setImporting(false)
+      if (importInputRef.current) importInputRef.current.value = ''
+    }
+  }
+
+  const renderImportButton = () => (
+    <Button variant="outline" size="sm" disabled={importing} onClick={() => importInputRef.current?.click()}>
+      {importing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}
+      导入推理
+    </Button>
+  )
+
   const updateReplayItem = (id: string, patch: Partial<EditableReplayItem>) => {
     setReplayItems((current) =>
       current.map((item) => (item.id === id ? { ...item, ...patch } : item))
@@ -1000,37 +1035,6 @@ export function ReasoningProcessPage({
     [structuredPrompt]
   )
 
-  // 工具自己的推理记录（如回复器）带有调用 ID：反查发起这次调用的记录，供标题栏的「前往」键使用
-  const selectedCallId = headerMeta.callId
-  useEffect(() => {
-    let ignore = false
-    setToolCallSource(null)
-    if (!selectedSessionId || !selectedStage || !selectedStem || !selectedCallId) {
-      return
-    }
-
-    findReasoningToolCallSource({
-      session: selectedSessionId,
-      stage: selectedStage,
-      stem: selectedStem,
-      callId: selectedCallId,
-    })
-      .then((data) => {
-        if (!ignore) setToolCallSource(data.record)
-      })
-      .catch((err) => {
-        if (ignore) return
-        toast({
-          title: '查找发起调用的推理记录失败',
-          description: err instanceof Error ? err.message : '请稍后再试',
-          variant: 'destructive',
-        })
-      })
-
-    return () => {
-      ignore = true
-    }
-  }, [selectedCallId, selectedSessionId, selectedStage, selectedStem, toast])
   const selectedTokenText = selected
     ? formatTokenUsage(selected.prompt_tokens, selected.completion_tokens, selected.total_tokens)
     : ''
@@ -1098,7 +1102,10 @@ export function ReasoningProcessPage({
             placement === 'sidebarRow' && 'w-full'
           )}
         >
-          <span className="truncate">{selectedSessionLabel || '会话'}</span>
+          <div className="flex min-w-0 items-center gap-2">
+            <SessionAvatar sessionInfo={sessionInfoByName.get(session)} />
+            <span className="truncate">{selectedSessionLabel || '会话'}</span>
+          </div>
         </SelectTrigger>
         <SelectContent>
           {session === AUTO_SESSION && (
@@ -1115,11 +1122,14 @@ export function ReasoningProcessPage({
             const sessionDisplayName = getSessionDisplayName(item, sessionInfo)
             return (
               <SelectItem key={item} value={item} textValue={sessionDisplayName}>
-                <div className="min-w-0">
-                  <div className="truncate">{sessionDisplayName}</div>
-                  {sessionSubtitle && (
-                    <div className="text-muted-foreground truncate text-xs">{sessionSubtitle}</div>
-                  )}
+                <div className="flex min-w-0 items-center gap-2">
+                  <SessionAvatar sessionInfo={sessionInfo} />
+                  <div className="min-w-0">
+                    <div className="truncate">{sessionDisplayName}</div>
+                    {sessionSubtitle && (
+                      <div className="text-muted-foreground truncate text-xs">{sessionSubtitle}</div>
+                    )}
+                  </div>
                 </div>
               </SelectItem>
             )
@@ -1332,8 +1342,10 @@ export function ReasoningProcessPage({
       )}
       {toolbarPortal}
       {topbarActionsPortal}
+      <input ref={importInputRef} type="file" accept=".json,application/json" className="hidden" onChange={(event) => void handleImportReasoning(event.target.files?.[0])} />
       {embedded && !browsingStage && (
-        <div className="flex shrink-0 justify-end px-2 pt-2 sm:px-3">
+        <div className="flex shrink-0 justify-end gap-2 px-2 pt-2 sm:px-3">
+          {renderImportButton()}
           {renderRefreshButton('toolbar')}
         </div>
       )}
@@ -1384,6 +1396,7 @@ export function ReasoningProcessPage({
           </div>
           <div className="flex shrink-0 items-center gap-2">
             {renderReturnButton()}
+            {renderImportButton()}
             {renderRefreshButton()}
           </div>
         </div>
@@ -1417,8 +1430,8 @@ export function ReasoningProcessPage({
       ) : (
         <div
           className={cn(
-            // 移动端列表与详情纵向堆叠，整体可上下滚动；桌面端各栏各自滚动
-            'grid min-h-0 flex-1 grid-cols-1 gap-2 overflow-x-hidden overflow-y-auto transition-[gap,grid-template-columns] duration-300 ease-out lg:overflow-visible',
+            // 移动端各面板按内容高度排列且不收缩，避免列表溢出后与详情重叠；桌面端各栏各自滚动
+            'flex min-h-0 flex-1 flex-col gap-2 overflow-x-hidden overflow-y-auto transition-[gap,grid-template-columns] duration-300 ease-out max-lg:[&>div]:shrink-0 lg:grid lg:overflow-visible',
             replayPanelOpen
               ? 'lg:grid-cols-[320px_minmax(0,1fr)_420px] xl:grid-cols-[360px_minmax(0,1fr)_460px]'
               : 'lg:grid-cols-[340px_minmax(0,1fr)] xl:grid-cols-[380px_minmax(0,1fr)]'
@@ -1426,7 +1439,7 @@ export function ReasoningProcessPage({
         >
           <div
             data-reasoning-panel="true"
-            className="bg-background flex min-h-0 flex-col overflow-hidden rounded-md border transition-[opacity,transform,border-width] duration-300 ease-out max-lg:self-start"
+            className="bg-background flex min-h-0 flex-col overflow-hidden rounded-md border transition-[opacity,transform,border-width] duration-300 ease-out"
           >
             {embedded && browsingStage && (
               <div
@@ -1444,7 +1457,7 @@ export function ReasoningProcessPage({
             <ScrollArea
               data-reasoning-screen="true"
               data-reasoning-list="true"
-              className="min-h-0 flex-1 max-lg:flex-none max-lg:overflow-visible max-lg:[&>[data-dashboard-scrollbar]]:hidden"
+              className="min-h-0 flex-1 max-lg:h-auto max-lg:flex-none max-lg:overflow-visible max-lg:[&>[data-dashboard-scrollbar]]:hidden"
               viewportClassName="max-lg:h-auto max-lg:!overflow-visible max-lg:overscroll-auto"
               scrollbars="vertical"
             >
@@ -1458,7 +1471,8 @@ export function ReasoningProcessPage({
                   const metadataText = getReasoningMetadataText(item)
                   const rawPreviewText =
                     item.display_title ||
-                    (item.stage === 'replyer' ? item.output_preview : item.action_preview)
+                    (item.stage === 'replyer' || item.stage === 'expression_selector'
+                      ? item.output_preview : item.action_preview)
                   // 规划器没有调用任何工具时，这一轮就是不回复；用次要颜色标出，不和有动作的记录抢视线
                   const noReply = !rawPreviewText && item.stage === 'planner'
                   const previewText = rawPreviewText
@@ -1548,6 +1562,7 @@ export function ReasoningProcessPage({
               data-reasoning-panel-footer="true"
               className="flex h-10 flex-shrink-0 items-center justify-between border-t px-2"
             >
+              {renderImportButton()}
               <Button
                 variant="outline"
                 size="sm"
@@ -1585,7 +1600,10 @@ export function ReasoningProcessPage({
 
           <div
             data-reasoning-panel="true"
-            className="bg-background flex min-h-0 flex-col overflow-hidden rounded-md border max-lg:self-start"
+            className={cn(
+              'bg-background flex min-h-0 flex-col overflow-hidden rounded-md border',
+              !selected && 'max-lg:hidden'
+            )}
           >
             {replayPanelOpen ? (
               <ReplayItemEditorColumn
@@ -1600,9 +1618,9 @@ export function ReasoningProcessPage({
               <Tabs
                 value={activePreview}
                 onValueChange={(value) => setActivePreview(value as 'structured' | 'text' | 'html')}
-                className="flex min-h-0 flex-1 flex-col"
+                className="flex min-h-0 flex-1 flex-col max-lg:flex-none"
               >
-                <div className="relative min-h-0 flex-1 overflow-hidden">
+                <div className="relative min-h-0 flex-1 overflow-hidden max-lg:flex-none">
                   <ScrollArea
                     data-reasoning-screen="true"
                     className="h-full transition-transform duration-300 ease-out max-lg:h-auto max-lg:flex-none max-lg:overflow-visible max-lg:[&>[data-dashboard-scrollbar]]:hidden"
@@ -1633,7 +1651,7 @@ export function ReasoningProcessPage({
                           )}
                           {!selected && (
                             <div className="text-muted-foreground truncate text-xs">
-                              从左侧列表选择一条记录
+                              从记录列表选择一条记录
                             </div>
                           )}
                         </div>
@@ -1664,32 +1682,6 @@ export function ReasoningProcessPage({
                                   </TabsTrigger>
                                 )}
                               </TabsList>
-                            )}
-                            {/* 两个方向的跳转键都放在标题栏：去发起调用的记录，或去工具自己的推理记录 */}
-                            {toolCallRecords.map((record) => (
-                              <Button
-                                key={record.call_id}
-                                variant="outline"
-                                size="sm"
-                                className="h-8 gap-1.5"
-                                onClick={() => openReasoningRecord(record)}
-                                title={`跳转到这次工具调用自己的推理记录（${record.call_id}）`}
-                              >
-                                <ArrowUpRight className="h-3.5 w-3.5" />
-                                前往{formatStageName(record.stage)}
-                              </Button>
-                            ))}
-                            {toolCallSource && (
-                              <Button
-                                variant="outline"
-                                size="sm"
-                                className="h-8 gap-1.5"
-                                onClick={() => openReasoningRecord(toolCallSource)}
-                                title="跳转到发起这次工具调用的推理记录"
-                              >
-                                <ArrowUpLeft className="h-3.5 w-3.5" />
-                                前往{formatStageName(toolCallSource.stage)}
-                              </Button>
                             )}
                             <Button
                               variant="outline"
@@ -1785,6 +1777,10 @@ export function ReasoningProcessPage({
                         )}
                       </div>
 
+                      {selected?.json_path && (
+                        <RelatedStepsCard records={relatedRecords} current={selected} loading={relatedLoading}
+                          error={relatedError} onSelect={openReasoningRecord} />
+                      )}
                       <TabsContent value="structured" className="m-0">
                         {contentLoading ? (
                           <div className="flex min-h-[360px] items-center justify-center p-4">
@@ -1804,6 +1800,23 @@ export function ReasoningProcessPage({
                                 avatarMap={messageAvatarMap}
                                 botSelfNames={botSelfNames}
                               />
+                              {selected?.stage === 'expression_selector' && (
+                                <div className="mt-3 space-y-1.5 text-sm">
+                                  <div className="font-medium">已选表达</div>
+                                  {selected.selected_expressions?.length ? (
+                                    selected.selected_expressions.map((expression, index) => (
+                                      <div key={index} className="break-words whitespace-pre-wrap">
+                                        {expression.situation} → {expression.style}
+                                      </div>
+                                    ))
+                                  ) : (
+                                    <div className="text-muted-foreground">
+                                      {selected.selected_expressions
+                                        ? '未选择表达' : '无法从记录还原已选表达'}
+                                    </div>
+                                  )}
+                                </div>
+                              )}
                             </div>
 
                             {headerMeta.remainingText && (

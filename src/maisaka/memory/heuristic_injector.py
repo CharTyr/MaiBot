@@ -13,6 +13,7 @@ from src.common.logger import get_logger
 from src.common.message_repository import count_messages, find_messages
 from src.common.prompt_i18n import load_prompt
 from src.config.config import global_config
+from src.maisaka.scenes.factory import get_scene
 from src.person_info.person_info import get_person_id
 from src.services.llm_service import LLMServiceClient
 from src.services.memory_service import MemoryHit, memory_service
@@ -157,20 +158,6 @@ class HeuristicMemoryInjector:
             return ""
         return state.cached_reference
 
-    def merge_reference_for_replyer(self, *, session_id: str, reference_info: str) -> str:
-        """把同一份启发式记忆参考合并给 Replyer。"""
-
-        existing = str(reference_info or "").strip()
-        if _REPLYER_REFERENCE_MARKER in existing:
-            return existing
-
-        heuristic_reference = self.get_session_reference(session_id)
-        if not heuristic_reference:
-            return existing
-        if not existing:
-            return heuristic_reference
-        return f"{existing}\n\n{heuristic_reference}"
-
     @staticmethod
     def _can_trigger(
         *,
@@ -202,7 +189,7 @@ class HeuristicMemoryInjector:
     ) -> list[MemoryHit]:
         config = global_config.a_memorix.integration
         limit = config.heuristic_memory_recall_limit
-        search_limit = max(limit * 4, limit)
+        search_limit = limit * 4
         cross_chat_enabled = config.heuristic_memory_cross_chat_enabled
         result = await memory_service.search(
             impression,
@@ -328,11 +315,7 @@ class HeuristicMemoryInjector:
         if source_session is None:
             return False
 
-        if source_session.is_group_session and not current_session.is_group_session:
-            return config.heuristic_memory_group_to_private_enabled
-        if not source_session.is_group_session and current_session.is_group_session:
-            return config.heuristic_memory_private_to_group_enabled
-        return True
+        return get_scene(current_session.is_group_session).allows_memory_from(source_session.is_group_session)
 
     @staticmethod
     def _collect_active_person_ids(messages: Sequence[SessionMessage]) -> set[str]:
@@ -418,12 +401,3 @@ class HeuristicMemoryInjector:
 
 
 heuristic_memory_injector = HeuristicMemoryInjector()
-
-def merge_heuristic_memory_reference_for_replyer(*, session_id: str, reference_info: str) -> str:
-    """供 reply 工具合并启发式记忆参考。"""
-
-    return heuristic_memory_injector.merge_reference_for_replyer(
-        session_id=session_id,
-        reference_info=reference_info,
-    )
-
