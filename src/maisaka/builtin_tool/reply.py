@@ -658,6 +658,8 @@ async def _execute_reply(
 # 剥除模型输出的 <thought>...</thought> 标签（含不配对的情况）
     reply_text = re.sub(r"<thought>.*?(?:</thought>|$)", "", reply_text, flags=re.DOTALL).strip()
     reply_text = re.sub(r"</thought>", "", reply_text).strip()
+    # 剥除方括号伪思考标签前缀：形如 [::thought ...]:: 或 [::thought ...]::
+    reply_text = re.sub(r"^\s*\[::thought[^\]]*\]\s*::\s*", "", reply_text, flags=re.IGNORECASE).strip()
 
     if not reply_text:
         reply_result.monitor_detail = build_reply_monitor_detail(reply_result)
