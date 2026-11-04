@@ -448,3 +448,14 @@ grep "工具意图重试" logs/app_*.log.jsonl | tail -20
 - **文件**：'src/A_memorix/core/utils/person_profile_service.py'（helper + 调用点一处）。
 - **授权**：用户批准（B 方案，2026-11-03）。
 - **注意**：'fact_deduplication.py:337' 另有 'temperature=0.0' 硬编码（去重链路，未见报错，暂不扩展）。
+
+## 38. Planner→Replyer 通道全面对齐上游（2026-11-04）
+
+- **背景**：§11/§30/§33/§34/§35 的隔离模式（`enable_planner_reasoning_to_replyer`、`_extract_factual_tool_results`、宿主注入启发式记忆、`【回复信息参考】` system 块）整体退役，改为完全跟随上游架构。
+- **上游现状**：`reply(msg_id, reply_reference)` 中 `reply_reference` 为**必填**；planner 的方向/事实统一经它进入 replyer，拼成 `当前想法："{reply_reference}"` 的 user 消息；`expression_intent`/`reply_style` 保留并喂给表达选择器；attention_drift 走 scenes 层（`_get_reply_scene().prompts.attention_drift_block()`）。
+- **删除**：`official_configs.enable_planner_reasoning_to_replyer` 字段、reply.py 的 `_FACTUAL_TOOL_NAMES`/`_extract_factual_tool_results`、heuristic_injector 的 `merge_reference_for_replyer`/`merge_heuristic_memory_reference_for_replyer`、generator_base 的 `reference_info` 参数链、`config/bot_config.toml` 中对应配置行。
+- **保留**（非 replyer 隔离相关）：`compaction.py` §36 容错解析（`_parse_conversation_state` + `max_summary_chars` 校验）。
+- **合并**：上游 dev 115 提交合入（`merge-test-upstream` 解冲突后并入）。`pyproject.toml`/`requirements.txt` 在 worktree 解冲突时未生效，补 `c5aefbbc0` 取上游 pin（dashboard 1.9.14 / SDK 2.20）。
+- **配套**：`data/custom_prompts/zh-CN/maisaka_replyer.prompt` 第 12 行对象名已对准新通道（`当前想法`/reply_reference）。
+- **风险**：`reply_reference` 必填——planner 若不填，`reply()` 被拒。若线上出现 reply 失败，需在 `maisaka_chat.prompt` 明确要求 planner 填写该参数。
+- **启动**：由用户手动重启（本轮未动进程）。
