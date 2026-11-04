@@ -381,7 +381,7 @@ class FactDeduplicator:
                             ensure_ascii=False,
                         ),
                     ),
-                    temperature=0.0,
+                    temperature=None,  # 不显式指定温度：新模型普遍锁定 temperature=1，硬编码 0.0 会导致 400
                     response_format=_dedup_response_format(batch, model_candidates, relations),
                 )
             )
