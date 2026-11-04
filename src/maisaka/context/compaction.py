@@ -276,8 +276,8 @@ def _parse_conversation_state(raw: str) -> ConversationState:
         raise ValueError("上下文压缩响应为空")
     try:
         return ConversationState.model_validate_json(text)
-    except ValidationError as strict_error:
-        pass
+    except ValidationError as exc:
+        strict_error = exc
 
     start = text.find("{")
     end = text.rfind("}")
