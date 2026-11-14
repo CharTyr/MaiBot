@@ -24,6 +24,7 @@ import {
   getMaimaiVersion,
   installPlugin,
   isPluginCompatible,
+  isPluginCompatibilityMode,
   uninstallPlugin,
   updatePlugin,
   type InstalledPlugin,
@@ -80,6 +81,11 @@ interface PluginMarketplacePageProps {
 }
 
 type PluginVoteOverlay = PluginVoteState & Partial<Pick<PluginStatsData, 'likes' | 'dislikes'>>
+
+function isMarketHostInCompatibilityMode(plugin: PluginInfo, version: MaimaiVersion | null): boolean {
+  const host = plugin.manifest.host_application
+  return !!version && !!host && isPluginCompatibilityMode(host.min_version, host.max_version, version)
+}
 
 const buildPluginStatsMap = (
   pluginList: PluginInfo[],
@@ -188,8 +194,8 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
     setStatsStatus('loading')
     setStatsError('')
     try {
-      // 官方清单的统计与版本来自同一快照；镜像清单独立读取一次官方统计摘要。
-      const nextStats = marketPlugins.length === 0 || (!forceRefresh && marketPlugins[0].market_data_source === 'official')
+      // 插件清单来自 CNB / GitHub，不含统计；统计单独读取一次官方统计摘要。
+      const nextStats = marketPlugins.length === 0
         ? buildPluginStatsMap(marketPlugins)
         : buildPluginStatsMap(marketPlugins, await getPluginStatsSummary(forceRefresh))
       if (requestId !== statsRequestRef.current) return
@@ -305,7 +311,7 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
     const target = plugins.find(plugin => plugin.id === intent.pluginId || plugin.manifest?.id === intent.pluginId)
     void navigate({ to: '/plugins', search: { pluginId: target?.id }, replace: true })
     if (!target) {
-      toast({ title: '未找到插件', description: '当前市场目录中没有该插件，请关闭兼容筛选后查看或刷新目录。', variant: 'destructive' })
+      toast({ title: '未找到插件', description: '当前市场目录中没有该插件，请刷新目录后重试。', variant: 'destructive' })
       return
     }
     if (target.installed) {
@@ -432,7 +438,7 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
     let isUnmounted = false
 
     const init = async () => {
-      const cachedPluginList = getCachedPluginList(showCompatibleOnly)
+      const cachedPluginList = getCachedPluginList()
       // 已点赞状态只影响按钮样式，不阻塞清单加载；本次会话内已产生的点赞结果优先
       void getPluginUserStates().then((userStates) => {
         if (!isUnmounted) {
@@ -442,7 +448,7 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
       if (cachedPluginList?.length && !isUnmounted) {
         setPlugins(cachedPluginList)
         setPluginStats(buildPluginStatsMap(cachedPluginList))
-        setStatsStatus(cachedPluginList[0].market_data_source === 'official' ? 'ready' : 'loading')
+        setStatsStatus('loading')
         setLoading(false)
         console.info('加载插件市场中：展示缓存')
       } else {
@@ -522,8 +528,8 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
               if (!isUnmounted) setMaimaiVersion(version)
               return version
             }),
-            // 市场清单与安装状态查询失败时，统一交给外层错误处理。
-            fetchPluginList({ compatibleOnly: showCompatibleOnly }).then((marketPlugins) => {
+            // 获取完整清单，由列表按本机兼容窗口筛选。查询失败时统一交给外层错误处理。
+            fetchPluginList().then((marketPlugins) => {
               if (!isUnmounted) void refreshStats(marketPlugins)
               return marketPlugins
             }),
@@ -575,15 +581,20 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
         void unsubscribeProgress()
       }
     }
-  }, [toast, showCompatibleOnly, sourceRevision, syncInstalledPlugins, refreshStats])
+  }, [toast, sourceRevision, syncInstalledPlugins, refreshStats])
 
   // 检查插件兼容性
   // 规则：
-  // 1. manifest_version === 1 的插件在麦麦 >= 1.0.0 时一律视为不兼容（旧 manifest 已不再被宿主接受）；
-  // 2. 否则若声明了 host_application 范围，则按版本范围判定。
+  // 发行版使用市场服务的校验结果，并识别官方摘要中需要查看详情的兼容模式插件。
+  // 分支优先使用服务端校验。没有服务端结果时，按 manifest 版本和 Host 范围判定。
   const checkPluginCompatibility = useCallback((plugin: PluginInfo): boolean => {
+    // 内置插件随本体发布，不使用市场中独立发行版本的兼容性限制。
+    if (plugin.builtin) return true
     if (plugin.releases?.sync_error) return false
-    if (plugin.releases?.mode === 'releases') return Boolean(plugin.releases.recommended_version)
+    if (plugin.releases?.mode === 'releases') {
+      return Boolean(plugin.releases.recommended_version)
+    }
+    if (plugin.releases?.branch_compatible !== undefined) return plugin.releases.branch_compatible
     if (!maimaiVersion) return true
 
     // manifest v1 在 1.0.0+ 麦麦上不再兼容
@@ -603,8 +614,12 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
 
   // 不兼容原因（用于 UI 提示）
   const getIncompatibleReason = useCallback((plugin: PluginInfo): string | null => {
+    if (plugin.builtin) return null
     if (plugin.releases?.sync_error) return `版本同步失败：${plugin.releases.sync_error}`
-    if (plugin.releases?.mode === 'releases' && !plugin.releases.recommended_version) return '没有兼容的稳定版本，请在插件详情查看版本列表'
+    if (plugin.releases?.mode === 'releases' && !plugin.releases.recommended_version) {
+      return '没有兼容的稳定版本，请在插件详情查看版本列表'
+    }
+    if (plugin.releases?.branch_compatible === false) return plugin.releases.branch_reasons?.join('；') || null
     if (!maimaiVersion) return null
     const manifestVersion = plugin.manifest?.manifest_version ?? 1
     if (manifestVersion <= 1 && maimaiVersion.version_major >= 1) {
@@ -655,12 +670,21 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
 
   // 获取插件状态徽章
   const getStatusBadge = useCallback((plugin: PluginInfo) => {
+    if (plugin.builtin) return null
     // 优先显示兼容性状态（已安装但不兼容也需要提示，避免用户误以为可继续更新）
     if (maimaiVersion && !checkPluginCompatibility(plugin)) {
       return (
         <Badge variant="destructive" className="gap-1">
           <AlertCircle className="h-3 w-3" />
           不兼容
+        </Badge>
+      )
+    }
+
+    if (isMarketHostInCompatibilityMode(plugin, maimaiVersion)) {
+      return (
+        <Badge variant="outline" className="border-orange-500! bg-orange-500! text-white!">
+          兼容模式
         </Badge>
       )
     }
@@ -690,7 +714,7 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
     }
 
     installDialogRef.current?.open(plugin)
-  }, [gitStatus, maimaiVersion, checkPluginCompatibility, getIncompatibleReason, toast])
+  }, [gitStatus, maimaiVersion, checkPluginCompatibility, getIncompatibleReason, handleDetail, toast])
 
   const handleLike = useCallback(async (plugin: PluginInfo) => {
     const pluginId = plugin.manifest?.id || plugin.id
@@ -934,7 +958,7 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
         variant: 'destructive',
       })
     }
-  }, [gitStatus, maimaiVersion, checkPluginCompatibility, getIncompatibleReason, toast, setPluginProgress, setCompletedPluginProgress, refreshInstalledPlugins])
+  }, [gitStatus, maimaiVersion, checkPluginCompatibility, getIncompatibleReason, handleDetail, toast, setPluginProgress, setCompletedPluginProgress, refreshInstalledPlugins])
 
   // 筛选只做一次，计数与列表使用同一数组；点赞和进度更新不触发重新筛选。
   // 兼容性依赖宿主版本；缓存也必须通过同一筛选，不能先展示全部再删掉不兼容项。
@@ -1052,7 +1076,7 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
         <Card ref={toolbarRef} data-plugin-market-toolbar="true" data-compact={toolbarPinned} className="p-4">
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
             {/* 搜索框 */}
-            <div className="relative w-full sm:max-w-md sm:flex-1">
+            <div data-tour="plugin-market-search" className="relative w-full sm:max-w-md sm:flex-1">
               <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
               <Input
                 placeholder="搜索插件..."
@@ -1303,6 +1327,7 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
       </div>
       {settingsOpen && (
         <PluginSettingsDialog
+          onDependenciesChanged={() => void refreshInstalledPlugins()}
           onClose={() => setSettingsOpen(false)}
           onSaved={() => {
             setSettingsOpen(false)
@@ -1313,6 +1338,7 @@ function PluginMarketplacePageContent({ embedded }: Required<PluginMarketplacePa
       {/* 安装对话框 */}
       <PluginInstallDialog
         ref={installDialogRef}
+        onDependenciesChanged={() => void refreshInstalledPlugins()}
         progressById={pluginProgressById}
         onResetProgress={resetCompletedPluginProgress}
         onInstall={handleInstall}

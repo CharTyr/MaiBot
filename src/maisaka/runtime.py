@@ -23,11 +23,11 @@ from src.common.data_models.message_component_data_model import (
     TextComponent,
 )
 from src.common.logger import get_logger
+from src.common.prompt_i18n import load_prompt
 from src.common.message_repository import find_messages
 from src.common.utils.utils_config import ExpressionConfigUtils, JargonConfigUtils
 from src.config.config import global_config, model_config
 from src.agent.provider import AgentToolProvider
-from src.computer.provider import ComputerToolProvider
 from src.files.provider import FileToolProvider
 from src.desktop_pet.chat_tools import ChatSessionToolProvider
 from src.desktop_pet.todo_tools import TodoToolProvider
@@ -79,6 +79,7 @@ from src.web_search.service import WebSearchService
 from src.plugin_runtime.tool_provider import PluginToolProvider
 from src.services.message_word_frequency_service import update_high_frequency_terms_from_context_messages
 
+from .tool_discovery import search_tool_specs
 from .chat_loop_service import ChatResponse, MaisakaChatLoopService
 from .reasoning_engine import MaisakaReasoningEngine
 from .subagent_tasks import SubAgentTask, SubAgentTaskManager, format_tool_usage
@@ -190,6 +191,7 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         self._consecutive_idle_count = 0
         self._current_action_tool_names: set[str] = set()
         self.discovered_tool_names: set[str] = set()
+        self._tool_search_tail_loading: bool = False
         self.deferred_tool_specs_by_name: dict[str, ToolSpec] = {}
 
         self._min_extraction_interval = 30
@@ -554,7 +556,7 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         await self._tool_registry.close()
         remove_stage_status(self.session_id)
 
-        logger.info(f"{self.log_prefix} Maisaka 运行时已停止")
+        logger.debug(f"{self.log_prefix} Maisaka 运行时已停止")
 
     def adjust_talk_frequency(self, frequency: float) -> None:
         """调整当前会话的回复频率倍率。"""
@@ -696,6 +698,7 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
             ]
         )
         visible_text = "\n".join(detail_lines)
+        proactive_trigger_message = self._prepare_task_enqueue(task_id)
         self._chat_history.append(
             InternalContextMessage(
                 raw_message=MessageSequence([TextComponent(visible_text)]),
@@ -705,7 +708,6 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
                 source_kind=f"plugin_proactive:{normalized_plugin_id}",
             )
         )
-        proactive_trigger_message = self._build_proactive_trigger_message(task_id)
         self._arm_forced_turn_state(message_id=task_id, reason="插件主动聊天任务")
         self._queue_proactive_turn(proactive_trigger_message)
         logger.info(f"{self.log_prefix} 已接收插件主动聊天任务: plugin_id={normalized_plugin_id} task_id={task_id}")
@@ -719,8 +721,8 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         self, *, source_kind: str, text: str, reason: str, images: Sequence[ImageComponent] = (),
     ) -> Dict[str, Any]:
         """本体后台任务复用真实会话上下文和正常 Planner 调度。"""
-        if not self._running:
-            raise RuntimeError("不能向已停止的聊天运行实例投递任务")
+        task_id = f"{source_kind}:{uuid.uuid4().hex}"
+        proactive_trigger_message = self._prepare_task_enqueue(task_id)
         if source_kind == "desktop_pet_screen":
             # 持续阅读只保留最近两帧用于对照，避免截图二进制随运行时间无限堆积。
             previous_frames = [message for message in self._chat_history
@@ -729,7 +731,6 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
             expired = {id(message) for message in previous_frames[:-1]}
             if expired:
                 self._chat_history[:] = [message for message in self._chat_history if id(message) not in expired]
-        task_id = f"{source_kind}:{uuid.uuid4().hex}"
         if images:
             # 内部传话没有 IM 消息头，显式给出真实附件的引用，不能让模型用传话 ID 猜工具媒体索引。
             references = [{"msg_id": to_display_message_id(task_id), "index": index} for index in range(len(images))]
@@ -737,11 +738,21 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         self._chat_history.append(InternalContextMessage(
             raw_message=MessageSequence([TextComponent(text), *images]), visible_text=text,
             timestamp=datetime.now(), message_id=task_id, source_kind=source_kind,
+            current_cycle_only=source_kind == "desktop_pet_proactive_wake",
         ))
-        self._ensure_background_tasks_running()
         self._arm_forced_turn_state(message_id=task_id, reason=reason)
-        self._queue_proactive_turn(self._build_proactive_trigger_message(task_id))
+        self._queue_proactive_turn(proactive_trigger_message)
         return {"task_id": task_id, "queued": True}
+
+    def _prepare_task_enqueue(self, task_id: str) -> SessionMessage:
+        """在修改历史前检查运行状态、构建触发消息，并确保普通消费者存活。"""
+        if not self._running:
+            raise RuntimeError("不能向已停止的聊天运行实例投递任务")
+
+        trigger_message = self._build_proactive_trigger_message(task_id)
+        # 与后续历史写入和入队同步完成，不给 stop 或 Focus 归属切换留下中途交接窗口。
+        self._ensure_background_tasks_running()
+        return trigger_message
 
     async def _stop_background_subagents(self) -> None:
         """运行时停止时终止全部后台子代理，并让观察页知道它们已被终止。"""
@@ -772,22 +783,12 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         task_preview = task.description.replace("\n", " ")
         if len(task_preview) > 200:
             task_preview = f"{task_preview[:200]}…"
-        detail_lines = [
-            f'<subagent_result id="{task.task_id}" status="{task.status}">',
-            f"你派发的子代理任务已结束。任务：{task_preview}",
-            f"工具使用：{format_tool_usage(task.tool_usage)}",
-        ]
-        if task.status == "completed":
-            detail_lines.append(f"结论：\n{task.conclusion}")
-        else:
-            detail_lines.append(f"子代理没有完成任务：{task.error_message}")
-        detail_lines.extend(
-            [
-                "请结合当前聊天自行决定是否使用这个结论，以及是否需要回复。",
-                "</subagent_result>",
-            ]
-        )
-        visible_text = "\n".join(detail_lines)
+        visible_text = load_prompt(
+            "subagent_finished", task_id=task.task_id, status=task.status,
+            task_preview=task_preview, tool_usage=format_tool_usage(task.tool_usage),
+            conclusion=task.conclusion if task.status == "completed" else "",
+            error_message=task.error_message if task.status != "completed" else "",
+        ).strip()
         self._chat_history.append(
             InternalContextMessage(
                 raw_message=MessageSequence([TextComponent(visible_text)]),
@@ -1310,7 +1311,6 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         self._tool_registry.register_provider(TodoToolProvider())
         self._tool_registry.register_provider(ExplorationToolProvider())
         self._tool_registry.register_provider(DesktopScreenToolProvider())
-        self._tool_registry.register_provider(ComputerToolProvider())
         self._tool_registry.register_provider(FileToolProvider())
         self._tool_registry.register_provider(MCPToolProvider(get_mcp_service()))
         self._chat_loop_service.set_tool_registry(self._tool_registry)
@@ -1494,16 +1494,16 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
     def build_deferred_tools_reminder(self) -> str:
         """构造供 planner 使用的 deferred tools 提示消息。"""
 
-        undiscovered_tool_specs = [
-            tool_spec
-            for tool_name, tool_spec in self.deferred_tool_specs_by_name.items()
-            if tool_name not in self.discovered_tool_names
+        # 末尾加载模式的目录不随激活改变；普通模式只列出尚未展开的工具。
+        deferred_tool_specs = [
+            spec for name, spec in self.deferred_tool_specs_by_name.items()
+            if self._tool_search_tail_loading or name not in self.discovered_tool_names
         ]
-        if not undiscovered_tool_specs:
+        if not deferred_tool_specs:
             return ""
 
         tool_lines: list[str] = []
-        for index, tool_spec in enumerate(undiscovered_tool_specs, start=1):
+        for index, tool_spec in enumerate(deferred_tool_specs, start=1):
             tool_name = tool_spec.name.strip()
             tool_description = tool_spec.description.strip()
             if tool_description:
@@ -1529,39 +1529,7 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
     ) -> list[ToolSpec]:
         """按名称或简要描述搜索 deferred tools。"""
 
-        normalized_query = " ".join(query.lower().split()).strip()
-        if not normalized_query:
-            return []
-
-        scored_matches: list[tuple[int, str, ToolSpec]] = []
-        query_terms = [term for term in normalized_query.replace("_", " ").replace("-", " ").split() if term]
-        for tool_name, tool_spec in self.deferred_tool_specs_by_name.items():
-            lower_name = tool_name.lower()
-            lower_description = tool_spec.description.lower()
-            score = 0
-
-            if normalized_query == lower_name:
-                score += 1000
-            if lower_name.startswith(normalized_query):
-                score += 300
-            if normalized_query in lower_name:
-                score += 200
-            if normalized_query in lower_description:
-                score += 100
-
-            for query_term in query_terms:
-                if query_term in lower_name:
-                    score += 25
-                if query_term in lower_description:
-                    score += 10
-
-            if score <= 0:
-                continue
-
-            scored_matches.append((score, tool_name, tool_spec))
-
-        scored_matches.sort(key=lambda item: (-item[0], item[1]))
-        return [tool_spec for _, _, tool_spec in scored_matches[: max(1, limit)]]
+        return search_tool_specs(list(self.deferred_tool_specs_by_name.values()), query, limit=limit)
 
     def discover_deferred_tools(self, tool_names: Sequence[str]) -> list[str]:
         """将指定 deferred tools 标记为已发现，并返回本次新发现的工具名。"""
@@ -1660,7 +1628,7 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         deadline = self._fixed_message_debouncer.deadline
         if deadline is not None:
             mode_label = {"fast": "快速", "natural": "自然", "steady": "沉稳"}[mode]
-            logger.info(
+            logger.debug(
                 f"{self.log_prefix} 消息防抖：档位={mode_label}，规则={reason}，"
                 f"剩余等待={max(0.0, deadline - time.monotonic()):.3f} 秒，"
                 f"待处理={self._get_pending_message_count() + 1} 条，消息编号={message.message_id}"

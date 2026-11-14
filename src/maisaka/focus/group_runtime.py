@@ -18,10 +18,18 @@ from src.common.message_repository import find_messages
 from src.common.utils.utils_config import ChatConfigUtils
 from src.config.config import global_config
 from src.core.tooling import ToolExecutionResult
+from src.llm_models.exceptions import (
+    EmptyResponseException,
+    LLMTaskTimeoutError,
+    NetworkConnectionError,
+    RespNotOkException,
+    RespParseException,
+)
 from src.llm_models.payload_content.context_item import FunctionCallItem
 from src.maisaka.chat_loop_service import ChatResponse, MaisakaChatLoopService
 from src.maisaka.context.messages import (
     ContentContextMessage,
+    InternalContextMessage,
     LLMContextMessage,
     ModelOutputContextMessage,
     ReferenceMessage,
@@ -29,7 +37,6 @@ from src.maisaka.context.messages import (
     ToolResultMessage,
     ToolResultMediaMessage,
 )
-from src.maisaka.context.emoji_candidates import EmojiCandidateMessage
 from src.maisaka.context.compaction import ContextSummaryMessage, build_context_summary
 from src.maisaka.context.post_processor import process_chat_history_after_cycle
 from src.maisaka.mode_policy import build_consecutive_wait_reminders
@@ -79,6 +86,7 @@ class FocusGroupRuntime:
         self._state = "stop"
         self._planner_started_at = 0.0
         self._planner_ended_at = 0.0
+        self._planner_retry_after_sequence: Optional[int] = None
         self._service = FocusChatLoopService(is_group_chat=True)
         self.tools = FocusToolRouter(self)
         self._store = FocusCheckpointStore(scope_id)
@@ -204,10 +212,10 @@ class FocusGroupRuntime:
 
     def add_member(self, runtime: MaisakaHeartFlowChatting) -> None:
         self.members[runtime.session_id] = runtime
-        # 恢复只属于目标聊天的工具媒体与表情编号映射，不把共享思考链送给回复器。
+        # 恢复只属于目标聊天的工具媒体，不把共享思考链送给回复器。
         for message in self.history:
             if (
-                isinstance(message, (ToolResultMediaMessage, EmojiCandidateMessage))
+                isinstance(message, ToolResultMediaMessage)
                 and message.session_id == runtime.session_id
             ):
                 runtime._chat_history.append(message)
@@ -326,6 +334,8 @@ class FocusGroupRuntime:
             last = runtime._chat_history[-1]
             if isinstance(last, ContentContextMessage) and last.message_id == trigger.message_id:
                 text = last.processed_plain_text
+                if isinstance(last, InternalContextMessage) and last.source_kind == "schedule" and self._wait_until is not None:
+                    self._finish_wait(f"{runtime.session_name} 的日程到期")
         notice = ReferenceMessage(
             content=f'<focus_event session_id="{escape(runtime.session_id, quote=True)}" '
             f'chat_name="{escape(runtime.session_name, quote=True)}">\n{text}\n</focus_event>',
@@ -370,9 +380,9 @@ class FocusGroupRuntime:
         if self._worker is None or self._worker.done():
             self._worker = asyncio.create_task(self.run())
 
-    def _set_stage(self, stage: str, detail: str) -> None:
+    def _set_stage(self, stage: str, detail: str, *, agent_state: Literal["running", "stop"] = "running") -> None:
         if self._state != "failed":
-            self._state = "running"
+            self._state = agent_state
         self._publish_monitor_stage(stage, detail)
         for runtime in self.members.values():
             runtime._agent_state = runtime._STATE_STOP if self.state == "failed" else self.state
@@ -406,8 +416,14 @@ class FocusGroupRuntime:
         action = result.metadata.get("after_reply", "continue")
         if action == "continue":
             return
-        if action == "wait":
-            seconds = result.metadata["wait_seconds"]
+        self._apply_wait_control(result, session_id)
+
+    def _apply_wait_control(self, result: ToolExecutionResult, session_id: str) -> None:
+        """将显式 wait 和回复后的暂停统一应用到整个共享组。"""
+        if not result.success:
+            return
+        seconds = result.metadata["wait_seconds"]
+        if seconds is not None:
             self._consecutive_waits += 1
             self._wait_until = time.time() + seconds
             self._wait_session_id = session_id
@@ -447,6 +463,14 @@ class FocusGroupRuntime:
     async def run(self) -> None:
         try:
             while not self._closed and self.members:
+                if self._planner_retry_after_sequence is not None:
+                    # 失败请求没有确认输入进度，不能因旧输入仍未处理而立即重试。
+                    # 请求期间到达的新输入也能触发下一轮，无需再等一条消息。
+                    if self._sequence <= self._planner_retry_after_sequence:
+                        self._event.clear()
+                        await self._event.wait()
+                        continue
+                    self._planner_retry_after_sequence = None
                 if self._wait_until is not None:
                     self._set_stage("等待", "整组暂停，@ 可以提前唤醒")
                     remaining = max(0.0, self._wait_until - time.time())
@@ -502,14 +526,31 @@ class FocusGroupRuntime:
             self._set_stage("Planner", f"汇合 {len(self.members)} 个聊天，等待模型响应")
             started = time.time()
             self._planner_started_at = started
-            response = await self._service.chat_loop_step(
-                history,
-                tool_definitions=self.tools.definitions(),
-                injected_user_messages=[self._roster(), self.tools.deferred_notice(), *references],
-                tail_user_messages=build_consecutive_wait_reminders(self._consecutive_waits),
-                max_context_size=max(self.max_context_size, sum(message.count_in_context for message in history) + 1),
-                logical_turn_id=logical_turn_id,
-            )
+            request_sequence = self._sequence
+            try:
+                response = await self._service.chat_loop_step(
+                    history,
+                    tool_definitions=self.tools.definitions(),
+                    injected_user_messages=[self._roster(), self.tools.deferred_notice(), *references],
+                    tail_user_messages=build_consecutive_wait_reminders(self._consecutive_waits),
+                    max_context_size=max(self.max_context_size, sum(message.count_in_context for message in history) + 1),
+                    logical_turn_id=logical_turn_id,
+                )
+            except (
+                EmptyResponseException,
+                LLMTaskTimeoutError,
+                NetworkConnectionError,
+                RespNotOkException,
+                RespParseException,
+            ) as exc:
+                self._planner_ended_at = time.time()
+                self._service.planner_request_snapshot = None
+                self._planner_retry_after_sequence = request_sequence
+                self._set_stage("请求失败", f"输入已保留，等待新消息后继续；{exc}", agent_state="stop")
+                logger.exception(f"Focus 共享 Planner 请求失败，等待新输入: scope={self.scope_id}")
+                # 只恢复已知模型请求失败；保存或上下文一致性错误仍由外层停止并完整报告。
+                await self.checkpoint()
+                return
             self._planner_ended_at = time.time()
             if generation != self._generation or self._closed:
                 self._service.planner_request_snapshot = None
@@ -613,10 +654,19 @@ class FocusGroupRuntime:
                     response.content or "",
                 )
                 if runtime is not None:
-                    if result.metadata.get("after_reply") != "wait":
+                    is_timed_wait = (
+                        spec is not None
+                        and spec.provider_name == "maisaka_builtin"
+                        and spec.name in {"reply", "wait"}
+                        and result.success
+                        and result.metadata.get("wait_seconds") is not None
+                    )
+                    if not is_timed_wait:
                         self._consecutive_waits = 0
                     if spec is not None and spec.provider_name == "maisaka_builtin" and spec.name == "reply":
                         self._apply_reply_control(result, runtime.session_id)
+                    elif spec is not None and spec.provider_name == "maisaka_builtin" and spec.name == "wait":
+                        self._apply_wait_control(result, runtime.session_id)
                     await runtime._reasoning_engine._record_tool_execution_effects(invocation, result, spec)
                     raw_content = result.get_history_content()
                     if global_config.capabilities.tool_result_condense and should_condense_tool_result(
@@ -650,9 +700,6 @@ class FocusGroupRuntime:
                 media = runtime._chat_history[before_media:]
                 self._post_messages.extend(media)
                 post = [message for message in result.post_history_messages if isinstance(message, LLMContextMessage)]
-                for message in post:
-                    if isinstance(message, EmojiCandidateMessage):
-                        message.session_id = runtime.session_id
                 runtime._chat_history.extend(post)
                 self._post_messages.extend(post)
             item = {
