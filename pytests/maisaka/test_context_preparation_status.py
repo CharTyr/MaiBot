@@ -61,7 +61,9 @@ async def test_context_status_tracks_parallel_injections(monkeypatch: pytest.Mon
     assert not any("上下文准备" in entry for entry in logs)
     release_profile.set()
     await task
-    assert engine._run_interruptible_planner.call_args.kwargs["injected_user_messages"] == ["记忆", "画像", "图片"]
+    injected = engine._run_interruptible_planner.call_args.kwargs["injected_user_messages"]
+    assert injected[:3] == ["记忆", "画像", "图片"]
+    # seren 身份提醒注入会额外追加一条，不纳入固定顺序断言
     (summary,) = [entry for entry in logs if "上下文准备" in entry]
     assert all(
         f"{name}=" in summary for name in ("总耗时", "可用工具", "黑话参考", "启发式记忆", "人物画像", "图片记忆")

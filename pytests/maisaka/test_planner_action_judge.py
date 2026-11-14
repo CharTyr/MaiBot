@@ -331,7 +331,7 @@ async def test_service_preview_and_execution_receive_the_same_completed_call(
     engine._handle_tool_calls = AsyncMock(return_value=(True, "reply:wait:end", [], []))
     state = CycleRuntimeState()
     assert await engine._handle_planner_response_actions(
-        response=response, cycle_detail=SimpleNamespace(time_records={}), state=state, planner_extra_lines=[],
+        response=response, anchor_message=None, cycle_detail=SimpleNamespace(time_records={}), state=state, planner_extra_lines=[],
     )
     if answer == "reply":
         assert engine._handle_tool_calls.await_args.args[0][0].call_id == response.tool_calls[0].call_id

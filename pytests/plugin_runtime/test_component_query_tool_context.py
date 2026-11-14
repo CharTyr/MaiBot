@@ -47,7 +47,7 @@ def test_tool_payload_rejects_undeclared_identity_arguments() -> None:
     )
 
     with pytest.raises(ValueError, match="插件工具包含未声明参数: user_id"):
-        ComponentQueryService._build_tool_invocation_payload(entry, invocation, context)
+        ComponentQueryService._build_tool_invocation_payload(invocation, context, entry=entry)
 
 
 def test_tool_payload_uses_host_context_for_undeclared_context_fields() -> None:
@@ -63,7 +63,7 @@ def test_tool_payload_uses_host_context_for_undeclared_context_fields() -> None:
         platform="qq",
     )
 
-    payload = ComponentQueryService._build_tool_invocation_payload(entry, invocation, context)
+    payload = ComponentQueryService._build_tool_invocation_payload(invocation, context, entry=entry)
 
     assert payload == {
         "query": "以前的链接",
@@ -95,7 +95,7 @@ def test_tool_payload_uses_anchor_message_identity_for_group_chat() -> None:
         metadata={"anchor_message": anchor_message},
     )
 
-    payload = ComponentQueryService._build_tool_invocation_payload(entry, invocation, context)
+    payload = ComponentQueryService._build_tool_invocation_payload(invocation, context, entry=entry)
 
     assert payload["user_id"] == "real-user"
     assert payload["group_id"] == "real-group"

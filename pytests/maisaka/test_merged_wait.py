@@ -166,7 +166,7 @@ async def test_ordinary_reply_pause_cancels_later_tools_and_keeps_failures_runni
 
     engine._append_tool_display_results = display
     calls = [SimpleNamespace(func_name=name, call_id=name) for name in ("reply", "query_memory")]
-    paused, reason, _, _ = await engine._handle_tool_calls(calls, "test", SimpleNamespace(), CycleRuntimeState())
+    paused, reason, _, _ = await engine._handle_tool_calls(calls, "test", SimpleNamespace(), SimpleNamespace(), CycleRuntimeState())
     assert paused is success
     assert invoke.await_count == (1 if success else 2)
     if success and seconds is None:

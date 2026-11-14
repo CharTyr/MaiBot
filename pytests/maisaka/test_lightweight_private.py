@@ -81,6 +81,7 @@ async def test_plain_guidance_runs_supplement_and_stops(monkeypatch: pytest.Monk
         chat_stream=SimpleNamespace(is_group_session=False),
         _update_stage_status=Mock(), _end_planner_continuation=Mock(),
         _reset_consecutive_wait_count=Mock(), _enter_stop_state=Mock(),
+        _max_internal_rounds=30, expand_message_id_aliases=Mock(return_value=None),
     )
     engine = MaisakaReasoningEngine(runtime)
     engine._turn_lightweight_private = True
@@ -97,11 +98,11 @@ async def test_plain_guidance_runs_supplement_and_stops(monkeypatch: pytest.Monk
 
     execute = AsyncMock(side_effect=run_reply)
     monkeypatch.setattr("src.maisaka.reasoning_engine.execute_reply", execute)
-    response = SimpleNamespace(tool_calls=[], raw_messages=[], prompt_html_uri="")
+    response = SimpleNamespace(tool_calls=[], raw_messages=[], prompt_html_uri="", content="", reasoning="")
     target = SimpleNamespace(message_id="message-1")
     state = CycleRuntimeState(reply_target_message=target, response=response)
     assert await engine._handle_planner_response_actions(
-        response=response, cycle_detail=SimpleNamespace(time_records={}), state=state, planner_extra_lines=[],
+        response=response, anchor_message=None, cycle_detail=SimpleNamespace(time_records={}), state=state, planner_extra_lines=[],
     )
     supplement.assert_awaited_once_with(snapshot, "回应用户的问候", "real-session", False)
     assert execute.await_args.kwargs["target_message"] is target
@@ -136,7 +137,7 @@ async def test_untimed_wait_ends_lightweight_turn_without_reply() -> None:
     response = SimpleNamespace(tool_calls=[SimpleNamespace(func_name="wait", call_id="wait-1", args={})], raw_messages=[])
     state = CycleRuntimeState()
     assert await engine._handle_planner_response_actions(
-        response=response, cycle_detail=SimpleNamespace(time_records={}), state=state, planner_extra_lines=[],
+        response=response, anchor_message=None, cycle_detail=SimpleNamespace(time_records={}), state=state, planner_extra_lines=[],
     )
     engine._handle_tool_calls.assert_not_awaited()
     runtime._enter_stop_state.assert_called_once()
@@ -186,7 +187,7 @@ async def test_execution_rejects_unavailable_but_allows_multiple_calls(names: Li
 
     engine._append_tool_display_results = record_display
     calls = [SimpleNamespace(func_name=name, call_id=str(index)) for index, name in enumerate(names)]
-    pause, _, _, results = await engine._handle_tool_calls(calls, "", None, CycleRuntimeState())
+    pause, _, _, results = await engine._handle_tool_calls(calls, "", None, SimpleNamespace(), CycleRuntimeState())
     assert not pause
     assert [call.args[0].tool_name for call in invoke.await_args_list] == executed
     assert [result["success"] for result in results] == [name == "query_memory" for name in names]
