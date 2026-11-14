@@ -34,7 +34,8 @@ _active_main_task: asyncio.Task[None] | None = None
 _shutdown_signal_count: int = 0
 _shutdown_task: asyncio.Task[bool] | None = None
 _shutdown_deadline: float | None = None
-SHUTDOWN_TIMEOUT = 50.0  # 为宿主 60 秒的 Worker 关闭预算保留余量。
+SHUTDOWN_TIMEOUT = 60.0  # 宿主默认等待 75 秒，预留 15 秒用于进程树回收。
+PLUGIN_SHUTDOWN_TIMEOUT = 10.0
 IMAGE_SYNC_TIMEOUT = 5.0
 MEMORY_WRITER_TIMEOUT = 5.0
 MEMORY_KERNEL_TIMEOUT = 30.0
@@ -198,8 +199,9 @@ def easter_egg():
 async def graceful_shutdown(main_system: MainSystem | None = None) -> bool:
     global _shutdown_deadline
     shutdown_deadline = time.monotonic() + SHUTDOWN_TIMEOUT
-    # 前置关闭（含图片同步）共享 10 秒，不能挤占写入者、内核和最终任务清理的预算。
-    _shutdown_deadline = shutdown_deadline - MEMORY_WRITER_TIMEOUT - MEMORY_KERNEL_TIMEOUT - FINAL_CLEANUP_TIMEOUT
+    # 插件组有独立预算；前置步骤不能挤占它及记忆写入、内核和最终清理。
+    _shutdown_deadline = (shutdown_deadline - PLUGIN_SHUTDOWN_TIMEOUT - MEMORY_WRITER_TIMEOUT
+                          - MEMORY_KERNEL_TIMEOUT - FINAL_CLEANUP_TIMEOUT)
     try:
         request_shutdown("graceful_shutdown")
         report_phase("stopping")
@@ -263,13 +265,15 @@ async def graceful_shutdown(main_system: MainSystem | None = None) -> bool:
             and success
         )
 
+        # 单独释放插件预算，避免前置步骤耗尽后立即取消两个插件组。
+        _shutdown_deadline += PLUGIN_SHUTDOWN_TIMEOUT
         # 停止新版本插件运行时
         from src.plugin_runtime.integration import get_plugin_runtime_manager
 
         success = (
             await _await_shutdown_step(
                 get_plugin_runtime_manager().stop(),
-                timeout=8.0,
+                timeout=PLUGIN_SHUTDOWN_TIMEOUT,
                 step_name="停止插件运行时",
             )
             and success

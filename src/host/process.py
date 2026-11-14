@@ -173,6 +173,25 @@ class ManagedProcess:
         self.forced = True
         self.stop_error = message if self.stop_error is None else f"{self.stop_error}; {message}"
 
+    def _process_tree_details(self) -> str:
+        """Best-effort process identity snapshot; never prevent tree cleanup."""
+        try:
+            if self._job is not None:
+                processes = self._job.live_processes()
+                return "; ".join(f"PID={pid} 程序={path}" for pid, path in processes.items()) or "无可见进程"
+            result = subprocess.run(
+                ["ps", "-eo", "pid=,pgid=,args="], capture_output=True,
+                text=True, errors="replace", timeout=2, check=True,
+            )
+            entries = []
+            for line in result.stdout.splitlines():
+                fields = line.strip().split(None, 2)
+                if len(fields) == 3 and fields[1].isdigit() and int(fields[1]) == self.pid:
+                    entries.append(f"PID={fields[0]} 命令={fields[2][:512]}")
+            return "; ".join(entries) or "无可见进程"
+        except Exception as exc:
+            return f"进程身份采集失败: {type(exc).__name__}"
+
     def _terminate_tree(self) -> None:
         with self._tree_lock:
             if self._tree_closed:
@@ -203,7 +222,7 @@ class ManagedProcess:
                         os.killpg(self.pid, 0)
                     except ProcessLookupError:
                         return
-                    self._record_forced("主进程退出后仍有子进程存活，已强制回收进程树")
+                    self._record_forced(f"主进程退出后仍有子进程存活，已强制回收进程树: {self._process_tree_details()}")
                     os.killpg(self.pid, signal.SIGKILL)
                     deadline = time.monotonic() + 5
                     while True:
@@ -241,14 +260,16 @@ class ManagedProcess:
                     await asyncio.to_thread(request_process_stop, self._process)
                 except (BrokenPipeError, OSError) as exc:
                     if self.returncode is None:
-                        self._record_forced(f"停止控制管道不可用: {exc}")
+                        details = await asyncio.to_thread(self._process_tree_details)
+                        self._record_forced(f"停止控制管道不可用: {exc}; {details}")
                         await asyncio.to_thread(self._terminate_tree)
             try:
                 return await asyncio.wait_for(asyncio.shield(self._wait_task), timeout)
             except asyncio.TimeoutError:
                 if self._wait_task.done():
                     return self._wait_task.result()  # 回收本身的超时应原样暴露，不误报成停止等待超时。
-                self._record_forced(f"优雅停止超过 {timeout:g} 秒，已强制终止进程树")
+                details = await asyncio.to_thread(self._process_tree_details)
+                self._record_forced(f"优雅停止超过 {timeout:g} 秒，已强制终止进程树: {details}")
                 await asyncio.to_thread(self._terminate_tree)
                 return await asyncio.wait_for(asyncio.shield(self._wait_task), 6)
 
