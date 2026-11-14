@@ -459,3 +459,22 @@ grep "工具意图重试" logs/app_*.log.jsonl | tail -20
 - **配套**：`data/custom_prompts/zh-CN/maisaka_replyer.prompt` 第 12 行对象名已对准新通道（`当前想法`/reply_reference）。
 - **风险**：`reply_reference` 必填——planner 若不填，`reply()` 被拒。若线上出现 reply 失败，需在 `maisaka_chat.prompt` 明确要求 planner 填写该参数。
 - **启动**：由用户手动重启（本轮未动进程）。
+
+## 2026-11-14 sync 记录
+
+- 上游 174 commits（1.3.16→1.4.4，MaiCore 1.4.4，Dashboard 1.10.4.dev20261114600，SDK 2.22.1）
+- 冲突 9 文件：
+  - `AGENTS.md` → seren 头部 + 上游压缩规范正文
+  - `src/A_memorix/core/utils/fact_deduplication.py` → 保 `temperature=None`（§37 同语义：新模型普遍锁定温度）；**上游已删 `_dedup_response_format` 助手与 `response_format` 参数，同步移除调用**
+  - `src/llm_models/model_client/openai_client.py` → 保 §7/§8 `_normalize_message_role_sequence`；`_convert_assistant_item_group` 采用上游 `reasoning_scope` 新签名
+  - `src/maisaka/builtin_tool/context.py` → import 合并：`import re` + `b64decode` + 上游 `asdict`
+  - `src/maisaka/builtin_tool/reply.py` → take upstream import `InternalContextMessage`（§16 thought 清洗仍自动合入保留）
+  - `src/maisaka/context/compaction.py` → 保 §36 容错解析（`_strip_code_fence`/`_escape_stray_quotes`/`_parse_conversation_state`）；结构跟上游拆出 `_generate_compaction_summary` + `build_context_summary` 重试语义；**删 `max_summary_chars` 孤儿校验**（配置项在 2026-11-04 合并时已丢失，HEAD 本来就 NameError 潜在态）
+  - `src/maisaka/reasoning_engine.py` → import 合并 `json` + `re`；§21 工具意图检测保留（`_tool_intent_retry_count`、`PLANNER_TOOL_HINT`）
+  - `src/plugin_runtime/component_query.py` → 结构跟上游（`legacy_action` flag 取代 `entry.invoke_method` 特判）；保 §24 schema 校验 + `protected_context_fields`；`entry` 改为可选 kwarg（legacy 调用点不传），测试调用同步更新
+  - `src/plugin_runtime/host/supervisor.py` → §31 `stdout=PIPE` + `[runner-stdout]` 保留，并入上游 `python_environment(env)`
+- 自动合入保留：§12 AT 正则、§25 `busy_timeout`、§27 `llm.generate_for_image`、§2 东雪莲 fallback、§30 真实聊天表达回退（`expression_selector` 的 `reply_message`/`chat_history` 参数链自动合入）、A_Memorix `disable_dimension_control`、planner_messages `(@了你)` 前缀、heartflow `is_mentioned_bot`
+- 测试跟进：`test_merged_wait`/`test_lightweight_private`/`test_planner_action_judge`/`test_wait_message_policy` 补 `anchor_message`/`state`；`test_component_query_tool_context` 改 `entry=` kwarg；`test_context_preparation_status` 断言放宽容纳身份提醒注入；删除 `test_reply_tool_fact_only_isolation.py`、`test_replyer_reference_info_assembly.py`（§30/§33 已退役）
+- 结果：`pytests/maisaka + pytests/plugin_runtime` → **804 passed / 10 failed**（5 项上游基线：clipboard×2、platform_scope×3；2 项 image_memory 配置关闭；2 项 super_creative ru/fr 对照 live custom prompt 行数差异）
+- Dashboard：官方 wheel `1.10.4.dev20261114600` 已发布，直接重装，未本地 build。`uv sync --inexact --frozen` 补 qrcode/pycryptodome/rlottie-python 等新依赖。
+- 备份分支 `backup/pre-sync-20261114-1654`。合并后用户自行重启。
