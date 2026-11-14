@@ -180,14 +180,14 @@ class ManagedProcess:
                 processes = self._job.live_processes()
                 return "; ".join(f"PID={pid} 程序={path}" for pid, path in processes.items()) or "无可见进程"
             result = subprocess.run(
-                ["ps", "-eo", "pid=,pgid=,args="], capture_output=True,
+                ["ps", "-eo", "pid=,pgid=,comm="], capture_output=True,
                 text=True, errors="replace", timeout=2, check=True,
             )
             entries = []
             for line in result.stdout.splitlines():
                 fields = line.strip().split(None, 2)
                 if len(fields) == 3 and fields[1].isdigit() and int(fields[1]) == self.pid:
-                    entries.append(f"PID={fields[0]} 命令={fields[2][:512]}")
+                    entries.append(f"PID={fields[0]} 程序={fields[2][:512]}")
             return "; ".join(entries) or "无可见进程"
         except Exception as exc:
             return f"进程身份采集失败: {type(exc).__name__}"

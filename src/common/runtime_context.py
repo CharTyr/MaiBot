@@ -16,7 +16,7 @@ RUNTIME_CONTEXT_ENV = "MAIBOT_RUNTIME_CONTEXT"
 # Worker 以此退出码请求宿主重新拉起自己。
 RESTART_EXIT_CODE = 42
 # Worker 自身的关闭预算；宿主在此基础上留出余量后才强制回收进程树。
-WORKER_SHUTDOWN_TIMEOUT = 60.0
+WORKER_SHUTDOWN_TIMEOUT = 75.0
 _BOT_ID = re.compile(r"[0-9a-f]{32}")
 
 Phase = Literal["starting", "migrating", "ready", "stopping"]

@@ -12,7 +12,7 @@ import sys
 import time
 import traceback
 
-from src.common.runtime_context import RUNTIME_CONTEXT_ENV
+from src.common.runtime_context import RUNTIME_CONTEXT_ENV, WORKER_SHUTDOWN_TIMEOUT
 
 
 # 1.3.19 在线更新后仍由旧 Runner 执行本入口，须在加载 Bot 组件前交给新宿主。
@@ -34,8 +34,8 @@ _active_main_task: asyncio.Task[None] | None = None
 _shutdown_signal_count: int = 0
 _shutdown_task: asyncio.Task[bool] | None = None
 _shutdown_deadline: float | None = None
-SHUTDOWN_TIMEOUT = 60.0  # 宿主默认等待 75 秒，预留 15 秒用于进程树回收。
-PLUGIN_SHUTDOWN_TIMEOUT = 10.0
+SHUTDOWN_TIMEOUT = WORKER_SHUTDOWN_TIMEOUT  # 宿主额外保留 15 秒回收进程树。
+PLUGIN_SHUTDOWN_TIMEOUT = 25.0
 IMAGE_SYNC_TIMEOUT = 5.0
 MEMORY_WRITER_TIMEOUT = 5.0
 MEMORY_KERNEL_TIMEOUT = 30.0

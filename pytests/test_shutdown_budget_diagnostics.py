@@ -23,22 +23,25 @@ def test_plugin_budget_is_reserved_after_exhausted_presteps():
     increment = next(n for n in body if isinstance(n, ast.AugAssign) and isinstance(n.value, ast.Name) and n.value.id == 'PLUGIN_SHUTDOWN_TIMEOUT')
     module = ast.fix_missing_locations(ast.Module(body=setup, type_ignores=[]))
     clock = SimpleNamespace(monotonic=lambda: 100.0)
-    ns = dict(constants, time=clock)
+    from src.common.runtime_context import WORKER_SHUTDOWN_TIMEOUT
+    ns = dict(constants, time=clock, SHUTDOWN_TIMEOUT=WORKER_SHUTDOWN_TIMEOUT)
     exec(compile(module, '<deadline>', 'exec'), ns)
     pre_deadline = ns['_shutdown_deadline']
     clock.monotonic = lambda: pre_deadline
     exec(compile(ast.fix_missing_locations(ast.Module(body=[increment], type_ignores=[])), '<advance>', 'exec'), ns)
-    assert ns['_shutdown_deadline'] - clock.monotonic() == constants['PLUGIN_SHUTDOWN_TIMEOUT'] == 10.0
+    assert ns['_shutdown_deadline'] - clock.monotonic() == constants['PLUGIN_SHUTDOWN_TIMEOUT'] == 25.0
     assert ns['shutdown_deadline'] - ns['_shutdown_deadline'] == 40.0
-    assert constants['SHUTDOWN_TIMEOUT'] + 15.0 == 75.0
+    assert ns['SHUTDOWN_TIMEOUT'] + 15.0 == 90.0
 
 
-def test_posix_group_snapshot_filters_pid_and_keeps_command(monkeypatch):
+def test_posix_group_snapshot_filters_pid_and_never_requests_args(monkeypatch):
     process = object.__new__(ManagedProcess)
     process._process = SimpleNamespace(pid=42)
     process._job = None
-    monkeypatch.setattr(subprocess, 'run', lambda *a, **k: SimpleNamespace(stdout=' 42 42 worker\n 71 42 chromium --type=renderer\n 88 88 other\n'))
-    assert process._process_tree_details() == 'PID=42 命令=worker; PID=71 命令=chromium --type=renderer'
+    ps = MagicMock(return_value=SimpleNamespace(stdout=' 42 42 worker\n 71 42 chromium\n 88 88 other\n'))
+    monkeypatch.setattr(subprocess, 'run', ps)
+    assert process._process_tree_details() == 'PID=42 程序=worker; PID=71 程序=chromium'
+    assert ps.call_args.args[0] == ['ps', '-eo', 'pid=,pgid=,comm=']
     monkeypatch.setattr(subprocess, 'run', MagicMock(side_effect=OSError('no ps')))
     assert '采集失败: OSError' in process._process_tree_details()
 

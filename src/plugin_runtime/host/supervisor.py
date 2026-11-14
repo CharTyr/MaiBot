@@ -2085,9 +2085,13 @@ class PluginRunnerSupervisor:
             return
 
         shutdown_requested = is_shutdown_requested()
-        drain_timeout_ms = 1500 if shutdown_requested else ShutdownPayload().drain_timeout_ms
-        terminate_timeout_sec = 2.0 if shutdown_requested else 5.0
-        kill_timeout_sec = 1.0 if shutdown_requested else 5.0
+        # 整体关停有 25 秒插件阶段，留出 prepare、进程回收和管理器清理的余量；
+        # shutdown RPC 期间 Runner 串行执行全部 on_unload，不可只给 1.5 秒。
+        drain_timeout_ms = 18000 if shutdown_requested else ShutdownPayload().drain_timeout_ms
+        prepare_timeout_ms = 1000 if shutdown_requested else drain_timeout_ms
+        exit_timeout_sec = 1.0 if shutdown_requested else max(drain_timeout_ms / 1000.0, 1.0)
+        terminate_timeout_sec = 1.0 if shutdown_requested else 5.0
+        kill_timeout_sec = 0.5 if shutdown_requested else 5.0
         payload = ShutdownPayload(reason=reason, drain_timeout_ms=drain_timeout_ms)
         self._logger.debug(f"准备关闭 Runner: reason={reason}")
 
@@ -2096,7 +2100,7 @@ class PluginRunnerSupervisor:
                 await self._rpc_server.send_request(
                     "plugin.prepare_shutdown",
                     payload=payload.model_dump(),
-                    timeout_ms=payload.drain_timeout_ms,
+                    timeout_ms=prepare_timeout_ms,
                 )
             except Exception as exc:
                 self._logger.warning(f"Runner prepare_shutdown 请求失败: reason={reason} error={exc}")
@@ -2127,7 +2131,7 @@ class PluginRunnerSupervisor:
 
         if process.returncode is None:
             try:
-                await asyncio.wait_for(process.wait(), timeout=max(payload.drain_timeout_ms / 1000.0, 1.0))
+                await asyncio.wait_for(process.wait(), timeout=exit_timeout_sec)
             except asyncio.TimeoutError:
                 self._logger.warning("Runner 优雅退出超时，尝试 terminate")
                 process.terminate()
