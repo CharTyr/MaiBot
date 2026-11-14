@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field, field_validator
 import asyncio
 import json
 import numpy as np
+import re
 import sqlite3
 
 from src.common.data_models.embedding_service_data_models import EmbeddingResult
@@ -147,6 +148,12 @@ def _save_tags(emoji_hash: str, tags: EmojiTags) -> None:
         connection.execute("INSERT OR REPLACE INTO emoji_tags VALUES (?, ?)", (emoji_hash, tags.model_dump_json()))
 
 
+def _parse_emoji_tags(response: str) -> EmojiTags:
+    """仅兼容完整 JSON 后多出的孤立结束围栏，仍严格校验 JSON 和标签。"""
+    text = response.strip()
+    if not text.startswith("```"):
+        text = re.sub(r"\r?\n```[ \t]*\Z", "", text)
+    return validate_llm_json(text, EmojiTags)
 async def _index_emoji(emoji: MaiEmoji, config_key: Optional[str]) -> None:
     tags = await asyncio.to_thread(get_emoji_tags, emoji.file_hash)
     if tags is None and _is_vlm_task_configured():
@@ -154,7 +161,7 @@ async def _index_emoji(emoji: MaiEmoji, config_key: Optional[str]) -> None:
             tags = await asyncio.to_thread(get_emoji_tags, emoji.file_hash)
             if tags is None:
                 raw = await emoji_manager.analyze_emoji_image(emoji, "emoji_grouped_tags")
-                tags = validate_llm_json(raw, EmojiTags)
+                tags = _parse_emoji_tags(raw)
                 await asyncio.to_thread(_save_tags, emoji.file_hash, tags)
     if config_key and tags is not None:
         for axis, label in tags.embedding_texts().items():
