@@ -478,3 +478,14 @@ grep "工具意图重试" logs/app_*.log.jsonl | tail -20
 - 结果：`pytests/maisaka + pytests/plugin_runtime` → **804 passed / 10 failed**（5 项上游基线：clipboard×2、platform_scope×3；2 项 image_memory 配置关闭；2 项 super_creative ru/fr 对照 live custom prompt 行数差异）
 - Dashboard：官方 wheel `1.10.4.dev20261114600` 已发布，直接重装，未本地 build。`uv sync --inexact --frozen` 补 qrcode/pycryptodome/rlottie-python 等新依赖。
 - 备份分支 `backup/pre-sync-20261114-1654`。合并后用户自行重启。
+
+## 表情语义标签 JSON 尾部围栏兼容（2026-11-14）
+- `079dcf7b5`：仅表情语义回填入口兼容完整 JSON 后孤立的结束代码围栏；仍严格校验 JSON 和标签，未改通用解析器。
+- 离线测试 `pytests/image_sys_test/test_emoji_semantic_json.py` 与 `pytests/maisaka/test_emoji_attachment.py`：19 passed；模拟模型响应，未调用真实模型。
+- 未重启 MaiBot；宿主变更须用户自行重启后生效。此记录留给父代理统一提交。
+
+## 2026-11-14 插件关停预算与诊断修复
+
+- 59b434f18、207e8cc76：插件关停阶段 25 秒，正常关机 Runner shutdown RPC 18 秒，预留退出与强制回收时间；Worker 总预算 75 秒，宿主另留 15 秒。
+- 异常进程组日志仅记录 PID 和进程名，不记录命令行参数，避免泄露凭据；残留进程具体身份仍待下次关机验证。
+- 离线回归：表情解析、附件、关停预算和 Runner 关停共 24 项通过；未启停 MaiBot。
