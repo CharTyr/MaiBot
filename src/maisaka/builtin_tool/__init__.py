@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Dict, List, Literal, Optional
 
 from src.config.config import global_config, model_config
+from src.config.image_memory import is_image_memory_enabled
 from src.core.tooling import ToolAvailabilityContext, ToolExecutionContext, ToolExecutionResult, ToolInvocation, ToolSpec
 from src.llm_models.payload_content.tool_option import ToolDefinitionInput
 
@@ -59,7 +60,13 @@ class BuiltinToolEntry:
     def build_spec(self, context: Optional[ToolAvailabilityContext] = None) -> ToolSpec:
         """生成带统一可见性元数据的工具声明。"""
 
-        tool_spec = deepcopy(get_reply_tool_spec(context) if self.name == "reply" else self.get_spec())
+        if self.name == "reply":
+            tool_spec = get_reply_tool_spec(context)
+        elif self.name == "schedule":
+            tool_spec = get_schedule_tool_spec(context)
+        else:
+            tool_spec = self.get_spec()
+        tool_spec = deepcopy(tool_spec)
         tool_spec.metadata["builtin_stage"] = self.stage
         tool_spec.metadata["visibility"] = self.visibility
         return tool_spec
@@ -80,7 +87,7 @@ def _get_query_person_profile_tool_spec() -> ToolSpec:
 
 
 def _get_query_image_memory_tool_spec() -> ToolSpec:
-    return get_query_image_memory_tool_spec(enabled=bool(global_config.a_memorix.image_memory.enabled))
+    return get_query_image_memory_tool_spec(enabled=is_image_memory_enabled())
 
 
 BUILTIN_TOOL_ENTRIES: List[BuiltinToolEntry] = [
