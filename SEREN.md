@@ -489,3 +489,17 @@ grep "工具意图重试" logs/app_*.log.jsonl | tail -20
 - 59b434f18、207e8cc76：插件关停阶段 25 秒，正常关机 Runner shutdown RPC 18 秒，预留退出与强制回收时间；Worker 总预算 75 秒，宿主另留 15 秒。
 - 异常进程组日志仅记录 PID 和进程名，不记录命令行参数，避免泄露凭据；残留进程具体身份仍待下次关机验证。
 - 离线回归：表情解析、附件、关停预算和 Runner 关停共 24 项通过；未启停 MaiBot。
+
+
+## 2026-11-15 上游同步：dev → seren（1.4.4 → 1.4.6，61 commits）
+
+- 合并提交 `3ae81a457`。范围：轻量私聊移除（独立私聊 Planner 模板）、Prompt 按模块重组目录（`prompts/<lang>/instructions/{agent,desktop_pet,memory,...}/`）、表情包语义选择加权抽样+使用冷却、回复后处理括号清理可配置（`response_post_process.remove_bracket_content`）、聊天日程与主人桌宠待办工具、插件市场修复、宿主实例目录初始化前置、Dashboard 1.10.5。
+- 冲突 4 项（2 内容 + 2 modify/delete）：
+  - `src/chat/utils/utils.py` → 保 §媒体占位符剥离（上游无此特性）；括号清理改为跟上游的 `remove_bracket_content` 配置开关
+  - `src/emoji_system/semantic_match.py` → import 合并：`random`（上游加权抽样）+ `re`（§表情 JSON 尾部围栏兼容，两特性共存互不冲突）
+  - `pytests/maisaka/test_lightweight_private.py`、`test_planner_action_judge.py` → 随上游删除（轻量私聊模块已移除，测试失去意义）
+- 自动合入保留：全部 § 特性未受影响；表情围栏兼容与上游加权抽样功能正交
+- 测试：`pytests/maisaka + pytests/plugin_runtime` → **683 passed / 7 failed / 50 errors**，全部归因上游基线（origin/dev worktree 对照同挂）：market_capabilities 50 errors（测试 monkeypatch `documents.get_instance_root` 但上游模块已无该属性，上游自身测试残缺）、platform_scope×3、clipboard×2、super_creative ru/fr×2（live custom prompt 差异，非合并引入）
+- Dashboard：官方 `maibot-dashboard==1.10.5` wheel 已装（`--no-deps` 保持 frozen 环境）；`uv sync --inexact --frozen` 升级本地 maibot 1.4.4→1.4.6
+- 热重载兼容：`host/model_catalog.toml` 的 gpt-6-luna `send_temperature=false` 修复不受合并影响（宿主配置非仓库文件）
+- 用户自行重启生效；重启前运行中实例仍为旧代码。
