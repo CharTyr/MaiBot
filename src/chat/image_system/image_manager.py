@@ -47,6 +47,47 @@ def _is_vlm_task_configured() -> bool:
 vlm = LLMServiceClient(task_name="vlm", request_type="image")
 
 
+# seren §37: VLM 拒识文案消毒。
+# VLM 拒答原文（如「该图像包含对未成年人的性化描绘，我不能生成此类描述」）
+# 历史上被当作图片描述写入 images.description，再经 [图片：desc] 注入聊天
+# 上下文与压缩摘要后，Planner 模型看到敏感词会整体回避 search_image 等工具。
+# 消毒为中性标记后，Planner 只能凭「这有张未识别的图」+ 用户意图自行决策。
+_VLM_DESCRIPTION_FALLBACK = "暂未能识别"
+
+# 只放「拒识动词」级标记；名词类（色情/成人内容/未成年）不能单独算拒识，
+# 因为合规描述也可能含这些词（如新闻截图、审核提示）。
+_VLM_REFUSAL_MARKERS = (
+    "无法描述", "不能描述", "不便描述", "难以描述",
+    "无法生成", "不能生成", "无法提供", "不能提供",
+    "无法为您提供", "无法为你提供", "不能为您提供", "不能为你提供",
+    "无法转述", "不能转述",
+    "无法识别该图", "无法识别此图", "无法识别这张", "无法识别图片",
+    "不能识别该图", "不能识别此图", "不能识别这张", "不能识别图片",
+    "无法分析该图", "无法分析此图", "无法分析这张", "无法分析图片",
+    "不能分析该图", "不能分析此图", "不能分析这张", "不能分析图片",
+    "无法查看图", "不能查看图", "无法看到图", "不能看到图", "无法看到该", "无法看到此", "无法看到其", "无法查看其", "无法看到这张", "不能看到这张", "无法看到该张",
+    "can't describe", "cannot describe",
+    "can't provide", "cannot provide",
+    "can't help", "cannot help", "can't assist", "cannot assist",
+    "unable to describe", "unable to provide", "unable to identify",
+    "无法协助", "不能协助", "无法执行这个请求", "outside what i can", "what i can help",
+    "i'm sorry", "i am sorry", "sorry, i ", "sorry but",
+)
+
+
+def _sanitize_vlm_description(description: str) -> str:
+    """VLM 拒答文案替换为中性标记；正常描述原样返回。"""
+    text = (description or "").strip()
+    if not text:
+        return ""
+    lowered = text.lower()
+    if any(marker in lowered for marker in _VLM_REFUSAL_MARKERS):
+        logger.info(f"VLM图片描述为拒识文案，已替换为中性标记: {text[:80]}")
+        return _VLM_DESCRIPTION_FALLBACK
+    return text
+
+
+
 class ImageManager:
     """图片描述管理器。"""
 
@@ -509,7 +550,7 @@ class ImageManager:
             image_base64,
             image_format,
         )
-        description = generation_result.response
+        description = _sanitize_vlm_description(generation_result.response)
         if not description:
             logger.warning("VLM未能生成图片描述")
         return description or ""
