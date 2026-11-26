@@ -394,6 +394,16 @@ grep "工具意图重试" logs/app_*.log.jsonl | tail -20
 
 **冲突原则**：若上游自己在描述层做了拒识归一化（例如存储前过滤/占位符化），本补丁退役，改跟上游占位符语义对齐。
 
+### §38 chat_anlyze schema 事实携带要求（2026-11-26）
+
+**文件**：`src/maisaka/builtin_tool/reply.py`
+
+**背景**：上游 §38 退役 seren 的 `_extract_factual_tool_results` 事实通道后，replyer 只能拿到 planner 写的 `chat_anlyze` 摘要。原 schema 描述只要求「提炼关键事实结论」，planner 实测写「搜图结果可信度很低没定位到确切作品」——合规但**不带 URL**，replyer 拿不出出处只能回废话。
+
+**修复**：`chat_anlyze` schema 描述补「若工具返回了具体结果，必须写出最可信条目的名称+链接+可信度」。一行文案改动，不改参数结构。重启生效。
+
+**注意**：这是治标。若后续想恢复事实通道（工具原始结果直接进 replyer），需重新引入 `_extract_factual_tool_results` 或等价机制——§38 退役决定可再议。
+
 ### 历史退役清单
 
 - §3 配置快照文件传输（2026-05-21 退役，上游移除了传递机制）
