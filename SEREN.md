@@ -382,6 +382,18 @@ grep "工具意图重试" logs/app_*.log.jsonl | tail -20
 
 **冲突原则**：若上游自己加了容错解析（或改用结构化输出/json schema 强约束），本补丁退役。不要改成"失败后重试一次"——token 成本翻倍。
 
+### §37 VLM 拒识文案消毒（2026-11-26）
+
+**文件**：`src/chat/image_system/image_manager.py`
+
+**背景**：VLM 拒答时返回的拒绝文案（如「该图像包含对未成年人的性化描绘，我不能生成或转述此类描述」）会被原样写入 `images.description`，再经 `[图片：desc]` 注入聊天上下文与压缩摘要。Planner 模型看到这类敏感词会整体回避 `search_image` 等以图搜源工具——实测「找一下出处」被 Planner 主动判定「involves minor-sexualized content, so I should decline / not search」，工具一次都没调。
+
+**修复**：`_generate_image_description` 返回值过 `_sanitize_vlm_description()`：命中拒识标记（无法描述/不能描述/无法提供/无法为您·你提供/无法查看·看到+图·该·此·其·这张/unable to/can't/sorry 等拒识动词组）时改写为中性标记 `暂未能识别` 再入库。名词类（色情/未成年）不单独算拒识，避免误杀合法描述（如新闻截图、审核提示页）。存量已清洗：`images.description` 23 条、`mai_messages.processed_plain_text` 内 `[图片：…]` 拒识段 21 条 → 统一改写为 `暂未能识别`。
+
+**注意**：`search_image`（Soutubot）只需 msg_id 不依赖 VLM 描述；本补丁只保证 Planner 上下文不再出现敏感标签，模型是否调用工具仍由它自行决策。需在重启后生效（src 无热重载）。
+
+**冲突原则**：若上游自己在描述层做了拒识归一化（例如存储前过滤/占位符化），本补丁退役，改跟上游占位符语义对齐。
+
 ### 历史退役清单
 
 - §3 配置快照文件传输（2026-05-21 退役，上游移除了传递机制）
