@@ -68,7 +68,7 @@ class APIProvider(ConfigBase):
             "x-widget": "select",
         },
     )
-    """客户端类型。内置支持 openai、openai_responses 和 gemini，也可由插件扩展。"""
+    """客户端类型。内置支持 openai、openai_responses、gemini 和 anthropic，也可由插件扩展。"""
 
     auth_type: str = Field(
         default=OpenAICompatibleAuthType.BEARER.value,
@@ -243,10 +243,10 @@ class ModelInfo(ConfigBase):
     _validate_any: bool = False
     suppress_any_warning: bool = True
 
-    model_type: Literal["llm", "embedding", "image_embedding"] = Field(
+    model_type: Literal["llm", "embedding", "image_embedding", "asr", "tts"] = Field(
         json_schema_extra={"x-widget": "select"},
     )
-    """模型类型：LLM、文本嵌入或图片嵌入；必填，旧配置由版本升级钩子一次性标注。"""
+    """模型类型：LLM、文本嵌入、图片嵌入、语音识别或语音合成；必填，旧配置由版本升级钩子一次性标注。"""
 
     model_identifier: str = Field(
         default="",
@@ -521,15 +521,6 @@ class ModelTaskConfig(ConfigBase):
     )
     """快速模型配置，用于表达方式选择、回复断句等需要快速完成的小任务，建议选择响应快的模型；留空时用 utils 模型"""
 
-    emoji: TaskConfig = Field(
-        default_factory=TaskConfig,
-        json_schema_extra={
-            "x-widget": "custom",
-            "advanced": True,
-        },
-    )
-    """表情包发送模型配置；留空时保持原有 planner/vlm 选择逻辑"""
-
     vlm: TaskConfig = Field(
         default_factory=TaskConfig,
         json_schema_extra={
@@ -546,6 +537,12 @@ class ModelTaskConfig(ConfigBase):
         },
     )
     """语音识别模型"""
+
+    tts: TaskConfig = Field(
+        default_factory=TaskConfig,
+        json_schema_extra={"x-widget": "custom", "advanced": True},
+    )
+    """语音合成模型；选用一个模型后可在回复中附加语音，留空时关闭。"""
 
     embedding: TaskConfig = Field(
         default_factory=TaskConfig,

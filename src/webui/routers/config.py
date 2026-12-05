@@ -114,6 +114,7 @@ class PromptFileInfo(BaseModel):
     """Prompt 文件信息。"""
 
     name: str = Field(..., description="Prompt 文件名")
+    relative_path: str = Field(..., description="相对于语言目录的模板路径，包含根分类和文件夹")
     size: int = Field(..., description="文件大小")
     modified_at: float = Field(..., description="最后修改时间戳")
     display_name: str = Field(default="", description="Prompt 展示名称")
@@ -171,6 +172,12 @@ class PromptVersionListResponse(BaseModel):
     filename: str
     active_version_id: str | None = None
     versions: List[PromptVersionInfo] = Field(default_factory=list)
+
+
+class DefaultPromptUpdateRequest(BaseModel):
+    """源码默认 Prompt 保存请求。"""
+
+    content: str
 
 
 class PromptUpdateRequest(BaseModel):
@@ -492,7 +499,7 @@ def _create_model_config_version_id() -> str:
 
 
 def _default_model_config_version_label() -> str:
-    return f"模型配置副本 {time.strftime('%Y-%m-%d %H:%M:%S')}"
+    return f"分工方案 {time.strftime('%Y-%m-%d %H:%M:%S')}"
 
 
 def _default_model_config_archive_label() -> str:
@@ -875,6 +882,22 @@ def _coerce_config_numeric_values(data: Dict[str, Any], config_type: type[Config
 # ===== 架构获取接口 =====
 
 
+@router.get("/prompt-blocks/{language}")
+def get_prompt_block_instructions(language: str, filename: str = "") -> Dict[str, Dict[str, str]]:
+    """返回与回复生成共用的短指令，预览不执行模型请求。"""
+    from src.chat.replyer.creative_language import GROUP_REPLY_GUIDANCE, PRIVATE_REPLY_GUIDANCE
+
+    _safe_prompt_path(language, "reply_group_system.prompt")
+    guidance = PRIVATE_REPLY_GUIDANCE if filename in {
+        "reply_private_system.prompt", "reply_private.prompt", "reply_private_followup.prompt",
+        "reply_private_mai_replier.prompt", "reply_private_followup_mai_replier.prompt",
+        "reply_mai_replier_private_system.prompt",
+    } else GROUP_REPLY_GUIDANCE
+    return {
+        "reply_guidance": guidance[language],
+    }
+
+
 @router.get("/prompts", response_model=PromptCatalogResponse)
 def list_prompt_files():
     """列出 prompts 目录下的语言和 Prompt 文件。"""
@@ -908,6 +931,7 @@ def list_prompt_files():
                 prompt_files.append(
                     PromptFileInfo(
                         name=prompt_file.name,
+                        relative_path=prompt_file.relative_to(language_dir).as_posix(),
                         size=stat.st_size,
                         modified_at=stat.st_mtime,
                         display_name=metadata.display_name if metadata else "",
@@ -985,6 +1009,24 @@ def get_default_prompt_file(language: str, filename: str):
     except Exception as e:
         logger.error(f"读取默认 Prompt 文件失败: {prompt_path} {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=f"读取默认 Prompt 文件失败: {str(e)}") from e
+
+
+@router.put("/prompts/{language}/{filename}/default", response_model=PromptFileResponse)
+def update_default_prompt_file(language: str, filename: str, request: DefaultPromptUpdateRequest):
+    """直接更新源码默认模板，保留现有自定义版本及其启用状态。"""
+
+    prompt_path = _safe_prompt_path(language, filename)
+    if not prompt_path.is_file():
+        raise HTTPException(status_code=404, detail="Prompt 文件不存在")
+
+    _ensure_prompt_parameters_match(prompt_path, request.content)
+    try:
+        prompt_path.write_text(request.content, encoding="utf-8", newline="\n")
+        clear_prompt_cache()
+    except OSError as exc:
+        logger.error(f"保存默认 Prompt 文件失败: {prompt_path} {exc}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"保存默认 Prompt 文件失败: {exc}") from exc
+    return get_default_prompt_file(language, filename)
 
 
 @router.get("/prompts/{language}/{filename}/versions", response_model=PromptVersionListResponse)
@@ -1558,6 +1600,16 @@ async def update_desktop_pet_config(section_data: SectionBody):
         config_manager.reload_config(changed_scopes=["bot"], skip_if_unchanged=True)
     ):
         raise HTTPException(status_code=500, detail="桌宠配置已保存，但运行时热重载失败，请检查日志")
+    return result
+
+
+@router.post("/bot/section/emoji")
+async def update_emoji_config(section_data: SectionBody):
+    result = await asyncio.to_thread(update_bot_config_section, "emoji", section_data)
+    if not await run_on_main_loop(
+        config_manager.reload_config(changed_scopes=["bot"], skip_if_unchanged=True)
+    ):
+        raise HTTPException(status_code=500, detail="表情包设置已保存，但运行时重载失败，请检查日志")
     return result
 
 

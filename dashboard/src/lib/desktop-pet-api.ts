@@ -42,6 +42,10 @@ export function setDesktopPetVisible(visible: boolean) {
   return backendApi.post<DesktopPetStatus>(`${root}/visibility`, { body: { visible } })
 }
 
+export function restartDesktopPet() {
+  return backendApi.post<{ reloaded: boolean }>(`${root}/restart`)
+}
+
 export function sendDesktopPetMessage(text: string) {
   return backendApi.post<{ message_id: string }>(`${root}/chat`, { body: { text } })
 }
@@ -72,7 +76,7 @@ export function getDesktopPetSkin(skinId: string, signal?: AbortSignal) {
 export type DesktopPetCardState = 'idle' | 'thinking' | 'hidden' | 'starting' | 'waiting' | 'error'
 
 export function desktopPetCardState(status: DesktopPetStatus): DesktopPetCardState {
-  if (status.error || !status.supported) return 'error'
+  if (!status.supported || (status.error && !(status.running && status.ready))) return 'error'
   if (status.mode === 'remote' && !status.running) return 'waiting'
   if (!status.ready) return 'starting'
   if (status.thinking) return 'thinking'

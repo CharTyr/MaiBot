@@ -14,13 +14,17 @@ import tomlkit
 
 from src.chat.heart_flow.heartflow_manager import heartflow_manager
 from src.chat.message_receive.chat_manager import chat_manager as core_chat_manager
+from src.common.database.jargon_snapshots import detach_snapshots
 from src.common.database.database import get_db_session
 from src.common.database.database_model import (
     ChatSession,
     Expression,
     HighFrequencyTerm,
     Jargon,
+    JargonEvidenceLink,
+    JargonLearningRecord,
     Messages,
+    Individual,
     PersonInfo,
     StatisticsMessageHourly,
     ToolRecord,
@@ -35,6 +39,8 @@ from src.common.utils.utils_config import (
 from src.config.config import BOT_CONFIG_PATH, config_manager, global_config
 from src.config.config_utils import recursive_parse_item_to_table
 from src.config.official_configs import TalkRuleGroups, TalkRulesItem, get_active_talk_rule_group
+from src.core.chat_pause import chat_pause_state
+from src.maisaka.scenes.group.scheduling import GroupTurnScheduler
 from src.platform_io import (
     AdapterIdentity,
     AdapterPolicyManager,
@@ -59,7 +65,7 @@ router = APIRouter(prefix="/api/chat", tags=["LocalChat"])
 
 
 class TalkFrequencyUpdateRequest(BaseModel):
-    """聊天流发言频率编辑请求。"""
+    """聊天流查看频率编辑请求。"""
 
     previous_time: Optional[str] = None
     time: str = Field(default="*")
@@ -301,21 +307,25 @@ def _get_jargon_counts_by_session(session_ids: List[str]) -> Dict[str, int]:
     if not session_ids:
         return {}
 
-    session_id_set = set(session_ids)
-    counts = {session_id: 0 for session_id in session_ids}
-    with get_db_session() as session:
-        statement = select(Jargon.session_id_dict).where(col(Jargon.session_id_dict).is_not(None))
-        for raw_session_id_dict in session.exec(statement).all():
-            try:
-                session_counts = json.loads(raw_session_id_dict or "{}")
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(session_counts, dict):
-                continue
-            for session_id in session_counts:
-                if session_id in session_id_set:
-                    counts[session_id] += 1
-    return counts
+    with get_db_session(auto_commit=False) as session:
+        counts = dict(session.exec(select(Jargon.scope_id, func.count()).where(
+            Jargon.scope_kind == "chat", col(Jargon.scope_id).in_(session_ids), col(Jargon.archived).is_(False)
+        ).group_by(Jargon.scope_id)).all())
+        # 每个快照只统计一次总词数；扣除该聊天已分离（包括已归档）的词。
+        for chat, inherited in session.connection().exec_driver_sql("""WITH members AS (
+                SELECT * FROM jargon_snapshot_members WHERE chat IN (SELECT value FROM json_each(?))
+            ), sizes AS (
+                SELECT scope_id,count(*) n FROM jargons WHERE scope_kind='snapshot'
+                AND scope_id IN (SELECT snapshot FROM members) GROUP BY scope_id
+            ), overrides AS (
+                SELECT m.chat,count(*) n FROM jargons j JOIN members m ON m.end_id=(
+                    SELECT min(end_id) FROM jargon_snapshot_members WHERE end_id>=-j.id)
+                WHERE j.id<0 GROUP BY m.chat
+            )
+            SELECT m.chat,s.n-coalesce(o.n,0) FROM members m JOIN sizes s ON m.snapshot=s.scope_id
+            LEFT JOIN overrides o ON o.chat=m.chat""", (json.dumps(session_ids),)):
+            counts[chat] = counts.get(chat, 0) + inherited
+        return counts
 
 
 def _chat_session_to_response(
@@ -478,7 +488,7 @@ def _format_frequency(value: float) -> str:
 def _talk_rule_to_dict(
     rule: TalkRulesItem, session_id: str, is_group_chat: bool, now_min: int
 ) -> Optional[Dict[str, Any]]:
-    """序列化一条匹配当前聊天流的发言频率规则。"""
+    """序列化一条匹配当前聊天流的查看频率规则。"""
 
     target_priority = ChatConfigUtils._talk_rule_target_priority(rule, session_id, is_group_chat)
     if target_priority is None:
@@ -505,7 +515,7 @@ def _talk_rule_to_dict(
 
 
 def _get_talk_rule_details(chat_session: ChatSession) -> Dict[str, Any]:
-    """获取聊天流发言频率默认值、生效值与匹配规则。"""
+    """获取聊天流查看频率默认值、生效值与匹配规则。"""
 
     session_id = chat_session.session_id
     is_group_chat = _get_chat_type(chat_session) == "group"
@@ -707,7 +717,7 @@ def _get_chat_prompt_details(chat_session: ChatSession) -> Dict[str, Any]:
 
 
 def _normalize_talk_rule_time(rule_time: Optional[str]) -> str:
-    """校验并规范化发言频率规则时间。"""
+    """校验并规范化查看频率规则时间。"""
 
     normalized_time = str(rule_time or "").strip()
     if normalized_time in {"", "*"}:
@@ -730,7 +740,7 @@ def _is_same_talk_rule_target(rule: TalkRulesItem, chat_session: ChatSession) ->
 def _read_talk_rule_groups(reply_timing: Any, expected_group: Optional[str]) -> TalkRuleGroups:
     groups = TalkRuleGroups.model_validate(reply_timing.unwrap().get("talk_rule_groups", {}))
     if expected_group is not None and expected_group != groups.active_group:
-        raise HTTPException(status_code=409, detail="当前发言频率规则组已切换，请刷新后重试")
+        raise HTTPException(status_code=409, detail="当前查看频率规则组已切换，请刷新后重试")
     return groups
 
 
@@ -738,7 +748,7 @@ async def _save_chat_talk_frequency_rule(
     chat_session: ChatSession,
     request: TalkFrequencyUpdateRequest,
 ) -> None:
-    """写入当前聊天流的精确发言频率规则，并热重载配置。"""
+    """写入当前聊天流的精确查看频率规则，并热重载配置。"""
 
     await asyncio.to_thread(_write_chat_talk_frequency_rule, chat_session, request)
     if not await config_manager.reload_config(changed_scopes=["bot"], changed_sections=["chat.reply_timing"]):
@@ -748,7 +758,7 @@ async def _save_chat_talk_frequency_rule(
 def _write_chat_talk_frequency_rule(chat_session: ChatSession, request: TalkFrequencyUpdateRequest) -> None:
     """在线程池中保存群聊频率，拒绝继续创建已停用的私聊频率规则。"""
     if _get_chat_type(chat_session) != "group":
-        raise HTTPException(status_code=400, detail="私聊不再使用回复频率，请使用暂停回复开关")
+        raise HTTPException(status_code=400, detail="私聊不再使用查看频率，请使用暂停回复开关")
     config_path = BOT_CONFIG_PATH
     if not config_path.exists():
         raise HTTPException(status_code=404, detail="配置文件不存在")
@@ -798,7 +808,7 @@ def _write_chat_talk_frequency_rule(chat_session: ChatSession, request: TalkFreq
 async def _delete_chat_talk_frequency_rule(
     chat_session: ChatSession, rule_time: Optional[str], active_group: Optional[str]
 ) -> None:
-    """删除当前聊天流的一条精确发言频率规则，并热重载配置。"""
+    """删除当前聊天流的一条精确查看频率规则，并热重载配置。"""
 
     await asyncio.to_thread(_remove_chat_talk_frequency_rule, chat_session, rule_time, active_group)
     if not await config_manager.reload_config(changed_scopes=["bot"], changed_sections=["chat.reply_timing"]):
@@ -810,7 +820,7 @@ def _remove_chat_talk_frequency_rule(
 ) -> None:
     """在线程池中删除群聊频率规则。"""
     if _get_chat_type(chat_session) != "group":
-        raise HTTPException(status_code=400, detail="私聊不再使用回复频率，请使用暂停回复开关")
+        raise HTTPException(status_code=400, detail="私聊不再使用查看频率，请使用暂停回复开关")
     config_path = BOT_CONFIG_PATH
     if not config_path.exists():
         raise HTTPException(status_code=404, detail="配置文件不存在")
@@ -828,7 +838,7 @@ def _remove_chat_talk_frequency_rule(
         if not (_is_same_talk_rule_target(rule, chat_session) and rule.time.strip() == normalized_time)
     ]
     if len(next_rules) == len(group.rules):
-        raise HTTPException(status_code=404, detail="未找到可删除的当前聊天流发言频率规则")
+        raise HTTPException(status_code=404, detail="未找到可删除的当前聊天流查看频率规则")
 
     group.rules = next_rules
     reply_timing_config["talk_rule_groups"] = recursive_parse_item_to_table(groups)
@@ -1183,40 +1193,18 @@ def _delete_rows_by_text_field(session: Any, model: Any, field_name: str, sessio
 
 
 def _delete_or_unlink_jargons(session: Any, session_id: str) -> Dict[str, int]:
-    """清理黑话中的聊天流关联；仅剩当前聊天流时删除整条黑话。"""
-
-    deleted = 0
-    unlinked = 0
-    removed_refs = 0
-    candidate_statement = select(Jargon).where(func.instr(col(Jargon.session_id_dict), f'"{session_id}"') > 0)
-    candidates = session.exec(candidate_statement).all()
-    for jargon in candidates:
-        try:
-            session_counts = json.loads(jargon.session_id_dict or "{}")
-        except json.JSONDecodeError:
-            logger.warning(f"跳过无法解析 session_id_dict 的黑话记录: jargon_id={jargon.id}")
-            continue
-        if not isinstance(session_counts, dict) or session_id not in session_counts:
-            continue
-
-        removed_count = int(session_counts.pop(session_id, 0) or 0)
-        removed_refs += 1
-        if not session_counts and not jargon.is_global:
-            session.delete(jargon)
-            deleted += 1
-            continue
-
-        jargon.session_id_dict = json.dumps(session_counts, ensure_ascii=False)
-        if removed_count > 0:
-            jargon.count = max(0, int(jargon.count or 0) - removed_count)
-        session.add(jargon)
-        unlinked += 1
-
-    return {
-        "deleted": deleted,
-        "unlinked": unlinked,
-        "removed_refs": removed_refs,
-    }
+    """删除聊天时清理可确定来源的原始素材，保留其他作用域的释义及推断进度。"""
+    evidence = select(JargonLearningRecord.id).where(JargonLearningRecord.session_id == session_id)
+    removed_links = session.exec(delete(JargonEvidenceLink).where(col(JargonEvidenceLink.record_id).in_(evidence)))
+    detach_snapshots(session.connection(), [session_id])
+    removed_records = session.exec(delete(JargonLearningRecord).where(JargonLearningRecord.session_id == session_id))
+    rows = session.exec(select(Jargon).where(
+        Jargon.scope_kind == "chat", Jargon.scope_id == session_id, col(Jargon.archived).is_(False)
+    )).all()
+    for row in rows:
+        row.archived = True
+        row.revision += 1
+    return {"deleted": len(rows), "unlinked": removed_records.rowcount, "removed_refs": removed_links.rowcount}
 
 
 def _release_deleted_chat_runtime(session_id: str) -> None:
@@ -1319,6 +1307,36 @@ def get_available_platforms() -> Dict[str, object]:
         return {"success": False, "error": str(e), "platforms": []}
 
 
+@router.get("/targets")
+def search_config_targets(
+    target_type: Literal["group", "user"] = Query(...),
+    platform: Optional[str] = Query(default=None),
+    search: str = Query(default="", max_length=200),
+    limit: int = Query(default=50, ge=1, le=100),
+) -> Dict[str, object]:
+    """配置目标搜索：用户直接查人物账号，包含未建立私聊的用户。"""
+    with get_db_session() as session:
+        if target_type == "group":
+            statement = select(ChatSession.platform, ChatSession.group_id, func.max(ChatSession.group_name)).where(
+                col(ChatSession.group_id).is_not(None), ChatSession.group_id != "",
+            )
+            if platform:
+                statement = statement.where(ChatSession.platform == platform)
+            if search:
+                statement = statement.where(col(ChatSession.group_name).contains(search) | col(ChatSession.group_id).contains(search))
+            statement = statement.group_by(ChatSession.platform, ChatSession.group_id).order_by(ChatSession.platform, ChatSession.group_id).limit(limit)
+        else:
+            statement = select(PersonInfo.platform, PersonInfo.user_id, func.max(PersonInfo.user_nickname))
+            if platform:
+                statement = statement.where(PersonInfo.platform == platform)
+            if search:
+                statement = statement.where(col(PersonInfo.user_nickname).contains(search) | col(PersonInfo.person_name).contains(search) | col(PersonInfo.user_id).contains(search))
+            statement = statement.group_by(PersonInfo.platform, PersonInfo.user_id).order_by(PersonInfo.platform, PersonInfo.user_id).limit(limit)
+        targets = [{"platform": p, "type": target_type, "id": identity, "name": name or identity}
+                   for p, identity, name in session.exec(statement).all()]
+    return {"success": True, "targets": targets}
+
+
 @router.get("/persons")
 def get_persons_by_platform(
     platform: str = Query(..., description="平台名称"),
@@ -1327,10 +1345,10 @@ def get_persons_by_platform(
 ) -> Dict[str, object]:
     """获取指定平台的用户列表。"""
     try:
-        statement = select(PersonInfo).where(col(PersonInfo.platform) == platform)
+        statement = select(PersonInfo).join(Individual, PersonInfo.individual_id == Individual.individual_id).where(col(PersonInfo.platform) == platform)
         if search:
             statement = statement.where(
-                (col(PersonInfo.person_name).contains(search))
+                (col(Individual.display_name).contains(search))
                 | (col(PersonInfo.user_nickname).contains(search))
                 | (col(PersonInfo.user_id).contains(search))
             )
@@ -1346,11 +1364,11 @@ def get_persons_by_platform(
                 {
                     "person_id": person.person_id,
                     "user_id": person.user_id,
-                    "person_name": person.person_name,
+                    "person_name": person.individual.display_name,
                     "nickname": person.user_nickname,
-                    "is_known": person.is_known,
+                    "is_known": person.individual.is_known,
                     "platform": person.platform,
-                    "display_name": person.person_name or person.user_nickname or person.user_id,
+                    "display_name": person.individual.display_name or person.user_nickname or person.user_id,
                 }
                 for person in persons
             ]
@@ -1471,6 +1489,44 @@ def get_chat_session_detail(session_id: str) -> Dict[str, object]:
     return {"success": True, "detail": _chat_session_detail_to_response(chat_session)}
 
 
+@router.get("/sessions/{session_id}/scheduling")
+async def get_chat_scheduling_status(session_id: str) -> Dict[str, object]:
+    """获取观察页所选聊天流的调度快照。"""
+    return await run_on_main_loop(_read_chat_scheduling_status(session_id))
+
+
+async def _read_chat_scheduling_status(session_id: str) -> Dict[str, object]:
+    session = core_chat_manager.get_session_by_session_id(session_id)
+    if session is None:
+        session = await asyncio.to_thread(core_chat_manager.get_existing_session_by_session_id, session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="聊天流不存在")
+
+    is_group = session.is_group_session
+    configured = ChatConfigUtils.get_talk_value(session_id, is_group_chat=is_group)
+    runtime = heartflow_manager.heartflow_chat_list.get(session_id)
+    mode = "group" if is_group else "private"
+    effective = None
+    adjustment = None
+    group_status = None
+    if runtime is not None and runtime._running:
+        effective = runtime._get_effective_reply_frequency()
+        scheduler = runtime._message_turn_scheduler
+        if runtime._focus_group is not None:
+            mode = "focus"
+        elif isinstance(scheduler, GroupTurnScheduler):
+            adjustment = runtime._talk_frequency_adjust
+            group_status = scheduler.monitor_status(effective)
+    return {
+        "mode": mode,
+        "configured_frequency": configured,
+        "effective_frequency": effective,
+        "adjustment": adjustment,
+        "paused": chat_pause_state.is_paused(session_id, is_group),
+        "group_status": group_status,
+    }
+
+
 @router.delete("/sessions/{session_id}")
 def delete_chat_session(session_id: str) -> Dict[str, object]:
     """删除聊天流及所有与该 session_id 直接关联的数据。"""
@@ -1487,7 +1543,7 @@ async def update_chat_session_talk_frequency(
     session_id: str,
     request: TalkFrequencyUpdateRequest,
 ) -> Dict[str, object]:
-    """为当前聊天流新增或更新一条精确发言频率规则。"""
+    """为当前聊天流新增或更新一条精确查看频率规则。"""
 
     chat_session = await asyncio.to_thread(_get_settings_chat_session, session_id)
     await _save_chat_talk_frequency_rule(chat_session, request)
@@ -1500,7 +1556,7 @@ async def delete_chat_session_talk_frequency(
     time: Optional[str] = Query(default=None),
     active_group: Optional[str] = Query(default=None),
 ) -> Dict[str, object]:
-    """删除当前聊天流的一条精确发言频率规则。"""
+    """删除当前聊天流的一条精确查看频率规则。"""
 
     chat_session = await asyncio.to_thread(_get_settings_chat_session, session_id)
     await _delete_chat_talk_frequency_rule(chat_session, time, active_group)

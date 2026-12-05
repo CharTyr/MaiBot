@@ -70,6 +70,8 @@ from src.maisaka.monitor.message_payload import (
 )
 from src.maisaka.scenes.base import ChatScene
 from src.maisaka.scenes.factory import get_scene
+from src.maisaka.turn_trigger.gates import TurnTrigger, WaitTimeoutTrigger
+from src.maisaka.turn_trigger.scheduler import MAX_INTERNAL_ROUNDS
 from src.mcp_module.provider import MCPToolProvider
 from src.mcp_module.service import get_mcp_service
 from src.web_search.provider import WebSearchToolProvider
@@ -88,7 +90,6 @@ if TYPE_CHECKING:
 
 logger = get_logger("maisaka_runtime")
 
-MAX_INTERNAL_ROUNDS = 16
 MAX_RETAINED_MESSAGE_CACHE_SIZE = 200
 CONTEXT_RESTORE_FILL_RATIO = 0.5
 CONTEXT_RESTORE_SHORT_RESTART_SECONDS = 5 * 60
@@ -160,9 +161,11 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         # Keep all original messages for batching and later learning.
         self.message_cache: list[SessionMessage] = []
         self._last_processed_index = 0
-        self._internal_turn_queue: asyncio.Queue[Literal["message", "timeout", "proactive"]] = asyncio.Queue()
+        self._internal_turn_queue: asyncio.Queue[TurnTrigger] = asyncio.Queue()
         self._proactive_trigger_message: Optional[SessionMessage] = None
         self._proactive_logical_turn_id: Optional[str] = None
+        self._desktop_screen_observations: list[InternalContextMessage] = []
+        self._desktop_screen_wake_queued = False
         self._subagent_tasks = SubAgentTaskManager()
         # Focus 成员保留自己的聊天服务，前台 Planner 只在所属共享组中运行。
         self._focus_group: Optional[FocusGroupRuntime] = None
@@ -190,7 +193,6 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         self._consecutive_idle_count = 0
         self._current_action_tool_names: set[str] = set()
         self.discovered_tool_names: set[str] = set()
-        self._tool_search_tail_loading: bool = False
         self.deferred_tool_specs_by_name: dict[str, ToolSpec] = {}
 
         self._min_extraction_interval = 30
@@ -219,6 +221,13 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         """返回当前会话实时生效的上下文窗口大小。"""
 
         return self.scene.max_context_size
+
+    @property
+    def _max_context_tokens(self) -> Optional[int]:
+        """当前会话的 Token 裁切阈值；关闭时继续使用条数窗口。"""
+        if self.chat_stream.is_group_session:
+            return global_config.chat.max_context_tokens if global_config.chat.use_token_limit else None
+        return global_config.chat.private_max_context_tokens if global_config.chat.private_use_token_limit else None
 
     @property
     def scene(self) -> ChatScene:
@@ -294,8 +303,11 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         self._update_stage_status("空闲", "等待消息触发")
         logger.info(f"{self.log_prefix} Maisaka 运行时已启动")
 
-    async def build_retro_reply_history(self) -> List[LLMContextMessage]:
-        """独立读取复古回复窗口，避免 Planner 裁切缩短回复器的聊天记录。"""
+    async def build_reply_history(self) -> List[LLMContextMessage]:
+        """独立读取回复窗口，避免 Planner 裁切缩短回复器的聊天记录。"""
+
+        if self._max_context_tokens is not None:
+            return [message for message in self._chat_history if isinstance(message, SessionBackedMessage)]
 
         context_limit = max(1, int(self._max_context_size * 0.6))
         recent_messages = await asyncio.to_thread(
@@ -374,7 +386,8 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
     def _get_context_restore_limit(self) -> int:
         """返回启动时最多回灌的真实消息数量。"""
 
-        return max(1, ceil(self._max_context_size * CONTEXT_RESTORE_FILL_RATIO))
+        context_size = 300 if self._max_context_tokens is not None else self._max_context_size
+        return max(1, ceil(context_size * CONTEXT_RESTORE_FILL_RATIO))
 
     async def restore_proactive_user_context(self) -> int:
         """主动回合前确保上下文含有可回复的真实用户消息。
@@ -530,6 +543,7 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
             return
 
         self._running = False
+        self._message_turn_scheduler.close()
         # 先向普通推理循环发出取消，再等待 Focus、学习器或子代理的清理。
         # 否则后台服务退出期间仍可能继续规划和调用即将销毁的插件。
         if self._internal_loop_task is not None:
@@ -558,7 +572,7 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         logger.debug(f"{self.log_prefix} Maisaka 运行时已停止")
 
     def adjust_talk_frequency(self, frequency: float) -> None:
-        """调整当前会话的回复频率倍率。"""
+        """调整当前会话的查看频率倍率。"""
         self._talk_frequency_adjust = max(0.0, float(frequency))
         self._schedule_message_turn()
 
@@ -722,14 +736,6 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         """本体后台任务复用真实会话上下文和正常 Planner 调度。"""
         task_id = f"{source_kind}:{uuid.uuid4().hex}"
         proactive_trigger_message = self._prepare_task_enqueue(task_id)
-        if source_kind == "desktop_pet_screen":
-            # 持续阅读只保留最近两帧用于对照，避免截图二进制随运行时间无限堆积。
-            previous_frames = [message for message in self._chat_history
-                               if isinstance(message, InternalContextMessage)
-                               and message.source_kind == "desktop_pet_screen"]
-            expired = {id(message) for message in previous_frames[:-1]}
-            if expired:
-                self._chat_history[:] = [message for message in self._chat_history if id(message) not in expired]
         if images:
             # 内部传话没有 IM 消息头，显式给出真实附件的引用，不能让模型用传话 ID 猜工具媒体索引。
             references = [{"msg_id": to_display_message_id(task_id), "index": index} for index in range(len(images))]
@@ -742,6 +748,50 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         self._arm_forced_turn_state(message_id=task_id, reason=reason)
         self._queue_proactive_turn(proactive_trigger_message)
         return {"task_id": task_id, "queued": True}
+
+    def ensure_desktop_screen_allowed(self) -> None:
+        if self._focus_group is not None:
+            raise RuntimeError("主人私聊启用了共享 Focus，不能投递桌面观察")
+        if global_config.agent.planner_enabled and self.session_id in global_config.agent.planner_sessions:
+            raise RuntimeError("当前外部 Planner 不支持私密桌面观察")
+
+    def enqueue_desktop_screen(self, text: str, image: Optional[ImageComponent]) -> None:
+        """暂存最近两批观察；截图不进入聊天历史、附件索引或共享组。"""
+        self.ensure_desktop_screen_allowed()
+        task_id = f"desktop_pet_screen:{uuid.uuid4().hex}"
+        self._prepare_task_enqueue(task_id)
+        self._desktop_screen_observations[:] = [
+            *self._desktop_screen_observations[-1:],
+            InternalContextMessage(
+                raw_message=MessageSequence([TextComponent(text), *([image] if image is not None else [])]),
+                visible_text=text, timestamp=datetime.now(), message_id=task_id, source_kind="desktop_pet_screen",
+            ),
+        ]
+        if not self._desktop_screen_wake_queued:
+            self._desktop_screen_wake_queued = True
+            self._internal_turn_queue.put_nowait("desktop_pet_screen")
+
+    def clear_desktop_screen(self) -> None:
+        self._desktop_screen_observations.clear()
+
+    def desktop_screen_observations(self) -> tuple[InternalContextMessage, ...]:
+        if self._focus_group is not None or not global_config.desktop_pet.screen_read_enabled:
+            return ()
+        if global_config.agent.planner_enabled and self.session_id in global_config.agent.planner_sessions:
+            return ()
+        return tuple(self._desktop_screen_observations)
+
+    def consume_desktop_screen_wake(self) -> Optional[SessionMessage]:
+        self._desktop_screen_wake_queued = False
+        observations = self.desktop_screen_observations()
+        if not observations or observations[-1].message_id is None:
+            return None
+        if any(isinstance(component, ImageComponent) for component in observations[-1].raw_message.components):
+            from src.maisaka.visual.mode_utils import resolve_enable_visual_planner
+
+            if global_config.visual.max_image_num <= 0 or not resolve_enable_visual_planner():
+                return None
+        return self._build_proactive_trigger_message(observations[-1].message_id, "桌宠桌面阅读")
 
     def _prepare_task_enqueue(self, task_id: str) -> SessionMessage:
         """在修改历史前检查运行状态、构建触发消息，并确保普通消费者存活。"""
@@ -1028,6 +1078,7 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         if self._focus_group is None:
             self._observe_message_debounce(message, received_at)
         self.message_cache.append(message)
+        self._message_turn_scheduler.observe_message()
         self._emit_monitor_message_ingested(message)
         self._prune_processed_message_cache()
         if self._focus_group is not None:
@@ -1048,8 +1099,10 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         )
 
     def _request_planner_interrupt_for_message(self, message: SessionMessage) -> None:
-        """快速反应模式下，用新消息打断运行中的 Planner。"""
-        if not self.scene.is_group or not global_config.chat.reply_timing.planner_message_steering or self._agent_state != self._STATE_RUNNING:
+        """私聊默认、群聊快速反应模式下，用新消息打断运行中的 Planner。"""
+        if self._agent_state != self._STATE_RUNNING:
+            return
+        if self.scene.is_group and not global_config.chat.reply_timing.planner_message_steering:
             return
 
         request_result = self._planner_interrupt.request()
@@ -1069,17 +1122,17 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         )
 
     def _get_effective_reply_frequency(self) -> float:
-        """返回当前会话生效的回复频率。"""
+        """返回当前会话生效的查看频率。"""
         return self.scene.effective_reply_frequency(self)
 
     @staticmethod
     def _format_reply_frequency_for_display(frequency: float) -> str:
-        """将回复频率格式化为日志中易读的数值。"""
+        """将查看频率格式化为日志中易读的数值。"""
         normalized_frequency = max(0.0, float(frequency))
         return f"{normalized_frequency:.3f}（{normalized_frequency * 100:.1f}%）"
 
     def _get_base_reply_frequency(self) -> float:
-        """返回当前会话类型对应的基础回复频率。"""
+        """返回当前会话类型对应的基础查看频率。"""
         return self.scene.base_reply_frequency(self.session_id)
 
     def _is_reply_frequency_silent(self) -> bool:
@@ -1492,11 +1545,8 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
     def build_deferred_tools_reminder(self) -> str:
         """构造供 planner 使用的 deferred tools 提示消息。"""
 
-        # 末尾加载模式的目录不随激活改变；普通模式只列出尚未展开的工具。
-        deferred_tool_specs = [
-            spec for name, spec in self.deferred_tool_specs_by_name.items()
-            if self._tool_search_tail_loading or name not in self.discovered_tool_names
-        ]
+        # 工具定义在搜索结果中加载，目录不随激活改变。
+        deferred_tool_specs = list(self.deferred_tool_specs_by_name.values())
         if not deferred_tool_specs:
             return ""
 
@@ -1617,6 +1667,7 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
             is_bare_image=kind == 1 and length == 0,
             is_pure_emoji=kind == 2 and length == 0,
             mode=mode,
+            is_group=self.scene.is_group,
             at_bot=message.is_at or message.is_mentioned,
             received_at=received_at,
             wall_time=time.time(),
@@ -1636,16 +1687,17 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         """切换到停止状态。"""
         self._agent_state = self._STATE_STOP
         self._reset_consecutive_wait_count("stop_state")
-        self._clear_wait_state()
+        self._end_logical_turn()
 
     def _enter_running_state(self) -> None:
         """切换到运行状态，不清理 wait 工具挂起信息。"""
 
         self._agent_state = self._STATE_RUNNING
 
-    def _clear_wait_state(self) -> None:
-        """清理 wait 工具挂起状态与超时任务。"""
+    def _end_logical_turn(self) -> None:
+        """结束当前逻辑回合，清理调度状态、挂起的 wait 和超时任务。"""
 
+        self._message_turn_scheduler.end_logical_turn()
         self._pending_wait_tool_call_id = None
         self._pending_wait_after_reply = False
         self._pending_wait_logical_turn_id = None
@@ -1707,7 +1759,7 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         self._mark_message_turn_unscheduled()
         self._cancel_deferred_message_turn_task()
         self._cancel_wait_timeout_task()
-        if seconds is not None:
+        if seconds is not None and self._message_turn_scheduler.allows_timed_wakeup:
             self._wait_timeout_task = asyncio.create_task(
                 self._schedule_wait_timeout(seconds=seconds, tool_call_id=tool_call_id)
             )
@@ -1722,7 +1774,7 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         self._wait_timeout_task.cancel()
         self._wait_timeout_task = None
 
-    async def _schedule_wait_timeout(self, seconds: float, tool_call_id: Optional[str]) -> None:
+    async def _schedule_wait_timeout(self, seconds: float, tool_call_id: str) -> None:
         """在 wait 到期后向内部循环投递 timeout 触发。"""
         try:
             if seconds > 0:
@@ -1733,10 +1785,11 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
                 return
             if self._pending_wait_tool_call_id != tool_call_id:
                 return
+            if not self._message_turn_scheduler.allows_timed_wakeup:
+                return
 
             logger.debug(f"{self.log_prefix} Maisaka 等待已超时")
-            self._enter_running_state()
-            await self._internal_turn_queue.put("timeout")
+            await self._internal_turn_queue.put(WaitTimeoutTrigger(tool_call_id))
         except asyncio.CancelledError:
             return
         finally:

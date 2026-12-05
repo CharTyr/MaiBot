@@ -7,9 +7,12 @@ WebUI 的排布完全由字段元数据声明：
 - ``x-layout``/``x-input-width``：标签在左、控件在右，并限制控件宽度。
 """
 
+from pydantic import field_validator
 from typing import Literal
 
 from src.config.config_base import ConfigBase, Field
+
+from .chat_hotkey import parse_chat_hotkey
 
 
 def _switch(label: str, **extra: object) -> dict[str, object]:
@@ -31,6 +34,18 @@ _COLUMNS = {"x-column-group": "desktop-pet-columns"}
 _SKIN_COLUMN = {**_COLUMNS, "x-column": "皮肤"}
 _WAKE_COLUMN = {**_COLUMNS, "x-column": "主动思考"}
 _SCREEN_COLUMN = {**_COLUMNS, "x-column": "读取桌面"}
+
+
+def _replace_removed_sound(value: object) -> object:
+    """已移除的柔和啵叮配置转换为小木敲。"""
+    return "wood" if value == "soft" else value
+
+
+def _validate_chat_hotkey(value: str) -> str:
+    value = value.strip()
+    if value:
+        parse_chat_hotkey(value)
+    return value
 
 
 class DesktopPetConfig(ConfigBase):
@@ -59,8 +74,27 @@ class DesktopPetConfig(ConfigBase):
     show_current_task: bool = Field(default=False, json_schema_extra=_switch("显示桌宠手中事", **_CORE_ROW))
     """在桌宠底部显示当前动作的像素字幕；需单独配置 fast_model，未配置时不可启用。"""
 
+    chat_hotkey: str = Field(default="Ctrl+Alt+M", json_schema_extra={"label": {"zh_CN": "本机聊天快捷键"}})
+    """Windows 本机模式下全局打开聊天并聚焦输入框。支持 Ctrl、Alt、Shift、Win 搭配字母、数字、F1–F24 或 Space，留空关闭。"""
+
+    _normalize_chat_hotkey = field_validator("chat_hotkey")(_validate_chat_hotkey)
+
     skin_id: str = Field(default="builtin", json_schema_extra={"label": {"zh_CN": "当前皮肤"}, **_SKIN_COLUMN})
     """选择已安装的皮肤 ID；支持热切换，builtin 为内置麦麦。"""
+
+    message_sound: Literal["wood", "bubbles", "bell", "water", "off"] = Field(
+        default="wood",
+        json_schema_extra={
+            "x-widget": "select",
+            "x-option-labels": {"wood": "小木敲（默认）", "bubbles": "软气泡",
+                                "bell": "暖铃啵叮", "water": "小水滴", "off": "关闭音效"},
+            "label": {"zh_CN": "消息提示音"},
+            **_SKIN_COLUMN,
+        },
+    )
+    """本机桌宠新回复的提示音，保存后从下一条回复生效；不影响未读橙点。"""
+
+    _normalize_message_sound = field_validator("message_sound", mode="before")(_replace_removed_sound)
 
     proactive_wake_enabled: bool = Field(default=False, json_schema_extra=_switch("定期主动思考", **_WAKE_COLUMN))
     """桌宠运行期间定期唤醒主人聊天流，自主探索并选择是否交流；会调用模型，默认关闭。"""
@@ -91,6 +125,14 @@ class DesktopPetConfig(ConfigBase):
         json_schema_extra=_number("屏幕差异采样间隔（秒）", **_SCREEN_COLUMN, **{"x-depends-on": "screen_read_enabled"}),
     )
     """截图和比较画面的频率，独立于模型调用；有效采样间隔不超过时间线投递间隔。"""
+
+    screen_description_timeout_seconds: int = Field(
+        default=45,
+        ge=1,
+        le=300,
+        json_schema_extra=_number("截图识图超时（秒）", **_SCREEN_COLUMN, **{"x-depends-on": "screen_read_enabled"}),
+    )
+    """纯文本 Planner 路径中，等待单批截图描述的最长时间。"""
 
     screen_change_threshold: float = Field(
         default=0.015,

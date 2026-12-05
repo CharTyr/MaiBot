@@ -525,3 +525,14 @@ grep "工具意图重试" logs/app_*.log.jsonl | tail -20
 - Dashboard：官方 `maibot-dashboard==1.10.5` wheel 已装（`--no-deps` 保持 frozen 环境）；`uv sync --inexact --frozen` 升级本地 maibot 1.4.4→1.4.6
 - 热重载兼容：`host/model_catalog.toml` 的 gpt-6-luna `send_temperature=false` 修复不受合并影响（宿主配置非仓库文件）
 - 用户自行重启生效；重启前运行中实例仍为旧代码。
+
+
+## 2026-12-05 上游同步：dev → seren（1.4.6 → 1.4.9，134 commits）
+
+- 上游目标 `dc300ae09`；备份分支 `backup/pre-sync-20261205-130011`。未重启，用户自行重启后生效。
+- 冲突：英文/日文表情替换模板遵循上游注册协议；两份旧 replyer 模板随上游移除；`test_context_preparation_status.py` 同时保留身份提醒及上游工具目录断言。
+- `image_manager.py`：采用上游识图架构及配置异常，保留 §37 拒识文案清洗；`semantic_match.py`：保留表情 JSON 尾围栏兼容，使用上游严格识别模型和不覆盖写入。
+- `maisaka_generator_base.py`：采用上游 prompt mixin 架构，保留 §2 东雪莲 fallback；`reply.py`：上游语音/@ 扩展 + §38 工具结果名称/链接/可信度要求 + thought 清洗，不复活旧隔离通道。
+- `reasoning_engine.py`：采用上游异步黑话刷新，保留身份提醒与 §21 工具意图重试；既有定制另用静态检查和离线回归核查。
+- 离线验证：过滤已知上游测试问题后 932 passed / 3 failed；3 项与上游原版同样缺宿主运行上下文。另桌宠 clipboard 2 项 Linux 失败，插件市场 50 项夹具错误，均用等环境上游工作树复现。禁止真实模型调用。
+- 合并前生产树有两处未提交修改：表达选择数量上限保留；chat_loop 对空工具列表的兼容补丁由上游逐项 `map(normalize_tool_option, all_tools)` 替代，空列表不再调用可返回 None 的批处理方法。原始改动留存 stash。

@@ -2,6 +2,25 @@ import { backendApi } from '@/lib/http'
 
 export type ChatStreamType = 'group' | 'private'
 
+export interface ChatSchedulingStatus {
+  mode: ChatStreamType | 'focus'
+  configured_frequency: number
+  effective_frequency: number | null
+  adjustment: number | null
+  paused: boolean
+  group_status: {
+    view_probability: number
+    completed_rounds: number | null
+    round_limit: number | null
+    round_debt: number
+    silence: 'unscheduled' | 'scheduled' | 'sampled'
+  } | null
+}
+
+export function getChatSchedulingStatus(sessionId: string) {
+  return backendApi.get<ChatSchedulingStatus>(`/api/chat/sessions/${encodeURIComponent(sessionId)}/scheduling`)
+}
+
 export interface ChatStream {
   id: number | null
   session_id: string
@@ -353,7 +372,7 @@ export async function updateChatStreamTalkFrequency(
     `/api/chat/sessions/${encodeURIComponent(sessionId)}/talk-frequency`,
     {
       body: payload,
-      errorMessage: '保存发言频率失败',
+      errorMessage: '保存查看频率失败',
     }
   )
   if (!result.detail) {
@@ -388,7 +407,7 @@ export async function deleteChatStreamTalkFrequency(
     `/api/chat/sessions/${encodeURIComponent(sessionId)}/talk-frequency`,
     {
       query: { time, active_group: activeGroup ?? undefined },
-      errorMessage: '删除发言频率规则失败',
+      errorMessage: '删除查看频率规则失败',
     }
   )
   if (!result.detail) {

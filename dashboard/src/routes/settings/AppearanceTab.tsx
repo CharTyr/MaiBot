@@ -17,13 +17,11 @@ import { DashboardStylePicker } from '@/components/dashboard-style-picker'
 import { useTheme } from '@/components/use-theme'
 import { useToast } from '@/hooks/use-toast'
 import { cn } from '@/lib/utils'
-import { getSetting, setSetting } from '@/lib/settings-manager'
-import type { LayoutVersion } from '@/lib/layout-version'
 import { buildFutureRetroTexture } from '@/lib/theme/future-retro'
 import { Button } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
 import { Input } from '@/components/ui/input'
-import { Switch } from '@/components/ui/switch'
+import { Switch, SwitchField } from '@/components/ui/switch'
 import { Slider } from '@/components/ui/slider'
 import { applyThemePipeline, getComputedTokens } from '@/lib/theme/pipeline'
 import { DEFAULT_ACCENT_COLOR_HEX, DEFAULT_ACCENT_COLOR_HSL, hexToHSL } from '@/lib/theme/palette'
@@ -237,7 +235,6 @@ export function AppearanceTab() {
   const { enableAnimations, setEnableAnimations } = useAnimation()
   const { toast } = useToast()
   const { t } = useTranslation()
-  const [layoutVersion, setLayoutVersion] = useState<LayoutVersion>(() => getSetting('layoutVersion'))
   const dashboardStyle = themeConfig.dashboardStyle
   const activeCustomCSS = themeConfig.styleCustomCSS?.[dashboardStyle] ?? ''
   const activeBackgroundConfig = useMemo(
@@ -584,25 +581,6 @@ export function AppearanceTab() {
         />
       </div>
 
-      {/* 布局：经典布局与麦麦观察布局互相独立，切换后立即生效 */}
-      <div>
-        <h3 className="mb-1 text-base font-semibold sm:text-lg">{t('settings.appearance.layoutVersion')}</h3>
-        <p className="text-muted-foreground mb-3 text-sm">{t('settings.appearance.layoutVersionDesc')}</p>
-        <SegmentedControl
-          aria-label={t('settings.appearance.layoutVersion')}
-          value={layoutVersion}
-          onValueChange={(value) => {
-            const next = value === 'observation' ? 'observation' : 'classic'
-            setLayoutVersion(next)
-            setSetting('layoutVersion', next)
-          }}
-          options={[
-            { value: 'classic', label: t('settings.appearance.layoutClassic') },
-            { value: 'observation', label: t('settings.appearance.layoutObservation') },
-          ]}
-        />
-      </div>
-
       {/* 界面风格 */}
       <div>
         <h3 className="mb-3 text-base font-semibold sm:mb-4 sm:text-lg">
@@ -617,11 +595,15 @@ export function AppearanceTab() {
 
       {themeConfig.dashboardStyle === 'millennium' && (
         <div className="space-y-6">
+          <SwitchField
+            label="使用多彩图标"
+            checked={themeConfig.styleConfig?.millennium?.colorfulIcons === true}
+            onCheckedChange={(colorfulIcons) => updateThemeConfig({
+              styleConfig: { ...themeConfig.styleConfig, millennium: { colorfulIcons } },
+            })}
+          />
           <div>
-            <h3 className="mb-1 text-base font-semibold sm:text-lg">像素字体 · 英文与数字</h3>
-            <p className="text-muted-foreground mb-3 text-sm sm:mb-4">
-              千禧风格里英文和数字使用的字体，切换后立即生效。
-            </p>
+            <h3 className="mb-3 text-base font-semibold sm:mb-4 sm:text-lg">像素字体（英文与数字）</h3>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 sm:gap-4">
               {millenniumFontOptions.map((option) => (
                 <MillenniumFontCard
@@ -637,10 +619,7 @@ export function AppearanceTab() {
             </div>
           </div>
           <div>
-            <h3 className="mb-1 text-base font-semibold sm:text-lg">像素字体 · 中文</h3>
-            <p className="text-muted-foreground mb-3 text-sm sm:mb-4">
-              千禧风格里中文使用的字体，切换后立即生效。
-            </p>
+            <h3 className="mb-3 text-base font-semibold sm:mb-4 sm:text-lg">像素字体（中文）</h3>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 sm:gap-4">
               {millenniumCjkFontOptions.map((option) => (
                 <MillenniumFontCard
@@ -1299,7 +1278,7 @@ export function AppearanceTab() {
                 step={1}
                 onValueChange={([paperWarmth]) => updateFutureRetroConfig({ paperWarmth })}
               />
-              <div className="text-muted-foreground mt-2 flex justify-between text-[11px]">
+              <div className="text-muted-foreground mt-2 flex justify-between text-xs">
                 <span>{t('settings.appearance.retroPaperWhite')}</span>
                 <span>{t('settings.appearance.retroPaperWarm')}</span>
               </div>

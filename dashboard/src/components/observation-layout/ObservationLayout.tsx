@@ -1,19 +1,21 @@
 import { lazy, Suspense, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
-import { useRouter, useRouterState } from '@tanstack/react-router'
-import { ScrollText } from 'lucide-react'
+import { Link, useRouter, useRouterState } from '@tanstack/react-router'
+import { ScrollText, Settings } from 'lucide-react'
 
 import { BackgroundLayer } from '@/components/background-layer'
+import { BackToTop } from '@/components/back-to-top'
 import { TitleBar } from '@/components/electron/TitleBar'
 import { HttpWarningBanner } from '@/components/http-warning-banner'
+import { MotionPage } from '@/components/motion'
 import { useAnnounce } from '@/components/ui/announcer-context'
 import { SkipNav } from '@/components/ui/skip-nav'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { useAuthGuard } from '@/hooks/use-auth'
 import { useBackground } from '@/hooks/use-background'
+import { useMediaQuery } from '@/hooks/use-media-query'
 import { useBotAvailable } from '@/host/state'
 import { matchesShortcut } from '@/lib/keyboard'
-import { LayoutVersionContext } from '@/lib/layout-version'
 import {
   extensionIcons,
   extensionPath,
@@ -24,7 +26,12 @@ import { subscribeDesktopSidebar } from '@/lib/desktop-host'
 import { isElectron } from '@/lib/runtime'
 import { cn } from '@/lib/utils'
 import { useMenuSections } from '@/components/layout/use-menu-sections'
-import type { MenuItem } from '@/components/layout/types'
+import type { MenuItem, MenuSection } from '@/components/layout/types'
+import { MOBILE_GLASS_CLASS } from '@/components/layout/mobile-glass'
+import { MobileNavContext } from '@/components/layout/mobile-nav-context'
+import { MobileRouteHeader } from '@/components/layout/MobileRouteHeader'
+import { MobilePageHeader } from '@/components/layout/MobilePageHeader'
+import { MobileTabBar } from '@/components/layout/MobileTabBar'
 
 import { ObservationSidebar } from './ObservationSidebar'
 import '@/styles/observation.css'
@@ -56,7 +63,7 @@ function loadCollapsed(): boolean {
 
 /**
  * 麦麦观察布局：没有顶栏，一列侧栏承担全部导航。
- * 上半区是设置键盘，下半区是所有对话；页面内容沿用经典布局的同一批路由组件。
+ * 桌面侧栏上半区是设置键盘，下半区是所有对话；窄屏使用移动端页头和底部导航。
  */
 export function ObservationLayout({ children }: { children: ReactNode }) {
   const { t } = useTranslation()
@@ -71,10 +78,14 @@ export function ObservationLayout({ children }: { children: ReactNode }) {
   const { config: pageBg } = useBackground('page')
   const [collapsed, setCollapsed] = useState(loadCollapsed)
   const [searchOpen, setSearchOpen] = useState(false)
+  const isDesktop = useMediaQuery('(min-width: 1024px)')
+  const [mobileTabBarHidden, setMobileTabBarHidden] = useState(false)
+  const [mobileHeaderActionsElement, setMobileHeaderActionsElement] = useState<HTMLElement | null>(null)
+  const [mobileTitleOverride, setMobileTitleOverride] = useState<string | null>(null)
 
   const isLogsPath = LOG_PATHS.some((path) => pathname === path || pathname.startsWith(`${path}/`))
   // 首页、聊天和日志自己管理滚动区域，其余设置页按内容撑高、由 main 滚动
-  const isScrollablePage = !isLogsPath && !CONVERSATION_PATHS.has(pathname) && pathname !== '/help-history'
+  const isScrollablePage = !isLogsPath && !CONVERSATION_PATHS.has(pathname) && pathname !== '/help-history' && pathname !== '/resource/person' && pathname !== '/chat-management'
 
   const settingsItems = useMemo<MenuItem[]>(
     () => [
@@ -94,6 +105,28 @@ export function ObservationLayout({ children }: { children: ReactNode }) {
     ],
     [builtInMenuSections, extensions]
   )
+
+  // 移动端管理页按插件分别分组，保留每个插件的全部页面入口。
+  const mobileMenuSections = useMemo<MenuSection[]>(() => [
+    ...builtInMenuSections,
+    ...extensions.filter((extension) => extension.pages.length > 0).map((extension) => ({
+      title: extension.workspace_title ?? extension.plugin_id,
+      literalTitle: true,
+      items: extension.pages.map((page) => ({
+        icon: extensionIcons[page.icon],
+        label: page.title,
+        literalLabel: true,
+        path: extensionPath(extension.plugin_id, page.id),
+      })),
+    })),
+  ], [builtInMenuSections, extensions])
+  const mobileNavValue = useMemo(() => ({
+    menuSections: mobileMenuSections,
+    openSearch: () => setSearchOpen(true),
+    setTabBarHidden: setMobileTabBarHidden,
+    headerActionsElement: mobileHeaderActionsElement,
+    setTitleOverride: setMobileTitleOverride,
+  }), [mobileMenuSections, mobileHeaderActionsElement])
 
   useEffect(() => {
     try {
@@ -146,13 +179,14 @@ export function ObservationLayout({ children }: { children: ReactNode }) {
   }
 
   return (
-    <LayoutVersionContext.Provider value="observation">
+    <MobileNavContext.Provider value={mobileNavValue}>
       <TooltipProvider delayDuration={300}>
         <SkipNav />
         {isElectron() && <TitleBar />}
         <div
           data-dashboard-shell="true"
           data-observation-shell="true"
+          data-mobile-mode={!isDesktop ? 'true' : 'false'}
           data-dashboard-page-background={pageBg.type}
           className={cn(
             'relative isolate flex h-[100dvh] overflow-hidden',
@@ -160,12 +194,12 @@ export function ObservationLayout({ children }: { children: ReactNode }) {
           )}
         >
           <BackgroundLayer config={pageBg} layerId="page" />
-          <ObservationSidebar
+          {isDesktop && <ObservationSidebar
             collapsed={collapsed}
             settingsItems={settingsItems}
             onOpenSearch={() => setSearchOpen(true)}
             onToggleCollapsed={() => setCollapsed((current) => !current)}
-          />
+          />}
           <div className="relative z-10 flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
             <HttpWarningBanner />
             <main
@@ -173,20 +207,52 @@ export function ObservationLayout({ children }: { children: ReactNode }) {
               data-dashboard-main="true"
               tabIndex={-1}
               className={cn(
-                'relative isolate min-h-0 flex-1 outline-none',
+                'relative isolate min-h-0 flex-1 outline-none max-lg:pb-[var(--mobile-dock-height,0px)] max-lg:pt-[env(safe-area-inset-top)]',
                 isScrollablePage
                   ? 'overflow-x-hidden overflow-y-auto overscroll-contain'
                   : 'overflow-hidden'
               )}
             >
-              {/* 与经典布局一致保持 h-full：设置页自带滚动区域，需要定高才能在内部滚动 */}
+              {/* 设置页自带滚动区域，桌面保持定高；窄屏的页头与页面上下排列。 */}
               <div
                 data-dashboard-workspace-content="true"
-                className="relative z-10 h-full min-h-full min-w-0"
+                className={cn(
+                  'relative z-10 h-full min-h-full min-w-0 max-lg:flex max-lg:flex-col',
+                  isScrollablePage && 'max-lg:not-has-[[data-plugin-viewport]]:h-auto'
+                )}
               >
-                {children}
+                {!isDesktop && pathname === '/' && <MobilePageHeader
+                  title={t('home.mobile.title')}
+                  trailing={<Link to="/settings" aria-label={t('home.mobile.openSettings')}
+                    data-mobile-header-button="true"
+                    className={cn(
+                      'text-foreground flex h-11 w-11 shrink-0 items-center justify-center rounded-full',
+                      MOBILE_GLASS_CLASS
+                    )}>
+                    <Settings aria-hidden="true" className="h-[22px] w-[22px]" strokeWidth={1.7} />
+                  </Link>}
+                  className="px-4 pt-3 pb-2"
+                />}
+                {!isDesktop && <MobileRouteHeader
+                  menuSections={mobileMenuSections}
+                  actionsRef={setMobileHeaderActionsElement}
+                  titleOverride={mobileTitleOverride}
+                />}
+                <MotionPage
+                  routeKey={pathname}
+                  className={cn(
+                    'min-w-0 lg:h-full',
+                    isScrollablePage
+                      ? 'lg:min-h-full max-lg:not-has-[[data-plugin-viewport]]:flex-[1_0_auto] max-lg:has-[[data-plugin-viewport]]:min-h-0 max-lg:has-[[data-plugin-viewport]]:flex-1'
+                      : 'min-h-0 flex-1'
+                  )}
+                >
+                  {children}
+                </MotionPage>
               </div>
             </main>
+            <MobileTabBar hidden={mobileTabBarHidden} onSearch={() => setSearchOpen(true)} />
+            {isScrollablePage && <BackToTop />}
           </div>
         </div>
         {botAvailable && (searchOpen || searchDialogLoaded) && (
@@ -196,6 +262,6 @@ export function ObservationLayout({ children }: { children: ReactNode }) {
         )}
         <Suspense fallback={null}>{botAvailable && <UpdateNoticeDialog />}</Suspense>
       </TooltipProvider>
-    </LayoutVersionContext.Provider>
+    </MobileNavContext.Provider>
   )
 }
