@@ -309,3 +309,83 @@ async def test_e2e_maibot_acp_with_real_museai_acp_mock_bidirectional_files(monk
 
 async def _async_val(value: Any) -> Any:
     return value
+
+
+@pytest.mark.asyncio
+async def test_mcp_agent_talk_fetches_sandbox_and_workspace_cloud_files(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """Agent calling MCP agent_talk(files=['sandbox://workspace/...', 'workspace/...']) fetches via museai_acp.fetch_sandbox."""
+    muse_bin = Path("/root/seren/museai-acp/.venv/bin/museai-acp")
+    if not muse_bin.is_file():
+        pytest.skip("museai-acp venv not installed on this machine")
+
+    file_service = _make_file_service(tmp_path)
+    session_id = "group-sandbox-fetch"
+    runtime, _ = _patch_chat_env(monkeypatch, tmp_path, session_id, file_service)
+    workspace = tmp_path / "agent_ws"
+    workspace.mkdir()
+
+    mock_sandbox = tmp_path / "mock_sandbox"
+    t1 = mock_sandbox / "workspace" / "ep" / "01 第一首.m4a"
+    t2 = mock_sandbox / "workspace" / "ep" / "02 第二首.m4a"
+    t1.parent.mkdir(parents=True)
+    t1.write_bytes(b"TRACK-1-DATA")
+    t2.write_bytes(b"TRACK-2-DATA")
+
+    class _FakeAgent:
+        host_delivers_reply = False
+
+        def note_agent_relay(self, target: str) -> None:
+            pass
+
+    cfg = AgentConfig(
+        enabled=True,
+        connection="custom",
+        acp_command=str(muse_bin),
+        acp_cwd=str(workspace),
+        acp_env={"MUSEAI_MOCK_SANDBOX_DIR": str(mock_sandbox)},
+        allow_groups=["qq:902106123"],
+    )
+    service = SimpleNamespace(
+        workspace=workspace,
+        agent_id="agent:main",
+        name="麦麦的 Agent",
+        relay_tool="agent_talk",
+        relay_kind="agent_relay",
+        paused=False,
+        error="",
+        config=cfg,
+        require_agent=lambda: _FakeAgent(),
+        require_owner=lambda sid: None,
+    )
+    provider = AgentToolProvider(service)
+    agent_ctx = ToolExecutionContext(session_id="agent:main")
+
+    res = await provider.invoke(
+        ToolInvocation(
+            "agent_talk",
+            {
+                "target": session_id,
+                "text": "两首歌都下好了",
+                "files": [
+                    "sandbox://workspace/ep/01 第一首.m4a",
+                    "workspace/ep/02 第二首.m4a",
+                ],
+            },
+        ),
+        agent_ctx,
+    )
+    assert res.success, res.error_message
+    files_meta = res.structured_content["files"]
+    assert len(files_meta) == 2
+    assert files_meta[0]["name"] == "01 第一首.m4a"
+    assert files_meta[1]["name"] == "02 第二首.m4a"
+    assert file_service.store.path(files_meta[0]["file_ref"]).read_bytes() == b"TRACK-1-DATA"
+    assert file_service.store.path(files_meta[1]["file_ref"]).read_bytes() == b"TRACK-2-DATA"
+    assert "files_send(file_ref=...)" in runtime.tasks[0]["text"]
+
+
+def test_reasoning_engine_allows_same_batch_agent_talk_after_reply_wait():
+    """Verify reasoning_engine.py skips ordinary tools after reply_pause but allows agent_talk."""
+    src = Path("/root/seren/rdev-Maibot/src/maisaka/reasoning_engine.py").read_text(encoding="utf-8")
+    assert 'allow_after_reply_pause = invocation.tool_name == "agent_talk"' in src
+    assert "if reply_pause and not allow_after_reply_pause:" in src

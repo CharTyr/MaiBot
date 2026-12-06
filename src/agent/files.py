@@ -9,9 +9,12 @@ import asyncio
 import base64
 import binascii
 import httpx
+import json
 import mimetypes
+import os
 import re
 import shutil
+import tempfile
 import time
 
 from src.files.service import get_file_service
@@ -21,7 +24,7 @@ from .images import _ensure_public_https_host
 if TYPE_CHECKING:
     from .service import AgentService
 
-MAX_AGENT_FILE_BYTES = 20 * 1024 * 1024
+MAX_AGENT_FILE_BYTES = 50 * 1024 * 1024
 MAX_AGENT_FILES_PER_CALL = 8
 RELAY_FILE_TTL_SECONDS = 7 * 86400
 _CLEANUP_INTERVAL_SECONDS = 3600.0
@@ -172,6 +175,104 @@ async def _fetch_https_file(url: str, max_bytes: int) -> tuple[bytes, str, str]:
     raise ValueError("远程文件重定向次数过多")
 
 
+def _resolve_sandbox_fetcher_python(service: "AgentService") -> Optional[Path]:
+    override = os.environ.get("MUSEAI_ACP_PYTHON", "").strip()
+    if override:
+        p = Path(override).expanduser()
+        if p.is_file():
+            return p
+    cmd = str(getattr(getattr(service, "config", None), "acp_command", "") or "").strip()
+    if not cmd:
+        return None
+    cmd_path = Path(cmd).expanduser()
+    candidates = [
+        cmd_path.parent / "python",
+        cmd_path.parent / "python3",
+        cmd_path.parent / ".venv" / "bin" / "python",
+        cmd_path.parent / ".venv" / "bin" / "python3",
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+async def _fetch_sandbox_file(
+    service: "AgentService",
+    reference: str,
+    max_bytes: int,
+    *,
+    timeout: float = 180.0,
+) -> tuple[bytes, str, str]:
+    cleaned = reference.strip()
+    if cleaned.startswith("workspace/"):
+        cleaned = "sandbox://" + cleaned
+    if not (cleaned.startswith("sandbox://") or cleaned.startswith("/media/raw/")):
+        raise ValueError(f"不支持的云端沙箱路径：{reference}")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ValueError("云端沙箱路径包含非法控制字符")
+    rel = cleaned[len("sandbox://") :] if cleaned.startswith("sandbox://") else cleaned
+    if any(part == ".." for part in unquote(rel.split("?", 1)[0]).replace("\\", "/").split("/")):
+        raise ValueError("云端沙箱路径禁止包含上级目录跳转")
+
+    python_bin = await asyncio.to_thread(_resolve_sandbox_fetcher_python, service)
+    if python_bin is None:
+        raise ValueError("未找到可用的 museai-acp Python 运行时，无法拉取 sandbox:// 文件")
+
+    acp_env = dict(getattr(getattr(service, "config", None), "acp_env", None) or {})
+    env = {**os.environ, **acp_env}
+
+    tmp_dir = Path(await asyncio.to_thread(tempfile.mkdtemp, prefix="maibot-sandbox-fetch-"))
+    try:
+        dest = tmp_dir / "artifact.bin"
+        proc = await asyncio.create_subprocess_exec(
+            str(python_bin),
+            "-m",
+            "museai_acp.fetch_sandbox",
+            cleaned,
+            str(dest),
+            "--max-bytes",
+            str(max_bytes),
+            env=env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        except TimeoutError as exc:
+            proc.kill()
+            await proc.communicate()
+            raise RuntimeError(f"从云端沙箱拉取文件超时（>{timeout:g}s）：{cleaned}") from exc
+
+        out_text = stdout.decode("utf-8", errors="replace").strip()
+        err_text = stderr.decode("utf-8", errors="replace").strip()
+        meta: Dict[str, Any] = {}
+        if out_text:
+            try:
+                meta = json.loads(out_text.splitlines()[-1])
+            except json.JSONDecodeError:
+                meta = {}
+        if proc.returncode != 0 or not meta.get("ok"):
+            reason = str(meta.get("error") or err_text[-300:] or f"exit={proc.returncode}")
+            raise RuntimeError(f"从云端沙箱拉取文件失败：{reason}")
+        if not dest.is_file():
+            raise RuntimeError("云端沙箱拉取完成但本地目标文件缺失")
+        data = await asyncio.to_thread(dest.read_bytes)
+        if not data:
+            raise ValueError("云端沙箱文件内容为空")
+        if len(data) > max_bytes:
+            raise ValueError(f"云端沙箱文件超过 {max_bytes // (1024 * 1024)} MiB 大小限制")
+        filename = sanitize_filename(str(meta.get("filename") or cleaned.rsplit("/", 1)[-1]))
+        mime_type = (
+            str(meta.get("mime_type") or "").split(";", 1)[0].strip().lower()
+            or mimetypes.guess_type(filename)[0]
+            or "application/octet-stream"
+        )
+        return data, filename, mime_type
+    finally:
+        await asyncio.to_thread(shutil.rmtree, tmp_dir, True)
+
+
 def _resolve_workspace_file(service: "AgentService", reference: str, max_bytes: int) -> tuple[bytes, str, str]:
     workspace = service.workspace.resolve()
     raw_ref = reference.strip()
@@ -266,8 +367,16 @@ async def resolve_inbound_files(
             data, filename, mime_type = await asyncio.to_thread(_decode_data_file_uri, ref, max_bytes)
         elif lowered.startswith(("https://", "http://")):
             data, filename, mime_type = await _fetch_https_file(ref, max_bytes)
+        elif lowered.startswith(("sandbox://", "/media/raw/")):
+            data, filename, mime_type = await _fetch_sandbox_file(service, ref, max_bytes)
         else:
-            data, filename, mime_type = await asyncio.to_thread(_resolve_workspace_file, service, ref, max_bytes)
+            try:
+                data, filename, mime_type = await asyncio.to_thread(_resolve_workspace_file, service, ref, max_bytes)
+            except ValueError:
+                if ref.startswith("workspace/") and await asyncio.to_thread(_resolve_sandbox_fetcher_python, service):
+                    data, filename, mime_type = await _fetch_sandbox_file(service, "sandbox://" + ref, max_bytes)
+                else:
+                    raise
         asset = await file_service.create(target, filename, data, mime_type)
         registered.append({
             "file_ref": asset.file_ref,

@@ -2559,9 +2559,15 @@ class MaisakaReasoningEngine:
             )
             tool_started_at = time.time()
             is_unexpanded_tool = not self._runtime.is_action_tool_currently_available(invocation.tool_name)
-            repeat_block = self._block_repeated_tool_call(invocation) if not reply_pause else None
-            if reply_pause:
-                # 同批调用都必须有回执，但回复要求结束后不能再执行其余工具。
+            allow_after_reply_pause = invocation.tool_name == "agent_talk"
+            repeat_block = (
+                self._block_repeated_tool_call(invocation)
+                if (not reply_pause or allow_after_reply_pause)
+                else None
+            )
+            if reply_pause and not allow_after_reply_pause:
+                # 同批调用都必须有回执，但回复要求结束后不能再执行其余工具；
+                # agent_talk 属于后台异步派单，放行执行以免在“收到/稍等”回复后被静默吞单。
                 result = ToolExecutionResult(
                     tool_name=invocation.tool_name, success=False,
                     error_message=f"未执行：前面的 reply 已选择 after_reply={reply_pause}。",

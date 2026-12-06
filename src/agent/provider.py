@@ -35,7 +35,7 @@ def tool_specs() -> List[ToolSpec]:
                 "files": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "普通聊天涉及文件附件时填对应 file_ref（可从消息或 files_list 获取）；Agent 回传文件可填工作区路径、data:<mime>;name=<文件名>;base64,... 或公开 https 文件链接。",
+                    "description": "普通聊天涉及文件附件时填对应 file_ref（可从消息或 files_list 获取）；Agent 回传文件可填 sandbox://workspace/... 云端沙箱路径（麦麦自动免审批直拉，单文件不超过 50 MiB，多曲/大包可分轨逐个传）、本机工作区路径、data:<mime>;name=<文件名>;base64,... 或公开 https 文件链接。",
                 },
             },
             ["text"],
