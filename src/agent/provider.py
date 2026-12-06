@@ -26,7 +26,7 @@ def tool_specs() -> List[ToolSpec]:
             "回执仅表示已入队，不代表已经向 IM 发言。",
             {
                 "text": {"type": "string", "description": "传话正文：普通聊天写明任务目标、已知线索与期望输出格式；Agent 写回传结论或提问。"},
-                "target": {"type": "string", "description": "普通聊天留空；Agent 回信时填写目标聊天流的真实 session_id。"},
+                "target": {"type": "string", "description": "普通聊天留空；Agent 回信时填写消息头「回复目标」里的真实聊天 session_id（严禁填 __maibot_agent__）。"},
                 "images": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -35,7 +35,7 @@ def tool_specs() -> List[ToolSpec]:
                 "files": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "普通聊天涉及文件附件时填对应 file_ref（可从消息或 files_list 获取）；Agent 回传文件可填 sandbox://workspace/... 云端沙箱路径（麦麦自动免审批直拉，单文件不超过 50 MiB，多曲/大包可分轨逐个传）、本机工作区路径、data:<mime>;name=<文件名>;base64,... 或公开 https 文件链接。",
+                    "description": "普通聊天涉及文件附件时填对应 file_ref（可从消息或 files_list 获取）；Agent 回传文件可填 sandbox://workspace/... 云端沙箱路径（麦麦立即返回受理回执，后台单连接批量免审批直拉并单文件容错登记，单文件上限 50 MiB、单次最多 8 个，大专辑/大包按单曲或分卷放入）、本机工作区路径、data:<mime>;name=<文件名>;base64,... 或公开 https 文件链接。",
                 },
             },
             ["text"],

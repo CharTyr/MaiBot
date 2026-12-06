@@ -1,7 +1,7 @@
-"""Agent 双向文件附件桥接：聊天附件出站暂存、ACP 产物自动登记、MCP data URI/工作区/公网 HTTPS 入站登记。"""
+"""Agent 双向文件附件桥接：聊天附件出站暂存、ACP 产物自动登记、MCP 沙箱/工作区/data URI/HTTPS 入站登记。"""
 
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import unquote, urljoin, urlsplit
 from uuid import uuid4
 
@@ -17,12 +17,15 @@ import shutil
 import tempfile
 import time
 
+from src.common.logger import get_logger
 from src.files.service import get_file_service
 
 from .images import _ensure_public_https_host
 
 if TYPE_CHECKING:
     from .service import AgentService
+
+logger = get_logger("agent.files")
 
 MAX_AGENT_FILE_BYTES = 50 * 1024 * 1024
 MAX_AGENT_FILES_PER_CALL = 8
@@ -146,7 +149,7 @@ def _filename_from_disposition(header: str) -> str:
 
 async def _fetch_https_file(url: str, max_bytes: int) -> tuple[bytes, str, str]:
     current = url.strip()
-    async with httpx.AsyncClient(follow_redirects=False, timeout=30.0, trust_env=False) as client:
+    async with httpx.AsyncClient(follow_redirects=False, timeout=60.0, trust_env=False) as client:
         for _ in range(4):
             await asyncio.to_thread(_ensure_public_https_host, current)
             async with client.stream("GET", current) as response:
@@ -197,13 +200,7 @@ def _resolve_sandbox_fetcher_python(service: "AgentService") -> Optional[Path]:
     return None
 
 
-async def _fetch_sandbox_file(
-    service: "AgentService",
-    reference: str,
-    max_bytes: int,
-    *,
-    timeout: float = 180.0,
-) -> tuple[bytes, str, str]:
+def _validate_sandbox_ref(reference: str) -> str:
     cleaned = reference.strip()
     if cleaned.startswith("workspace/"):
         cleaned = "sandbox://" + cleaned
@@ -214,7 +211,17 @@ async def _fetch_sandbox_file(
     rel = cleaned[len("sandbox://") :] if cleaned.startswith("sandbox://") else cleaned
     if any(part == ".." for part in unquote(rel.split("?", 1)[0]).replace("\\", "/").split("/")):
         raise ValueError("云端沙箱路径禁止包含上级目录跳转")
+    return cleaned
 
+
+async def _fetch_sandbox_file(
+    service: "AgentService",
+    reference: str,
+    max_bytes: int,
+    *,
+    timeout: float = 180.0,
+) -> tuple[bytes, str, str]:
+    cleaned = _validate_sandbox_ref(reference)
     python_bin = await asyncio.to_thread(_resolve_sandbox_fetcher_python, service)
     if python_bin is None:
         raise ValueError("未找到可用的 museai-acp Python 运行时，无法拉取 sandbox:// 文件")
@@ -273,6 +280,99 @@ async def _fetch_sandbox_file(
         await asyncio.to_thread(shutil.rmtree, tmp_dir, True)
 
 
+async def _fetch_sandbox_files_batch(
+    service: "AgentService",
+    references: Sequence[str],
+    max_bytes: int,
+) -> List[Dict[str, Any]]:
+    """通过单次 museai_acp.fetch_sandbox --batch 子进程复用同一条 Noise 连接批量拉取。"""
+    cleaned_refs = [_validate_sandbox_ref(ref) for ref in references]
+    python_bin = await asyncio.to_thread(_resolve_sandbox_fetcher_python, service)
+    if python_bin is None:
+        raise ValueError("未找到可用的 museai-acp Python 运行时，无法拉取 sandbox:// 文件")
+
+    acp_env = dict(getattr(getattr(service, "config", None), "acp_env", None) or {})
+    env = {**os.environ, **acp_env}
+    timeout = min(600.0, max(180.0, 90.0 * len(cleaned_refs)))
+
+    tmp_dir = Path(await asyncio.to_thread(tempfile.mkdtemp, prefix="maibot-sandbox-batch-"))
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            str(python_bin),
+            "-m",
+            "museai_acp.fetch_sandbox",
+            "--batch",
+            str(tmp_dir),
+            "--max-bytes",
+            str(max_bytes),
+            *cleaned_refs,
+            env=env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        except TimeoutError as exc:
+            proc.kill()
+            await proc.communicate()
+            raise RuntimeError(f"从云端沙箱批量拉取文件超时（>{timeout:g}s）") from exc
+
+        out_text = stdout.decode("utf-8", errors="replace").strip()
+        err_text = stderr.decode("utf-8", errors="replace").strip()
+        payload: Dict[str, Any] = {}
+        if out_text:
+            try:
+                payload = json.loads(out_text.splitlines()[-1])
+            except json.JSONDecodeError:
+                payload = {}
+        raw_items = payload.get("items")
+        if proc.returncode != 0 or not payload.get("ok") or not isinstance(raw_items, list):
+            reason = str(payload.get("error") or err_text[-300:] or f"exit={proc.returncode}")
+            raise RuntimeError(f"从云端沙箱批量拉取失败：{reason}")
+
+        results: List[Dict[str, Any]] = []
+        for idx, cleaned in enumerate(cleaned_refs):
+            item = raw_items[idx] if idx < len(raw_items) and isinstance(raw_items[idx], dict) else {}
+            if not item.get("ok"):
+                results.append(
+                    {
+                        "ok": False,
+                        "error": str(item.get("error") or "云端沙箱拉取失败"),
+                    }
+                )
+                continue
+            local_path = Path(str(item.get("path") or ""))
+            if not local_path.is_file():
+                results.append({"ok": False, "error": "云端沙箱拉取完成但本地目标文件缺失"})
+                continue
+            data = await asyncio.to_thread(local_path.read_bytes)
+            if not data:
+                results.append({"ok": False, "error": "云端沙箱文件内容为空"})
+                continue
+            if len(data) > max_bytes:
+                results.append(
+                    {"ok": False, "error": f"云端沙箱文件超过 {max_bytes // (1024 * 1024)} MiB 大小限制"}
+                )
+                continue
+            filename = sanitize_filename(str(item.get("filename") or cleaned.rsplit("/", 1)[-1]))
+            mime_type = (
+                str(item.get("mime_type") or "").split(";", 1)[0].strip().lower()
+                or mimetypes.guess_type(filename)[0]
+                or "application/octet-stream"
+            )
+            results.append(
+                {
+                    "ok": True,
+                    "data": data,
+                    "filename": filename,
+                    "mime_type": mime_type,
+                }
+            )
+        return results
+    finally:
+        await asyncio.to_thread(shutil.rmtree, tmp_dir, True)
+
+
 def _resolve_workspace_file(service: "AgentService", reference: str, max_bytes: int) -> tuple[bytes, str, str]:
     workspace = service.workspace.resolve()
     raw_ref = reference.strip()
@@ -290,6 +390,91 @@ def _resolve_workspace_file(service: "AgentService", reference: str, max_bytes: 
     data = resolved.read_bytes()
     mime_type = mimetypes.guess_type(resolved.name)[0] or "application/octet-stream"
     return data, sanitize_filename(resolved.name), mime_type
+
+
+def _classify_inbound_ref_sync(service: "AgentService", reference: str) -> tuple[str, str]:
+    ref = reference.strip()
+    lowered = ref.lower()
+    if lowered.startswith("data:"):
+        return "data", ref
+    if lowered.startswith(("https://", "http://")):
+        return "https", ref
+    if lowered.startswith(("sandbox://", "/media/raw/")):
+        return "sandbox", ref
+    workspace = service.workspace.resolve()
+    try:
+        candidate = _file_uri_to_path(ref) if lowered.startswith("file:") else (workspace / Path(ref).expanduser())
+        resolved = candidate.resolve()
+        if resolved.is_relative_to(workspace) and resolved.is_file():
+            return "workspace", ref
+    except (ValueError, OSError):
+        pass
+    if ref.startswith("workspace/") and _resolve_sandbox_fetcher_python(service) is not None:
+        return "sandbox", "sandbox://" + ref
+    return "workspace", ref
+
+
+async def should_fetch_inbound_files_async(
+    service: "AgentService",
+    references: Sequence[str],
+) -> bool:
+    """判断入站附件列表中是否包含远程/云端沙箱拉取项（需转后台防 MCP 客户端超时）。"""
+    if isinstance(references, str) or not references:
+        return False
+
+    def _check() -> bool:
+        for raw in references:
+            if not isinstance(raw, str) or not raw.strip():
+                continue
+            kind, _ = _classify_inbound_ref_sync(service, raw)
+            if kind in {"sandbox", "https"}:
+                return True
+        return False
+
+    return await asyncio.to_thread(_check)
+
+
+async def prevalidate_inbound_files(
+    service: "AgentService",
+    references: Sequence[str],
+) -> None:
+    """在 MCP 立即回执前做同步快检（类型、上限、SSRF、路径穿越、fetcher 可用性）。"""
+    if isinstance(references, str) or not all(isinstance(ref, str) and ref.strip() for ref in references):
+        raise ValueError("files 必须是非空文件引用组成的列表")
+    if not references:
+        return
+    if len(references) > MAX_AGENT_FILES_PER_CALL:
+        raise ValueError(f"单次最多回传 {MAX_AGENT_FILES_PER_CALL} 个文件")
+
+    file_service = get_file_service()
+    file_service.require_enabled()
+
+    def _validate_all() -> None:
+        has_sandbox = False
+        workspace = service.workspace.resolve()
+        for raw_ref in references:
+            kind, norm = _classify_inbound_ref_sync(service, raw_ref)
+            if kind == "sandbox":
+                _validate_sandbox_ref(norm)
+                has_sandbox = True
+            elif kind == "https":
+                _ensure_public_https_host(norm)
+            elif kind == "data":
+                if not _DATA_URI_RE.match(norm):
+                    raise ValueError("无效的 data:<mime>;base64,... 文件 URI")
+            else:
+                candidate = (
+                    _file_uri_to_path(norm)
+                    if norm.lower().startswith("file:")
+                    else (workspace / Path(norm).expanduser())
+                )
+                resolved = candidate.resolve()
+                if not resolved.is_relative_to(workspace):
+                    raise ValueError("附件必须位于当前 Agent 工作目录内")
+        if has_sandbox and _resolve_sandbox_fetcher_python(service) is None:
+            raise ValueError("未找到可用的 museai-acp Python 运行时，无法拉取 sandbox:// 文件")
+
+    await asyncio.to_thread(_validate_all)
 
 
 async def resolve_outbound_files(
@@ -342,12 +527,82 @@ async def resolve_outbound_files(
     return staged
 
 
+async def resolve_inbound_files_partial(
+    service: "AgentService",
+    target: str,
+    references: Sequence[str],
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, str]]]:
+    """外接 Agent -> 普通聊天：批量拉取并逐个容错登记，单文件失败不连累其余文件。"""
+    if isinstance(references, str) or not all(isinstance(ref, str) and ref.strip() for ref in references):
+        raise ValueError("files 必须是非空文件引用组成的列表")
+    if not references:
+        return [], []
+    if len(references) > MAX_AGENT_FILES_PER_CALL:
+        raise ValueError(f"单次最多回传 {MAX_AGENT_FILES_PER_CALL} 个文件")
+
+    file_service = get_file_service()
+    file_service.require_enabled()
+    max_bytes = _effective_limit_bytes(file_service, cap=MAX_AGENT_FILE_BYTES)
+
+    classified: List[Tuple[int, str, str, str]] = await asyncio.to_thread(
+        lambda: [(idx, raw_ref, *_classify_inbound_ref_sync(service, raw_ref)) for idx, raw_ref in enumerate(references)]
+    )
+
+    sandbox_entries = [(idx, raw_ref, norm) for idx, raw_ref, kind, norm in classified if kind == "sandbox"]
+    sandbox_results: Dict[int, Dict[str, Any]] = {}
+    if sandbox_entries:
+        try:
+            batch_out = await _fetch_sandbox_files_batch(
+                service,
+                [norm for _, _, norm in sandbox_entries],
+                max_bytes,
+            )
+            for (idx, _, _), item in zip(sandbox_entries, batch_out):
+                sandbox_results[idx] = item
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("批量拉取沙箱附件整体失败: %s", exc)
+            for idx, _, _ in sandbox_entries:
+                sandbox_results[idx] = {"ok": False, "error": str(exc)}
+
+    registered: List[Dict[str, Any]] = []
+    failed: List[Dict[str, str]] = []
+    for idx, raw_ref, kind, norm in classified:
+        try:
+            if kind == "sandbox":
+                item = sandbox_results.get(idx) or {"ok": False, "error": "云端沙箱拉取结果缺失"}
+                if not item.get("ok"):
+                    raise RuntimeError(str(item.get("error") or "云端沙箱拉取失败"))
+                data = item["data"]
+                filename = item["filename"]
+                mime_type = item["mime_type"]
+            elif kind == "data":
+                data, filename, mime_type = await asyncio.to_thread(_decode_data_file_uri, norm, max_bytes)
+            elif kind == "https":
+                data, filename, mime_type = await _fetch_https_file(norm, max_bytes)
+            else:
+                data, filename, mime_type = await asyncio.to_thread(_resolve_workspace_file, service, norm, max_bytes)
+
+            asset = await file_service.create(target, filename, data, mime_type)
+            registered.append(
+                {
+                    "file_ref": asset.file_ref,
+                    "name": asset.name,
+                    "mime_type": asset.mime_type,
+                    "size": asset.size,
+                }
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("登记入站附件失败 (%s): %s", raw_ref, exc)
+            failed.append({"ref": raw_ref, "error": str(exc)})
+    return registered, failed
+
+
 async def resolve_inbound_files(
     service: "AgentService",
     target: str,
     references: Sequence[str],
 ) -> List[Dict[str, Any]]:
-    """外接 Agent -> 普通聊天（MCP agent_talk）：校验并登记为目标聊天附件，返回 file_ref 列表。"""
+    """外接 Agent -> 普通聊天（严格模式）：校验并登记为目标聊天附件，任一失败抛出异常。"""
     if isinstance(references, str) or not all(isinstance(ref, str) and ref.strip() for ref in references):
         raise ValueError("files 必须是非空文件引用组成的列表")
     if not references:
@@ -361,29 +616,24 @@ async def resolve_inbound_files(
 
     registered: List[Dict[str, Any]] = []
     for raw_ref in references:
-        ref = raw_ref.strip()
-        lowered = ref.lower()
-        if lowered.startswith("data:"):
-            data, filename, mime_type = await asyncio.to_thread(_decode_data_file_uri, ref, max_bytes)
-        elif lowered.startswith(("https://", "http://")):
-            data, filename, mime_type = await _fetch_https_file(ref, max_bytes)
-        elif lowered.startswith(("sandbox://", "/media/raw/")):
-            data, filename, mime_type = await _fetch_sandbox_file(service, ref, max_bytes)
+        kind, norm = await asyncio.to_thread(_classify_inbound_ref_sync, service, raw_ref)
+        if kind == "data":
+            data, filename, mime_type = await asyncio.to_thread(_decode_data_file_uri, norm, max_bytes)
+        elif kind == "https":
+            data, filename, mime_type = await _fetch_https_file(norm, max_bytes)
+        elif kind == "sandbox":
+            data, filename, mime_type = await _fetch_sandbox_file(service, norm, max_bytes)
         else:
-            try:
-                data, filename, mime_type = await asyncio.to_thread(_resolve_workspace_file, service, ref, max_bytes)
-            except ValueError:
-                if ref.startswith("workspace/") and await asyncio.to_thread(_resolve_sandbox_fetcher_python, service):
-                    data, filename, mime_type = await _fetch_sandbox_file(service, "sandbox://" + ref, max_bytes)
-                else:
-                    raise
+            data, filename, mime_type = await asyncio.to_thread(_resolve_workspace_file, service, norm, max_bytes)
         asset = await file_service.create(target, filename, data, mime_type)
-        registered.append({
-            "file_ref": asset.file_ref,
-            "name": asset.name,
-            "mime_type": asset.mime_type,
-            "size": asset.size,
-        })
+        registered.append(
+            {
+                "file_ref": asset.file_ref,
+                "name": asset.name,
+                "mime_type": asset.mime_type,
+                "size": asset.size,
+            }
+        )
     return registered
 
 

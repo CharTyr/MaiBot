@@ -312,11 +312,15 @@ async def _async_val(value: Any) -> Any:
 
 
 @pytest.mark.asyncio
-async def test_mcp_agent_talk_fetches_sandbox_and_workspace_cloud_files(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
-    """Agent calling MCP agent_talk(files=['sandbox://workspace/...', 'workspace/...']) fetches via museai_acp.fetch_sandbox."""
+async def test_mcp_agent_talk_fetches_sandbox_and_workspace_cloud_files_async_batch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """Agent MCP agent_talk(files=[sandbox://..., workspace/..., oversized]) returns immediately and isolates errors."""
     muse_bin = Path("/root/seren/museai-acp/.venv/bin/museai-acp")
     if not muse_bin.is_file():
         pytest.skip("museai-acp venv not installed on this machine")
+
+    from src.agent import messaging
 
     file_service = _make_file_service(tmp_path)
     session_id = "group-sandbox-fetch"
@@ -327,15 +331,18 @@ async def test_mcp_agent_talk_fetches_sandbox_and_workspace_cloud_files(monkeypa
     mock_sandbox = tmp_path / "mock_sandbox"
     t1 = mock_sandbox / "workspace" / "ep" / "01 第一首.m4a"
     t2 = mock_sandbox / "workspace" / "ep" / "02 第二首.m4a"
+    missing = "sandbox://workspace/ep/missing.zip"
     t1.parent.mkdir(parents=True)
     t1.write_bytes(b"TRACK-1-DATA")
     t2.write_bytes(b"TRACK-2-DATA")
+
+    noted: list[str] = []
 
     class _FakeAgent:
         host_delivers_reply = False
 
         def note_agent_relay(self, target: str) -> None:
-            pass
+            noted.append(target)
 
     cfg = AgentConfig(
         enabled=True,
@@ -365,23 +372,114 @@ async def test_mcp_agent_talk_fetches_sandbox_and_workspace_cloud_files(monkeypa
             "agent_talk",
             {
                 "target": session_id,
-                "text": "两首歌都下好了",
+                "text": "两首歌都下好了，zip 不存在",
                 "files": [
                     "sandbox://workspace/ep/01 第一首.m4a",
                     "workspace/ep/02 第二首.m4a",
+                    missing,
                 ],
             },
         ),
         agent_ctx,
     )
     assert res.success, res.error_message
-    files_meta = res.structured_content["files"]
-    assert len(files_meta) == 2
-    assert files_meta[0]["name"] == "01 第一首.m4a"
-    assert files_meta[1]["name"] == "02 第二首.m4a"
-    assert file_service.store.path(files_meta[0]["file_ref"]).read_bytes() == b"TRACK-1-DATA"
-    assert file_service.store.path(files_meta[1]["file_ref"]).read_bytes() == b"TRACK-2-DATA"
-    assert "files_send(file_ref=...)" in runtime.tasks[0]["text"]
+    sc = res.structured_content
+    assert sc["delivered"] is True
+    assert sc["async_files"] is True
+    assert sc["queued_files"] == 3
+    assert noted == [session_id]
+
+    await messaging.wait_background_relays()
+
+    assert len(runtime.tasks) == 1
+    task_text = runtime.tasks[0]["text"]
+    assert "files_send(file_ref=...)" in task_text
+    assert "01 第一首.m4a" in task_text
+    assert "02 第二首.m4a" in task_text
+    assert "以下附件拉取失败" in task_text
+    assert "missing.zip" in task_text
+    assert "回复器看不到本条传话正文" in task_text
+
+    prefix = "附件文件（已登记到当前聊天，如需发送给用户请直接调用 files_send(file_ref=...)）："
+    files_line = next(line for line in task_text.splitlines() if line.startswith(prefix))
+    registered = json.loads(files_line[len(prefix) :])
+    by_name = {item["name"]: item for item in registered}
+    assert set(by_name.keys()) == {"01 第一首.m4a", "02 第二首.m4a"}
+    assert file_service.store.path(by_name["01 第一首.m4a"]["file_ref"]).read_bytes() == b"TRACK-1-DATA"
+    assert file_service.store.path(by_name["02 第二首.m4a"]["file_ref"]).read_bytes() == b"TRACK-2-DATA"
+
+
+@pytest.mark.asyncio
+async def test_mcp_agent_talk_rejects_self_target_and_bad_refs_synchronously(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    from src.agent import messaging
+
+    file_service = _make_file_service(tmp_path)
+    session_id = "group-guard-check"
+    runtime, _ = _patch_chat_env(monkeypatch, tmp_path, session_id, file_service)
+    workspace = tmp_path / "agent_ws"
+    workspace.mkdir()
+
+    class _FakeAgent:
+        host_delivers_reply = False
+
+    cfg = AgentConfig(
+        enabled=True,
+        connection="custom",
+        acp_command="/bin/echo",
+        acp_cwd=str(workspace),
+        allow_groups=["qq:902106123"],
+    )
+    service = SimpleNamespace(
+        workspace=workspace,
+        agent_id="__maibot_agent__",
+        name="麦麦的 Agent",
+        relay_tool="agent_talk",
+        relay_kind="agent_relay",
+        paused=False,
+        error="",
+        config=cfg,
+        require_agent=lambda: _FakeAgent(),
+        require_owner=lambda sid: None,
+    )
+    provider = AgentToolProvider(service)
+    agent_ctx = ToolExecutionContext(session_id="__maibot_agent__")
+
+    # 1. Self target rejected with clear hint
+    bad_target = await provider.invoke(
+        ToolInvocation("agent_talk", {"target": "__maibot_agent__", "text": "hello"}),
+        agent_ctx,
+    )
+    assert not bad_target.success
+    assert "不要" in bad_target.error_message or "不能留空或填 __maibot_agent__" in bad_target.error_message
+
+    # 2. Traversal in sandbox:// rejected synchronously
+    bad_sandbox = await provider.invoke(
+        ToolInvocation(
+            "agent_talk",
+            {"target": session_id, "text": "hi", "files": ["sandbox://workspace/../secret.txt"]},
+        ),
+        agent_ctx,
+    )
+    assert not bad_sandbox.success
+    assert "上级目录跳转" in bad_sandbox.error_message
+
+    # 3. Private IP SSRF rejected synchronously
+    bad_ssrf = await provider.invoke(
+        ToolInvocation(
+            "agent_talk",
+            {"target": session_id, "text": "hi", "files": ["http://127.0.0.1:8080/secret.bin"]},
+        ),
+        agent_ctx,
+    )
+    assert not bad_ssrf.success
+    assert len(runtime.tasks) == 0
+
+    # 4. deliver_host_reply includes replyer isolation hint
+    await messaging.deliver_host_reply(service, session_id, "task-1", "https://example.com/ok")
+    assert len(runtime.tasks) == 1
+    assert "回复器看不到本条传话正文" in runtime.tasks[0]["text"]
 
 
 def test_reasoning_engine_allows_same_batch_agent_talk_after_reply_wait():
