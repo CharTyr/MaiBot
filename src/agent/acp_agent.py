@@ -16,6 +16,7 @@ import os
 from src.common.async_work import run_sync_work
 from src.common.data_models.message_component_data_model import ImageComponent
 from src.common.json_storage import read_json, write_json
+from src.common.logger import get_logger
 from src.files.provider import FileToolProvider
 
 from src.llm_models.payload_content.context_item import (
@@ -29,6 +30,9 @@ from .mcp_server import ToolMCPServer
 
 if TYPE_CHECKING:
     from .service import AgentService
+
+
+logger = get_logger("agent.acp")
 
 
 class AgentTurnError(RuntimeError):
@@ -59,6 +63,17 @@ class AcpAgent:
         self.mcp: Optional[ToolMCPServer] = None
         self.capabilities: Dict[str, Any] = {}
         self._connected_session_id: Optional[str] = None
+        self._reply_chunks: Optional[List[str]] = None
+
+    @property
+    def host_delivers_reply(self) -> bool:
+        return self.config.reply_delivery == "host"
+
+    @property
+    def external_session_id(self) -> Optional[str]:
+        if self.host_delivers_reply:
+            return self._connected_session_id
+        return self.backend_state.get("session_id")
 
     async def load(self) -> None:
         await asyncio.to_thread(self.history.load)
@@ -124,24 +139,32 @@ class AcpAgent:
         cwd = await asyncio.to_thread(Path(self.config.acp_cwd).expanduser().resolve) if self.config.acp_cwd else self.history.root / "workspace"
         remote_cwd = session_cwd(self.config, cwd)
         await asyncio.to_thread(cwd.mkdir, parents=True, exist_ok=True)
-        if self.backend_state.get("cwd", remote_cwd) != remote_cwd:
+        isolated = self.host_delivers_reply
+        if not isolated and self.backend_state.get("cwd", remote_cwd) != remote_cwd:
             raise ValueError("ACP 会话的主机工作目录已改变，请恢复原工作目录再连接。")
-        from .provider import AgentToolProvider
-
-        self.mcp = ToolMCPServer(
-            [AgentToolProvider(self.service), FileToolProvider()],
-            self.service.agent_id, self.config.acp_timeout, port=self.config.mcp_port,
-        )
         self.connection = ACPConnection(self._update)
         try:
-            mount = await self.mcp.start()
-            self.capabilities = await self.connection.initialize(self.config, cwd, "maibot-agent", mcp_port=self.mcp.port)
-            session_id = self.backend_state.get("session_id")
+            if not isolated:
+                from .provider import AgentToolProvider
+
+                self.mcp = ToolMCPServer(
+                    [AgentToolProvider(self.service), FileToolProvider()],
+                    self.service.agent_id, self.config.acp_timeout, port=self.config.mcp_port,
+                )
+            mount = await self.mcp.start() if self.mcp is not None else None
+            self.capabilities = await self.connection.initialize(
+                self.config, cwd, "maibot-agent", mcp_port=self.mcp.port if self.mcp else None,
+                require_http_mcp=not isolated,
+            )
+            session_id = None if isolated else self.backend_state.get("session_id")
             if session_id and "resume" not in self.capabilities.get("sessionCapabilities", {}):
-                raise ValueError("外部 Agent 未声明 session/resume 能力，不能恢复已记录的会话")
+                # 外部 Agent 不支持 resume：已记录的会话无法恢复，改为开新会话。
+                session_id = None
             session = await self.connection.open_session(remote_cwd, mount, session_id, self.config.acp_timeout)
             self._connected_session_id = session_id if session_id else session["sessionId"]
-            if not session_id:
+            if not isolated and not session_id:
+                # 新会话不能继承旧会话的提示词同步标记。
+                self.backend_state.pop("policy", None)
                 self.backend_state.update(session_id=self._connected_session_id, cwd=remote_cwd)
                 await self.save()
             await self.connection.select_model(self.config, session, self._connected_session_id)
@@ -150,13 +173,15 @@ class AcpAgent:
             raise
 
     async def _update(self, params: Dict[str, Any]) -> None:
-        if params["sessionId"] != self.backend_state.get("session_id"):
+        if params["sessionId"] != self._connected_session_id:
             return
         update = params["update"]
         kind = update["sessionUpdate"]
         if kind in {"agent_message_chunk", "agent_thought_chunk"}:
             content = update["content"]
             if content["type"] == "text" and content["text"]:
+                if kind == "agent_message_chunk" and self._reply_chunks is not None:
+                    self._reply_chunks.append(content["text"])
                 meta = ContextItemMeta.create(logical_turn_id=str(update.get("messageId", params["sessionId"])))
                 # 流式片段必须原样保存；完整响应的归一化会吞掉片段间的空格和换行。
                 items = [ReasoningItem(meta=meta, text_parts=(content["text"],),
@@ -188,7 +213,7 @@ class AcpAgent:
             await self.history.append(record)
 
     async def _cancel_prompt(self, prompt: asyncio.Task[Any]) -> None:
-        await self.connection.notify("session/cancel", {"sessionId": self.backend_state["session_id"]})
+        await self.connection.notify("session/cancel", {"sessionId": self._connected_session_id})
         grace = min(self.config.acp_timeout, 2) if self.service._closing else self.config.acp_timeout
         try:
             await asyncio.wait_for(asyncio.shield(prompt), grace)
@@ -197,8 +222,8 @@ class AcpAgent:
             raise RuntimeError("ACP 未确认取消，连接已关闭；不会重发原任务") from None
 
     async def run_turn(self) -> None:
+        isolated = self.host_delivers_reply
         try:
-            await self.connect()
             if self.pending is not None:
                 uncertain = set(self.pending["input_ids"])
                 self.inbox = [record for record in self.inbox if record["id"] not in uncertain]
@@ -208,18 +233,28 @@ class AcpAgent:
                 await self.history.append(await self.record("step", [warning]))
                 self.pending = None
                 await self.save()
-            batch = list(self.inbox)
+            # 仅显式回传模式沿用独立 Agent 的共享会话与批处理。
+            batch = self.inbox[:1] if isolated else list(self.inbox)
             if not batch:
                 return
-            items = await asyncio.to_thread(self.history.unpack, [item for record in batch for item in record["items"]])
+            await self.connect()
+            target = batch[0].get("reply_to") if isolated else None
             prompt = []
-            # ACP prompt 传递接入说明，不冒充外部 harness 的系统消息。
-            # 按内容同步，旧会话及能力/人格资料变更后也能收到最新说明。
-            policy = await asyncio.to_thread(self.service.policy)
-            policy_key = hashlib.sha256(policy.encode()).hexdigest()
-            if self.backend_state.get("policy") != policy_key:
-                prompt.append({"type": "text", "text": policy})
-            prompt.append({"type": "text", "text": await self.service.context()})
+            policy_key = None
+            if isolated:
+                # 固定前缀也避免外部 harness 将用户正文当作 /mode 等控制命令。
+                prompt.append({"type": "text", "text": (
+                    "下面是本轮委派任务。请交付本轮的结果或明确说明未完成的部分，"
+                    "不要只报告进度，也不需要调用麦麦的回传工具。"
+                )})
+            else:
+                # ACP prompt 传递接入说明，不冒充外部 harness 的系统消息。
+                policy = await asyncio.to_thread(self.service.policy)
+                policy_key = hashlib.sha256(policy.encode()).hexdigest()
+                if self.backend_state.get("policy") != policy_key:
+                    prompt.append({"type": "text", "text": policy})
+                prompt.append({"type": "text", "text": await self.service.context()})
+            items = await asyncio.to_thread(self.history.unpack, [item for record in batch for item in record["items"]])
             for item in items:
                 for part in item.parts:
                     if isinstance(part, ContextImagePart):
@@ -235,8 +270,10 @@ class AcpAgent:
                 self.inbox.remove(record)
             await self.save()
             self.state = "thinking"
+            if target:
+                self._reply_chunks = []
             task = asyncio.create_task(self.connection.request("session/prompt", {
-                "sessionId": self.backend_state["session_id"], "prompt": prompt,
+                "sessionId": self._connected_session_id, "prompt": prompt,
             }), name="agent.acp.prompt")
             try:
                 result = await asyncio.shield(task)
@@ -248,7 +285,9 @@ class AcpAgent:
                 raise AgentTurnError(str(exc), batch) from exc
             except asyncio.CancelledError:
                 await self._cancel_prompt(task)
-                self.backend_state.update(policy=policy_key, stop_reason="cancelled")
+                if policy_key is not None:
+                    self.backend_state["policy"] = policy_key
+                self.backend_state["stop_reason"] = "cancelled"
                 self.pending = None
                 await self.save()
                 raise
@@ -256,15 +295,33 @@ class AcpAgent:
                 if not task.done():
                     task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
-            self.backend_state["policy"] = policy_key
+            if policy_key is not None:
+                self.backend_state["policy"] = policy_key
             self.backend_state["stop_reason"] = result["stopReason"]
             self.pending = None
             await self.save()
             if result["stopReason"] != "end_turn":
                 # 已收到最终回执，保留输出并清除在途标记；报告单轮失败，不重发原任务。
                 raise AgentTurnError(f"外接 Agent 未正常完成：{result['stopReason']}，已有输出已保留，原任务不会自动重发", batch)
+            if target:
+                from .messaging import deliver_host_reply
+
+                text = "".join(self._reply_chunks or ()).strip()
+                if not text:
+                    raise AgentTurnError("外接 Agent 未返回可回传的正文", batch)
+                try:
+                    await deliver_host_reply(self.service, target, batch[0]["id"], text)
+                except (OSError, RuntimeError, ValueError) as exc:
+                    raise AgentTurnError(f"外接 Agent 正文已保留，但无法投递到原聊天：{exc}", batch) from exc
         finally:
-            self.state = "idle"
+            self._reply_chunks = None
+            try:
+                if isolated and self.connection is not None:
+                    await self.close()
+            except Exception:
+                logger.exception("独立 ACP 回合清理失败")
+            finally:
+                self.state = "idle"
 
     async def close(self) -> None:
         connection, mcp = self.connection, self.mcp

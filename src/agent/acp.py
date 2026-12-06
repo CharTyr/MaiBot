@@ -58,6 +58,7 @@ class ACPConnection:
 
     async def initialize(
         self, config: AgentConfig, cwd: Path, client_name: str, *, mcp_port: Optional[int] = None,
+        require_http_mcp: bool = True,
     ) -> Dict[str, Any]:
         """两种 ACP 使用方共用连接选择和握手，业务状态由各自保存。"""
         if config.connection == "dsh_desktop":
@@ -77,14 +78,14 @@ class ACPConnection:
         if initialized["protocolVersion"] != 1:
             raise ValueError("外部 Agent 未协商 ACP v1")
         capabilities = initialized["agentCapabilities"]
-        if not capabilities.get("mcpCapabilities", {}).get("http", False):
+        if require_http_mcp and not capabilities.get("mcpCapabilities", {}).get("http", False):
             raise ValueError("外部 Agent 未声明 HTTP MCP 能力，无法挂载麦麦工具")
         return capabilities
 
     async def open_session(
-        self, cwd: str, mount: Dict[str, Any], session_id: Optional[str], timeout: float,
+        self, cwd: str, mount: Optional[Dict[str, Any]], session_id: Optional[str], timeout: float,
     ) -> Dict[str, Any]:
-        params = {"cwd": str(cwd), "mcpServers": [mount]}
+        params = {"cwd": str(cwd), "mcpServers": [mount] if mount is not None else []}
         if session_id:
             params["sessionId"] = session_id
         return await self.request("session/resume" if session_id else "session/new", params, timeout)

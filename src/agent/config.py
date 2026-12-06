@@ -20,6 +20,11 @@ class AgentConfig(ConfigBase):
     """群聊白名单，格式为 platform:group_id，例如 qq:123456。放行群内所有成员。
     两个白名单均为空时不限制；填写任意一项后仅放行命中的聊天，空白项不会解除限制。"""
 
+    reply_delivery: Literal["agent_tool", "host"] = Field(default="agent_tool", json_schema_extra={
+        "label": {"zh_CN": "外接 Agent 结果回传"}, "x-widget": "select",
+        "x-option-labels": {"agent_tool": "Agent 主动传话", "host": "麦麦自动回传正文"},
+    })
+    """默认由 Agent 调用传话工具。麦麦自动回传时每条任务独立执行，不挂载麦麦工具，仅将正常结束的正文交回发起会话。"""
     planner_enabled: bool = Field(default=False, json_schema_extra={
         "label": {"zh_CN": "启用外接 Planner（实验）"}, "x-widget": "switch",
     })
@@ -63,6 +68,16 @@ class AgentConfig(ConfigBase):
         "label": {"zh_CN": "Agent 工具回连端口"}, "advanced": True,
     })
     """默认 0 自动分配本机回环端口；Desktop SSH 隧道可设固定端口并自行反向转发。同一端口只能用于一个连接；多聊天外接 Planner 应保留 0 并使用 {mcp_port}。"""
+
+    mcp_listener_port: int = Field(default=0, ge=0, le=65535, json_schema_extra={
+        "label": {"zh_CN": "常驻 Agent MCP 端口"}, "advanced": True,
+    })
+    """默认 0 关闭。开启后随 Agent 服务在 127.0.0.1 监听，仅提供 Agent 工具，不挂载文件工具。与 ACP 临时工具端口独立。"""
+
+    mcp_token_file: str = Field(default="", json_schema_extra={
+        "label": {"zh_CN": "常驻 Agent MCP 令牌文件"}, "advanced": True,
+    })
+    """常驻端口必填。文件只允许所属用户读写，内容为一行高熵 Bearer 令牌。相对路径以 Agent 数据目录为基准。"""
 
     acp_env: Dict[str, str] = Field(default_factory=dict, json_schema_extra={"label": {"zh_CN": "ACP 环境变量"}, "advanced": True})
     """追加或覆盖外部进程环境变量，例如 DSH_HOME；模型凭据建议保存在 dsh 自身配置中。"""

@@ -17,6 +17,7 @@ from src.config.config import config_manager, global_config
 
 from .acp_agent import AcpAgent, AgentTurnError
 from .config import AgentConfig
+from .mcp_server import ToolMCPServer, read_mcp_bearer
 
 logger = get_logger("agent")
 
@@ -49,6 +50,8 @@ class AgentService:
         self._turn_task: Optional[asyncio.Task[None]] = None
         self._state_lock = asyncio.Lock()
         self._settings: Optional[Dict[str, Any]] = None
+        self._mcp_listener: Optional[ToolMCPServer] = None
+        self._mcp_listener_error = ""
 
     @property
     def config(self) -> AgentConfig:
@@ -123,12 +126,36 @@ class AgentService:
             agent = AcpAgent(self)
             await agent.load()
             self.agent, self._settings = agent, settings
+            await self._start_mcp_listener()
             if self.paused:
                 if self.error:
                     logger.warning("Agent 恢复了上次的暂停状态：%s；故障暂停可由新请求或 WebUI 恢复，手动暂停须在 WebUI 恢复。", self.error)
                 else:
                     logger.warning("Agent 保持上次的手动暂停状态；需要继续处理排队任务时，请在 WebUI 恢复。")
             self._task = asyncio.create_task(self._run(), name="agent")
+
+    async def _start_mcp_listener(self) -> None:
+        port = self.config.mcp_listener_port
+        if not port:
+            return
+        try:
+            if port == self.config.mcp_port:
+                raise ValueError("常驻 MCP 与 ACP 临时工具端口不能相同")
+            if not self.config.mcp_token_file:
+                raise ValueError("常驻 MCP 需要配置令牌文件")
+            path = Path(self.config.mcp_token_file).expanduser()
+            token = await asyncio.to_thread(read_mcp_bearer, self.root / path)
+            from .provider import AgentToolProvider
+
+            # 独立入口不复用 ACP mount 的临时令牌，也不向隧道暴露文件工具。
+            mcp = ToolMCPServer([AgentToolProvider(self)], self.agent_id, min(self.config.acp_timeout, 5),
+                                port=port, bearer=token)
+            await mcp.start()
+            self._mcp_listener = mcp
+            logger.info("常驻 Agent MCP 已监听 127.0.0.1:%d", port)
+        except (OSError, ValueError, RuntimeError) as exc:
+            self._mcp_listener_error = str(exc) or type(exc).__name__
+            logger.error("常驻 Agent MCP 启动失败，ACP 调度不受影响：%s", self._mcp_listener_error)
 
     async def stop(self) -> None:
         self._closing = True
@@ -138,10 +165,14 @@ class AgentService:
                 if self.agent is not None:
                     cleanup.push_async_callback(self.persist)
                     cleanup.push_async_callback(self.agent.close)
+                if self._mcp_listener is not None:
+                    cleanup.push_async_callback(self._mcp_listener.close)
                 cleanup.push_async_callback(_cancel_task, self._task)
                 await _cancel_task(self._turn_task)
         finally:
             self.agent = None
+            self._mcp_listener = None
+            self._mcp_listener_error = ""
             self._task = None
             self._settings = None
             self._closing = False
@@ -236,9 +267,12 @@ class AgentService:
         return self.status()
 
     def status(self) -> Dict[str, Any]:
+        listener = self._mcp_listener
+        listener_ready = bool(listener and listener.task and not listener.task.done())
         return {"enabled": self.config.enabled, "name": self.name, "agent_id": self.agent_id,
-                "backend": "acp",
-                "external_session_id": self.agent.backend_state.get("session_id") if self.agent is not None else None,
+                "backend": "acp", "mcp_listener_ready": listener_ready,
+                "mcp_listener_error": self._mcp_listener_error,
+                "external_session_id": self.agent.external_session_id if self.agent is not None else None,
                 "paused": self.paused, "error": self.error,
                 "agent_state": self.agent.state if self.agent is not None else "stopped"}
 

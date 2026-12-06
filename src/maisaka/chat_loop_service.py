@@ -917,10 +917,8 @@ class MaisakaChatLoopService:
         return self._scene_prompts.query_memory_rule()
 
     def _build_subagent_rule(self) -> str:
-        """开启子代理时说明何时该把任务交给 subagent；未开启时为空，不占提示词。"""
+        """说明何时把任务交给外接 Agent。子代理工具仍由 capabilities.planner_subagent 单独控制。"""
 
-        if not global_config.capabilities.planner_subagent:
-            return ""
         return "\n" + load_prompt("planner_subagent_policy").strip()
 
     def _build_current_chat_attention_tail_message(self) -> str:

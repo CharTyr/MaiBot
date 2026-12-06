@@ -1,7 +1,8 @@
-"""向外部 Agent 提供麦麦工具；临时 HTTP 端口仅监听本机并使用独立令牌。"""
+"""向外部 Agent 提供仅监听本机、需要 Bearer 鉴权的 HTTP 工具。"""
 
-from contextlib import asynccontextmanager
-from typing import Any, AsyncIterator, Dict, List, Optional, Sequence
+from contextlib import asynccontextmanager, contextmanager
+from pathlib import Path
+from typing import Any, AsyncIterator, Dict, Iterator, List, Optional, Sequence
 
 from mcp import types
 from mcp.server.fastmcp.server import StreamableHTTPASGIApp
@@ -14,23 +15,47 @@ from starlette.routing import Route
 from starlette.types import Receive, Scope, Send
 
 import asyncio
+import os
+import re
 import secrets
 import socket
+import stat
 import uvicorn
 
 from src.core.tooling import ToolAvailabilityContext, ToolExecutionContext, ToolInvocation, ToolProvider, ToolRegistry
 
 
+def read_mcp_bearer(path: Path) -> str:
+    """从私有普通文件读取令牌，不将文件内容放入诊断或配置。"""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags), "rb") as secret:
+        mode = os.fstat(secret.fileno()).st_mode
+        if not stat.S_ISREG(mode) or (os.name == "posix" and mode & 0o077):
+            raise ValueError("Agent MCP 令牌必须使用私有普通文件（权限 0600 或更严格）")
+        token = secret.read(259)
+    if not re.fullmatch(rb"[A-Za-z0-9_-]{32,256}(?:\r?\n)?", token):
+        raise ValueError("Agent MCP 令牌必须是 32–256 个 URL 安全 ASCII 字符")
+    return token.rstrip(b"\r\n").decode("ascii")
+
+
+class _EmbeddedMCPServer(uvicorn.Server):
+    @contextmanager
+    def capture_signals(self) -> Iterator[None]:
+        # MCP 是宿主的异步任务，不接管麦麦进程的关停信号。
+        yield
+
+
 class ToolMCPServer:
     def __init__(
         self, providers: Sequence[ToolProvider], session_id: str, timeout: float, *, port: int = 0,
+        bearer: Optional[str] = None,
     ) -> None:
         self.registry = ToolRegistry()
         for provider in providers:
             self.registry.register_provider(provider)
         self.session_id = session_id
         self.timeout = timeout
-        self.token = secrets.token_urlsafe(32)
+        self.token = bearer if bearer is not None else secrets.token_urlsafe(32)
         self.url = ""
         self.port: Optional[int] = None
         self._bind_port = port
@@ -58,6 +83,9 @@ class ToolMCPServer:
 
         sock = socket.socket()
         try:
+            # POSIX 上允许重启后立即绑定同一端口，不等待旧连接的 TIME_WAIT。
+            if os.name == "posix":
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.bind(("127.0.0.1", self._bind_port))
         except BaseException:
             sock.close()
@@ -89,7 +117,7 @@ class ToolMCPServer:
                 yield
 
         app = Starlette(routes=[Route("/mcp", AuthorizedEndpoint(), methods=["GET", "POST", "DELETE"])], lifespan=lifespan)
-        self.server = uvicorn.Server(uvicorn.Config(app, log_config=None, access_log=False, log_level="warning", ws="none"))
+        self.server = _EmbeddedMCPServer(uvicorn.Config(app, log_config=None, access_log=False, log_level="warning", ws="none"))
         self.task = asyncio.create_task(self.server.serve(sockets=[sock]), name="agent.mcp")
         try:
             async def ready():

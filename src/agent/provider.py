@@ -65,7 +65,7 @@ class AgentToolProvider:
         for spec in tool_specs():
             if not trusted and spec.name not in CHAT_TOOLS:
                 continue
-            if trusted:
+            if trusted or spec.name == "agent_talk":
                 spec.metadata["visibility"] = "visible"
             tools.append(spec)
         return tools

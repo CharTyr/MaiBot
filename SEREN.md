@@ -40,6 +40,7 @@ uv pip install --reinstall --no-deps --python .venv/bin/python maibot-dashboard=
 - `src/maisaka/builtin_tool/reply.py`
 - `src/maisaka/context/planner_messages.py`
 - `src/maisaka/reasoning_engine.py`
+- `src/agent/`、`src/maisaka/chat_loop_service.py`（§39 ACP 委派、回传与 MCP）
 - `src/maisaka/memory/heuristic_injector.py`
 - `src/chat/utils/statistic.py`
 - `src/services/statistics_service.py`
@@ -145,7 +146,9 @@ uv pip install --reinstall --no-deps --python .venv/bin/python maibot-dashboard=
 
 **数据库**：`database.py`（§25 `busy_timeout=30000`）
 
-**测试**：`test_maisaka_monitor_protocol.py`、`test_maisaka_tool_call_reconcile.py`、`test_component_query_tool_context.py`、`test_database_pragmas.py`、`pytests/maisaka/test_reply_tool_fact_only_isolation.py`（§30）
+**ACP 委派**：`src/agent/`、`src/maisaka/chat_loop_service.py`（§39 工具直出、无 resume 兼容、宿主回传与常驻 MCP）。
+
+**测试**：`test_maisaka_monitor_protocol.py`、`test_maisaka_tool_call_reconcile.py`、`test_component_query_tool_context.py`、`test_database_pragmas.py`、`pytests/maisaka/test_reply_tool_fact_only_isolation.py`（§30）、`pytests/test_agent_host_reply.py` 与 `pytests/test_agent_mcp_listener.py`（§39）。
 
 ### §16 Replyer Thought 标签清洗
 
@@ -238,6 +241,33 @@ grep "工具意图重试" logs/app_*.log.jsonl | tail -20
 **内容**：Planner `x_search` 工具，三模式自动分流（factcheck > event > search）。独立 SuperGrok OAuth（不读 Hermes auth）。`/x_login`/`/x_logout`/`/x_status` 必须带 `pattern`。admin `qq:<id>`。
 
 **冲突原则**：merge reply.py 时保留 `x_search` 白名单条目。
+
+### §39 内置 ACP 委派、结果回传与常驻 MCP
+
+**目标**：把独立 ACP Agent 用作麦麦的异步执行者，不替换原聊天的 Planner、Replyer、人设或发言决策。不走独立 Muse bridge 插件；也不启用外接 Planner。以下行为对照已合入的上游 1.4.9（`dc300ae09`）。
+
+| seren 定制 | 行为与边界 | 关键文件 |
+|---|---|---|
+| **Planner 委派** | 普通聊天通过既有白名单后，`agent_talk` 直接进入工具定义；`agent_status` 仍 deferred，Agent 自身工具和权限不变。`_build_subagent_rule()` 不再依赖 `capabilities.planner_subagent`；自定义中文策略优先委派复杂检索、比对或代码分析，普通对话、单步搜索、记忆和基础工具仍由麦麦自己处理。`agent_talk` 入队不等于已执行或已回复。 | `src/agent/provider.py`、`src/maisaka/chat_loop_service.py`、`data/custom_prompts/zh-CN/planner_subagent_policy.prompt`（实例配置） |
+| **无 `resume` 能力的 ACP** | 上游遇到已保存的会话 ID、但对端未声明 `session/resume` 会报错；seren 改为走 `session/new`，新会话不沿用旧的提示词同步标记。若对端声明支持 `resume` 而恢复失败，仍按错误处理，不静默降级；新建会话也不等于保留旧上下文。 | `src/agent/acp_agent.py` |
+| **可选宿主回传** | `reply_delivery = "host"`：一任务一 ACP 会话，不走 ACP MCP 挂载或会话恢复。只在 `end_turn` 后聚合该会话的非空正文片段，按宿主队列 `reply_to` 回到原聊天 Planner；不直发 QQ，不转发思考或失败/取消的半截正文。拒绝共享 Focus 或外接 Planner 目标；WebUI 直发无 `reply_to` 时只留执行记录。ACP 正文流没有进度/终稿标记，正常结束时不能保证只含终稿。 | `src/agent/{acp,acp_agent,config,messaging,service}.py` |
+| **可选常驻 MCP** | `mcp_listener_port` 默认 `0`（关闭），启用后由 `AgentService` 管理回环 HTTP MCP，独立于 `mcp_port`、ACP 进程和会话。稳定 Bearer 从私有 `mcp_token_file` 读取，不传给 ACP，重启复用；换文件后重启可轮换。常驻端口绑定或密钥读取失败不阻断 ACP。只暴露 `agent_talk`、`agent_status`、`agent_chats`、`agent_recent`，不挂载附件工具。凭据代表 Agent 身份，仍有跨聊天查询和传话能力。 | `src/agent/{config,mcp_server,service}.py` |
+
+**当前 seren 实例（2026-12-06 核对）**：`connection = "custom"` 接 `museai-acp` v0.2.1 的 `cloud_muse`，`planner_enabled = false`，`capabilities.planner_subagent = false`。`reply_delivery = "agent_tool"`（也是代码默认项）：上游式共享 ACP 会话与显式传话；本地 ACP MCP 仍用临时端口（`mcp_port = 0`），Muse 云端则用自己配置的 Connector 接常驻 MCP（回环 `18766`）。两套 MCP 相互独立。`host` 是保留的可切换路径，不是当前线上回传模式。
+
+**实例运维，不属于上游补丁**：Muse 包装器处理专用出网和 VM 唤醒；预检日志只到 stderr，stdout 只留 ACP JSON-RPC。Cloudflare Tunnel 仅转发 `https://maibot-mcp.char.icu/mcp`，覆写源站 Host 为 `127.0.0.1:18766`。浏览器完整性检查例外只匹配这个主机的 `/mcp`，不取消 Bearer 鉴权，不影响其他路径。绝不把凭据、代理配置或白名单带进上游分支。
+
+**证据与验收**：早期 deferred 阶段观察到 14 次 `agent_talk` 空参，不能据此断言模型或供应商适配层的根因；直接可见后已观察到带 `text` 的成功派单。`museai-acp --mock` 已验证宿主正文进入原 Planner；定向回归 **47 项通过**（`pytests/test_agent_host_reply.py`、`pytests/test_agent_mcp_listener.py`、启动状态恢复与工具发现）。现网常驻监听已确认；用原先触发 1010 的客户端特征复测，`/mcp` 无认证 `401`、认证后 `200` 并列出四个工具，同主机 `/` 仍触发 1010。**尚未验收**：Muse 在 ACP 新会话里实际调用 Connector 的 `agent_talk`，以及 QQ 实发；应分别核对 Planner 入队、ACP 回合、回传事件和 SnowLuma 实发，不用前一步代替后一步。
+
+**历史方案已退役**：先 `tool_search` 再派单；额外注入 `agent_acp_reply_target` 提示词。上游显式传话的任务文本本来就带回复目标；重复提示不解决 `cloud_muse` 不执行 ACP 适配器本地工具的问题。自定义委派 prompt 是实例策略，上游模板未改。
+
+#### 上游功能 PR（规划，未提交）
+
+- **首个 PR：可选的 ACP 宿主回传。** 用不支持 HTTP MCP 的通用假 Agent 证明「聊天派单 → ACP 正常产出 → 原聊天 Planner 收到结果」，保持 `agent_tool` 默认与旧行为不变。按任务隔离、严格绑定原会话，只转交正文，明确不自动发 IM、不重放中断任务。基于届时最新上游 `dev` 建干净分支，不整枝合并 `seren`。
+- **建议分开审查**：无 `resume` 发起新会话属于兼容修复（明确上下文丢失）；常驻远程 MCP 属于新的高权限面，单独讨论默认关闭、权限或工具范围、凭据生命周期和文档。工具可见性是单独的 Planner 可用性改进，不能把本地无条件注入委派规则或 Muse 专属提示词直接提交上游。
+- **验收门槛**：默认 ACP/MCP 行为不回归；无 MCP Agent、带 MCP Agent、有/无 `resume`、共享 Focus/外接 Planner、并发或交错来源、空输出/取消/超时/断线均有离线覆盖；上游文档解释各模式与限制，CI 跑干净基线。真实 Muse/QQ 实发不作为自动化依赖；机密、域名、部署脚本、人格与群策略不随通用变更提交。
+
+**同步原则**：合并上游时先跟 ACP 接口和事件结构，再保留「任务来源绑定、成功才回正文、常驻监听独立且默认关闭」的语义；上游接受等价实现后删对应差异，而不是叠两套。
 
 ---
 
@@ -536,3 +566,4 @@ grep "工具意图重试" logs/app_*.log.jsonl | tail -20
 - `reasoning_engine.py`：采用上游异步黑话刷新，保留身份提醒与 §21 工具意图重试；既有定制另用静态检查和离线回归核查。
 - 离线验证：过滤已知上游测试问题后 932 passed / 3 failed；3 项与上游原版同样缺宿主运行上下文。另桌宠 clipboard 2 项 Linux 失败，插件市场 50 项夹具错误，均用等环境上游工作树复现。禁止真实模型调用。
 - 合并前生产树有两处未提交修改：表达选择数量上限保留；chat_loop 对空工具列表的兼容补丁由上游逐项 `map(normalize_tool_option, all_tools)` 替代，空列表不再调用可返回 None 的批处理方法。原始改动留存 stash。
+- 后续 ACP 定制与上游 PR 范围见 §39。
