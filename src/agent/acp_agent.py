@@ -87,6 +87,7 @@ class AcpAgent:
         self._connected_session_id: Optional[str] = None
         self._open_sessions: "OrderedDict[str, str]" = OrderedDict()
         self._reply_chunks: Optional[List[str]] = None
+        self._reply_files: Optional[List[Dict[str, Any]]] = None
         self._relayed_targets: set[str] = set()
 
     @property
@@ -137,6 +138,7 @@ class AcpAgent:
     async def enqueue(
         self, text: str, images: Sequence[ImageComponent] = (), *,
         kind: Literal["user", "system"] = "user", reply_to: str = "",
+        files: Sequence[Dict[str, Any]] = (),
     ) -> str:
         builder = ContextItemBuilder().add_text_content(text)
         for image in images:
@@ -152,6 +154,8 @@ class AcpAgent:
         record = await self.record(kind, [builder.build()])
         if reply_to:
             record["reply_to"] = reply_to
+        if files:
+            record["files"] = [dict(item) for item in files]
         self.inbox.append(record)
         await self.save()
         if kind == "user":
@@ -290,6 +294,14 @@ class AcpAgent:
                          if kind == "agent_thought_chunk" else
                          AssistantMessageItem(meta=meta, parts=(ContextTextPart(content["text"]),))]
                 await self.history.append(await self.record("step", items))
+            elif kind == "agent_message_chunk" and content.get("type") == "resource_link" and content.get("uri"):
+                if self._reply_files is not None:
+                    self._reply_files.append(dict(content))
+                meta = ContextItemMeta.create(logical_turn_id=str(update.get("messageId", params["sessionId"])))
+                label = f"[ACP 产物: {content.get('name') or content['uri']} ({content.get('size', '?')} bytes)]"
+                await self.history.append(
+                    await self.record("step", [AssistantMessageItem(meta=meta, parts=(ContextTextPart(label),))])
+                )
         elif kind in {"tool_call", "tool_call_update"}:
             status = update.get("status")
             if kind == "tool_call" or status in {"completed", "failed"}:
@@ -360,6 +372,18 @@ class AcpAgent:
                             prompt.append({"type": "image", "data": part.image_base64, "mimeType": "image/" + part.image_format})
                         elif isinstance(part, ContextTextPart):
                             prompt.append({"type": "text", "text": part.text})
+                for record in batch:
+                    for file_item in record.get("files") or ():
+                        file_path = Path(str(file_item["path"])).resolve()
+                        if not file_path.is_file():
+                            raise ValueError(f"待发送的附件暂存文件不存在：{file_item.get('name') or file_path.name}")
+                        prompt.append({
+                            "type": "resource_link",
+                            "uri": file_path.as_uri(),
+                            "name": str(file_item.get("name") or file_path.name),
+                            "mimeType": str(file_item.get("mime_type") or "application/octet-stream"),
+                            "size": int(file_item.get("size") or file_path.stat().st_size),
+                        })
             except (OSError, ValueError, KeyError) as exc:
                 # 单任务输入或能力不匹配仅消耗该批次并回报原聊天，不暂停全局队列。
                 for record in batch:
@@ -379,6 +403,7 @@ class AcpAgent:
             self._relayed_targets.clear()
             if target:
                 self._reply_chunks = []
+                self._reply_files = []
 
             turn_timeout = float(getattr(self.config, "acp_turn_timeout", 0) or 0)
             task = asyncio.create_task(self.connection.request("session/prompt", {
@@ -429,18 +454,54 @@ class AcpAgent:
             if result["stopReason"] != "end_turn":
                 # 已收到最终回执，保留输出并清除在途标记；报告单轮失败，不重发原任务。
                 raise AgentTurnError(f"外接 Agent 未正常完成：{result['stopReason']}，已有输出已保留，原任务不会自动重发", batch)
+            ingested_files: List[Dict[str, Any]] = []
+            if target and self._reply_files:
+                from .files import ingest_acp_resource_file
+
+                for resource_block in self._reply_files:
+                    try:
+                        ingested_files.append(
+                            await ingest_acp_resource_file(self.service, target, resource_block)
+                        )
+                    except Exception:
+                        logger.warning(
+                            "ACP 产物登记失败: target=%s uri=%s",
+                            target,
+                            resource_block.get("uri"),
+                            exc_info=True,
+                        )
+
             if target and (isolated or target not in self._relayed_targets):
                 from .messaging import deliver_host_reply
 
                 text = "".join(self._reply_chunks or ()).strip()
-                if not text:
+                if not text and not ingested_files:
                     raise AgentTurnError("外接 Agent 未返回可回传的正文", batch)
                 try:
-                    await deliver_host_reply(self.service, target, batch[0]["id"], text)
+                    if ingested_files:
+                        await deliver_host_reply(
+                            self.service, target, batch[0]["id"], text or "已生成附件文件。", files=ingested_files
+                        )
+                    else:
+                        await deliver_host_reply(self.service, target, batch[0]["id"], text)
                 except (OSError, RuntimeError, ValueError) as exc:
                     raise AgentTurnError(f"外接 Agent 正文已保留，但无法投递到原聊天：{exc}", batch) from exc
+            elif target and ingested_files:
+                from .messaging import deliver_host_reply
+
+                try:
+                    await deliver_host_reply(
+                        self.service,
+                        target,
+                        batch[0]["id"],
+                        "本轮生成的附件文件已拉回并登记为当前聊天附件，如需发给用户请调用 files_send(file_ref=...)。",
+                        files=ingested_files,
+                    )
+                except (OSError, RuntimeError, ValueError) as exc:
+                    logger.warning("ACP 附件补充投递失败: target=%s error=%s", target, exc)
         finally:
             self._reply_chunks = None
+            self._reply_files = None
             self._relayed_targets.clear()
             try:
                 if isolated and self.connection is not None:

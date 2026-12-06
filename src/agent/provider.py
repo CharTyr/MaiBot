@@ -19,7 +19,7 @@ def tool_specs() -> List[ToolSpec]:
     definitions = [
         (
             "agent_talk",
-            "与独立外接 Agent 双向图文传话。普通聊天遇到麦麦当前内置/插件工具无法明确直接解决的任何任务"
+            "与独立外接 Agent 双向图文与文件传话。普通聊天遇到麦麦当前内置/插件工具无法明确直接解决的任何任务"
             "（如读链接/论文/长文、多源考据核查、深度图像溯源、代码/数据分析、多步复杂调研或耗时任务），"
             "一律通过本工具交给外接 Agent 处理，禁止凭空猜测或敷衍；普通聊天调用时 target 留空，将完整任务目标、"
             "上下文与交付要求写入 text。Agent 回信时 target 填写 agent_chats 返回的真实 session_id。"
@@ -31,6 +31,11 @@ def tool_specs() -> List[ToolSpec]:
                     "type": "array",
                     "items": {"type": "string"},
                     "description": "普通聊天涉及图片时必填对应带图消息的 msg_id 或图片 hash；Agent 回传图片可填工作区路径、data:image/...;base64,... 或公开 https 图片链接。",
+                },
+                "files": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "普通聊天涉及文件附件时填对应 file_ref（可从消息或 files_list 获取）；Agent 回传文件可填工作区路径、data:<mime>;name=<文件名>;base64,... 或公开 https 文件链接。",
                 },
             },
             ["text"],
@@ -103,7 +108,17 @@ class AgentToolProvider:
                 self.service.require_owner(context.session_id)
             result: Dict[str, Any]
             if name == "agent_talk":
-                result = await messaging.tell(self.service, context.session_id, args["text"], args.get("target", ""), args.get("images", []))
+                files_arg = args.get("files")
+                if files_arg:
+                    result = await messaging.tell(
+                        self.service, context.session_id, args["text"],
+                        args.get("target", ""), args.get("images", []), files_arg,
+                    )
+                else:
+                    result = await messaging.tell(
+                        self.service, context.session_id, args["text"],
+                        args.get("target", ""), args.get("images", []),
+                    )
             elif name == "agent_status":
                 result = self.service.status()
             elif name == "agent_chats":
