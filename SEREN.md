@@ -254,7 +254,7 @@ grep "工具意图重试" logs/app_*.log.jsonl | tail -20
 | **单轮超时与单任务容错（P2）** | 新增 `acp_turn_timeout`（默认 `600` 秒，`0` 不限）：`session/prompt` 超时自动 `session/cancel` 并抛 `AgentTurnError` 回报原会话，不将全局 `AgentService` 置为 `paused`。单批次输入解包或图片能力不匹配同样仅消费当前批次并转 `AgentTurnError`，防止单条坏任务卡死整条队列。 | `src/agent/{acp_agent,config}.py` |
 | **常驻 MCP 白名单收口与双向传图（P3）** | `mcp_listener_port`（默认 `0`）管理独立回环 HTTP MCP。`agent_chats`、`agent_recent`、`agent_talk(from_agent)` 统一受 `allow_users`/`allow_groups` 白名单约束；`agent_recent` 单次上限 `200` 条并支持 `since_hours` 时间窗。Agent 回传 `images` 除工作区路径与 hash 外，新增支持 `data:image/...;base64` 与公网 `https://` 图片链接（DNS 私网/回环 SSRF 拦截 + 10 MiB 上限 + Pillow 校验），`relay_images/` 自动清理超过 7 天的旧文件。 | `src/agent/{config,images,mcp_server,messaging,provider,service}.py` |
 
-**当前 seren 实例（2026-12-06 核对）**：`connection = "custom"` 接 `museai-acp`（`seren/acp-image-input` 分支：支持 ACP 图片输入 + Noise `BodyChunk` 分片 + 休眠 VM 原生自动唤醒）的 `cloud_muse`，`planner_enabled = false`，`capabilities.planner_subagent = false`。线上配置 `reply_delivery = "hybrid"`、`session_scope = "per_chat"`、`acp_turn_timeout = 600`、常驻 MCP 监听 `18766`（CF Tunnel `/mcp`）。代码默认 `reply_delivery` 仍保持 `"agent_tool"` 以兼容上游基线。
+**当前 seren 实例（2026-12-06 核对）**：`connection = "custom"` 接 `museai-acp`（`custom` 分支：支持 ACP 图片输入 + Noise `BodyChunk` 分片 + 休眠 VM 原生自动唤醒）的 `cloud_muse`，`planner_enabled = false`，`capabilities.planner_subagent = false`。线上配置 `reply_delivery = "hybrid"`、`session_scope = "per_chat"`、`acp_turn_timeout = 600`、常驻 MCP 监听 `18766`（CF Tunnel `/mcp`）。代码默认 `reply_delivery` 仍保持 `"agent_tool"` 以兼容上游基线。
 
 **实例运维，不属于上游补丁**：Muse 包装器处理专用出网和 VM 唤醒；预检日志只到 stderr，stdout 只留 ACP JSON-RPC。Cloudflare Tunnel 仅转发 `https://maibot-mcp.char.icu/mcp`，覆写源站 Host 为 `127.0.0.1:18766`。浏览器完整性检查例外只匹配这个主机的 `/mcp`，不取消 Bearer 鉴权，不影响其他路径。绝不把凭据、代理配置或白名单带进上游分支。
 
@@ -568,3 +568,15 @@ grep "工具意图重试" logs/app_*.log.jsonl | tail -20
 - 离线验证：过滤已知上游测试问题后 932 passed / 3 failed；3 项与上游原版同样缺宿主运行上下文。另桌宠 clipboard 2 项 Linux 失败，插件市场 50 项夹具错误，均用等环境上游工作树复现。禁止真实模型调用。
 - 合并前生产树有两处未提交修改：表达选择数量上限保留；chat_loop 对空工具列表的兼容补丁由上游逐项 `map(normalize_tool_option, all_tools)` 替代，空列表不再调用可返回 None 的批处理方法。原始改动留存 stash。
 - 后续 ACP 定制与上游 PR 范围见 §39。
+
+## 2026-12-06 上游同步：dev → seren（1.4.9 后增量 19 commits，dc300ae09 → 755965bd5）
+
+- 上游目标 `755965bd5`；备份分支 `backup/pre-sync-20261206-105234`。未重启，用户自行重启后生效。
+- 冲突：0 项文本冲突，9 个定制文件自动合并并逐项核验无损：
+  - `maisaka_generator_base.py`：保留 §2 `你是东雪莲。` 兜底，并入上游回复意图槽位接线。
+  - `reply.py` + `context.py`：采用上游可选 `reply_intent` 槽位、`attach_pic` 说明与 `attach_emoji` JSON 串解包；完整保留 §38 `chat_anlyze` 可信来源约束、§16 `<thought>`/`[::thought]::` 清洗与 §12 `AT_MARKER_PATTERN`。
+  - `reasoning_engine.py`：采用上游重复工具调用熔断与 `tool_search` 可选顶层注入，完整保留 §21 `PLANNER_TOOL_HINT` 工具意图重试、身份提醒与 §24 `anchor_message`。
+  - `openai_client.py`、`semantic_match.py`、`plugin_runtime/capabilities/core.py`、`official_configs.py`、`test_context_preparation_status.py`：分别保留 §7/§8 role 序列规范化、表情 JSON 尾围栏兼容、§27 `_cap_llm_generate_for_image` 与身份提醒测试兼容。
+  - `src/agent/` 与 `chat_loop_service.py`（§39 ACP 定制）上游未改动，完整保留。
+- 依赖与前端：安装官方 `maibot-dashboard==1.10.9.dev20261205628` wheel（`--no-deps` 不触碰插件依赖）并刷新本地可编辑包元数据。
+- 离线验证：`ruff F821` 0 错误；断网门禁下上游新增/变更测试 + SEREN 回归 + ACP P0–P3 回归共 **287 passed**。生产树既有 `maisaka_expression_selector.py` 未提交修改原样保留。
