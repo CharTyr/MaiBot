@@ -17,19 +17,41 @@ CHAT_TOOLS = {"agent_talk", "agent_status"}
 
 def tool_specs() -> List[ToolSpec]:
     definitions = [
-        ("agent_talk", "与独立 Agent 双向图文传话。普通聊天 target 留空；Agent 回信填写 agent_chats 返回的真实 session_id。回执表示入队并触发 Planner，不代表已经向 IM 发言。", {
-            "text": {"type": "string"}, "target": {"type": "string"},
-            "images": {"type": "array", "items": {"type": "string"}, "description": "普通聊天填写当前带图消息 ID 或图片 hash；Agent 填工作目录图片路径。"},
-        }, ["text"]),
+        (
+            "agent_talk",
+            "与独立外接 Agent 双向图文传话。普通聊天遇到麦麦当前内置/插件工具无法明确直接解决的任何任务"
+            "（如读链接/论文/长文、多源考据核查、深度图像溯源、代码/数据分析、多步复杂调研或耗时任务），"
+            "一律通过本工具交给外接 Agent 处理，禁止凭空猜测或敷衍；普通聊天调用时 target 留空，将完整任务目标、"
+            "上下文与交付要求写入 text。Agent 回信时 target 填写 agent_chats 返回的真实 session_id。"
+            "回执仅表示已入队，不代表已经向 IM 发言。",
+            {
+                "text": {"type": "string", "description": "传话正文：普通聊天写明任务目标、已知线索与期望输出格式；Agent 写回传结论或提问。"},
+                "target": {"type": "string", "description": "普通聊天留空；Agent 回信时填写目标聊天流的真实 session_id。"},
+                "images": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "普通聊天涉及图片时必填对应带图消息的 msg_id 或图片 hash；Agent 回传图片可填工作区路径、data:image/...;base64,... 或公开 https 图片链接。",
+                },
+            },
+            ["text"],
+        ),
         ("agent_status", "查看 Agent 后端及运行状态。", {}, []),
-        ("agent_chats", "列出已加载的真实聊天流及其名称和最近活跃时间。", {}, []),
-        ("agent_recent", "读取真实聊天流历史，limit 默认 20，0 为全部。", {
-            "target": {"type": "string"}, "limit": {"type": "integer", "minimum": 0, "default": 20},
-        }, ["target"]),
+        ("agent_chats", "列出已授权且已加载的真实聊天流及其名称和最近活跃时间。", {}, []),
+        (
+            "agent_recent",
+            "读取已授权真实聊天流的近期消息，单次最多返回 200 条，可按 since_hours 限定最近几小时。",
+            {
+                "target": {"type": "string", "description": "目标聊天流的真实 session_id。"},
+                "limit": {"type": "integer", "minimum": 0, "maximum": 200, "default": 20, "description": "返回消息条数上限（默认 20，0 或超限按 200 截断）。"},
+                "since_hours": {"type": "number", "minimum": 0, "default": 0, "description": "仅读取最近 N 小时内的消息（如 24 表示过去一天），0 表示不限时间。"},
+            },
+            ["target"],
+        ),
     ]
     return [ToolSpec(name=name, description=description, provider_name="agent", provider_type="builtin",
                      parameters_schema={"type": "object", "properties": properties, "required": required,
-                                        "additionalProperties": False}, metadata={"visibility": "deferred"})
+                                        "additionalProperties": False},
+                     metadata={"visibility": "deferred"})
             for name, description, properties, required in definitions]
 
 
@@ -40,9 +62,8 @@ class AgentToolProvider:
     def __init__(self, service: AgentService = agent_service) -> None:
         self.service = service
 
-    def _allowed_chat(self, context: Optional[ToolAvailabilityContext | ToolExecutionContext]) -> bool:
-        """按聊天类型检查白名单，Agent 自身会话始终放行。"""
-        if context is not None and context.session_id and context.session_id == self.service.agent_id:
+    def _allowed_chat(self, context: Optional[Any]) -> bool:
+        if context is not None and context.session_id == self.service.agent_id:
             return True
         users, groups = self.service.config.allow_users, self.service.config.allow_groups
         if not users and not groups:
@@ -86,9 +107,14 @@ class AgentToolProvider:
             elif name == "agent_status":
                 result = self.service.status()
             elif name == "agent_chats":
-                result = {"chats": messaging.chats()}
+                result = {"chats": messaging.chats(self.service)}
             elif name == "agent_recent":
-                result = await messaging.recent(args["target"], args.get("limit", 20))
+                result = await messaging.recent(
+                    args["target"],
+                    args.get("limit", 20),
+                    service=self.service,
+                    since_hours=float(args.get("since_hours", 0) or 0),
+                )
             else:
                 raise ValueError(f"未知 Agent 工具：{name}")
             return ToolExecutionResult(tool_name=name, success=result.get("success", True),

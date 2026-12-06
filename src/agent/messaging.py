@@ -1,4 +1,4 @@
-"""独立 Agent 与 IM 共用的适配层：真实会话查询、传话和图片引用。"""
+"""独立 Agent 与 IM 共用的适配层：真实会话查询、白名单守卫、传话和图片引用。"""
 
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 from uuid import uuid4
@@ -11,12 +11,15 @@ from src.chat.message_receive.chat_manager import BotChatSession, chat_manager
 from src.common.data_models.message_component_data_model import ImageComponent
 from src.common.logger import get_logger
 from src.common.prompt_i18n import load_prompt
+from src.core.local_operator import build_scoped_user_id, normalize_operator_permissions
 
 if TYPE_CHECKING:
     from .service import AgentService
 
 
 logger = get_logger("agent.relay")
+
+MAX_RECENT_MESSAGES = 200
 
 
 def resolve_chat(session_id: str) -> BotChatSession:
@@ -26,21 +29,80 @@ def resolve_chat(session_id: str) -> BotChatSession:
     return session
 
 
-def chats() -> List[Dict[str, Any]]:
-    return [{"session_id": session.session_id, "name": chat_manager.get_session_name(session.session_id),
-             "platform": session.platform, "last_active": str(session.last_active_timestamp)}
-            for session in sorted(chat_manager.sessions.values(),
-                                  key=lambda item: (item.last_active_timestamp is not None, item.last_active_timestamp), reverse=True)]
+def is_session_allowed(service: "AgentService", session: Any) -> bool:
+    users, groups = service.config.allow_users, service.config.allow_groups
+    if not users and not groups:
+        return True
+    platform = getattr(session, "platform", None)
+    group_id = getattr(session, "group_id", None)
+    user_id = getattr(session, "user_id", None)
+    if group_id:
+        scoped = build_scoped_user_id(platform, group_id)
+        return bool(scoped) and scoped in normalize_operator_permissions(groups)
+    scoped = build_scoped_user_id(platform, user_id)
+    return bool(scoped) and scoped in normalize_operator_permissions(users)
 
 
-async def recent(target: str, limit: int) -> Dict[str, Any]:
-    resolve_chat(target)
+def resolve_allowed_chat(service: "AgentService", session_id: str) -> BotChatSession:
+    session = resolve_chat(session_id)
+    if not is_session_allowed(service, session):
+        raise PermissionError("目标聊天流未在 Agent 白名单中授权。")
+    return session
+
+
+def chats(service: Optional["AgentService"] = None) -> List[Dict[str, Any]]:
+    sessions = [
+        session for session in chat_manager.sessions.values()
+        if service is None or is_session_allowed(service, session)
+    ]
+    return [
+        {
+            "session_id": session.session_id,
+            "name": chat_manager.get_session_name(session.session_id),
+            "platform": session.platform,
+            "last_active": str(session.last_active_timestamp),
+        }
+        for session in sorted(
+            sessions,
+            key=lambda item: (item.last_active_timestamp is not None, item.last_active_timestamp),
+            reverse=True,
+        )
+    ]
+
+
+async def recent(
+    target: str,
+    limit: int = 20,
+    *,
+    service: Optional["AgentService"] = None,
+    since_hours: float = 0.0,
+) -> Dict[str, Any]:
+    if service is not None:
+        resolve_allowed_chat(service, target)
+    else:
+        resolve_chat(target)
     if limit < 0:
-        raise ValueError("limit 不能为负数，0 表示全部。")
+        raise ValueError("limit 不能为负数。")
+    if since_hours < 0:
+        raise ValueError("since_hours 不能为负数。")
+    effective_limit = MAX_RECENT_MESSAGES if limit == 0 else min(limit, MAX_RECENT_MESSAGES)
+    end_time = time.time()
+    start_time = max(0.0, end_time - float(since_hours) * 3600.0) if since_hours > 0 else 0.0
+
     def query() -> str:
         from src.services.message_service import build_readable_messages, get_messages_by_time_in_chat
-        return build_readable_messages(get_messages_by_time_in_chat(target, 0, time.time(), limit=limit))
-    return {"name": chat_manager.get_session_name(target), "messages": await asyncio.to_thread(query)}
+        return build_readable_messages(
+            get_messages_by_time_in_chat(target, start_time, end_time, limit=effective_limit)
+        )
+
+    result: Dict[str, Any] = {
+        "name": chat_manager.get_session_name(target),
+        "messages": await asyncio.to_thread(query),
+        "limit": effective_limit,
+    }
+    if since_hours > 0:
+        result["since_hours"] = float(since_hours)
+    return result
 
 
 async def source_images(caller: str) -> Dict[str, List[ImageComponent]]:
@@ -73,7 +135,7 @@ async def tell(
         raise ValueError("传话内容不能为空。")
     from_agent = caller == service.agent_id
     if from_agent:
-        resolve_chat(target)
+        resolve_allowed_chat(service, target)
     else:
         resolve_chat(caller)
         if target and target != service.agent_id:
@@ -90,7 +152,12 @@ async def tell(
         from src.chat.heart_flow.heartflow_manager import heartflow_manager
 
         runtime = await heartflow_manager.get_or_create_heartflow_chat(target)
-        receipt = runtime.enqueue_internal_task(source_kind=service.relay_kind, text=relay_text, reason=service.name + "传话", images=media)
+        receipt = runtime.enqueue_internal_task(
+            source_kind=service.relay_kind, text=relay_text, reason=service.name + "传话", images=media
+        )
+        note = getattr(agent, "note_agent_relay", None)
+        if callable(note):
+            note(target)
     else:
         task_text = text if agent.host_delivers_reply else relay_text
         receipt = {"task_id": await agent.enqueue(task_text, media, reply_to=caller), "queued": True,
@@ -136,7 +203,8 @@ async def report_failure(service: "AgentService", target: str, task_ids: List[st
         load_prompt, "agent_acp_failure", agent_name=service.name,
         task_ids=", ".join(task_ids), error=error,
     )
-    runtime = (await _original_chat_runtime(service, target) if service.config.reply_delivery == "host"
+    runtime = (await _original_chat_runtime(service, target)
+               if service.config.reply_delivery in {"host", "hybrid"}
                else await heartflow_manager.get_or_create_heartflow_chat(target))
     runtime.enqueue_internal_task(
         source_kind=service.relay_kind,

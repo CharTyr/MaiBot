@@ -20,11 +20,28 @@ class AgentConfig(ConfigBase):
     """群聊白名单，格式为 platform:group_id，例如 qq:123456。放行群内所有成员。
     两个白名单均为空时不限制；填写任意一项后仅放行命中的聊天，空白项不会解除限制。"""
 
-    reply_delivery: Literal["agent_tool", "host"] = Field(default="agent_tool", json_schema_extra={
+    reply_delivery: Literal["agent_tool", "host", "hybrid"] = Field(default="agent_tool", json_schema_extra={
         "label": {"zh_CN": "外接 Agent 结果回传"}, "x-widget": "select",
-        "x-option-labels": {"agent_tool": "Agent 主动传话", "host": "麦麦自动回传正文"},
+        "options": ["agent_tool", "hybrid", "host"],
+        "x-option-labels": {
+            "agent_tool": "Agent 主动传话",
+            "hybrid": "工具优先 + 麦麦自动兜底",
+            "host": "麦麦自动回传正文（单任务隔离）",
+        },
     })
-    """默认由 Agent 调用传话工具。麦麦自动回传时每条任务独立执行，不挂载麦麦工具，仅将正常结束的正文交回发起会话。"""
+    """默认由 Agent 调用传话工具；hybrid 在挂载工具的同时，若本轮结束时 Agent 未主动回传则由宿主将正文兜底投回原聊天；host 每条任务独立执行且不挂载麦麦工具。"""
+
+    session_scope: Literal["shared", "per_chat"] = Field(default="per_chat", json_schema_extra={
+        "label": {"zh_CN": "ACP 会话隔离粒度"}, "x-widget": "select", "advanced": True,
+        "options": ["per_chat", "shared"],
+        "x-option-labels": {"per_chat": "按聊天流独立会话", "shared": "全局共享单会话"},
+    })
+    """按聊天流独立维护外部 ACP 会话以避免跨群串味；Desktop 桥接始终使用桌面单会话。"""
+
+    max_chat_sessions: int = Field(default=8, ge=1, le=64, json_schema_extra={
+        "label": {"zh_CN": "最大并发驻留聊天会话数"}, "advanced": True,
+    })
+    """per_chat 模式下最多同时保活的外部 ACP 会话数，超出时按最近最少使用关闭最旧会话。"""
     planner_enabled: bool = Field(default=False, json_schema_extra={
         "label": {"zh_CN": "启用外接 Planner（实验）"}, "x-widget": "switch",
     })
@@ -87,4 +104,7 @@ class AgentConfig(ConfigBase):
 
     acp_timeout: float = Field(default=60, gt=0, json_schema_extra={"label": {"zh_CN": "ACP 连接与关停超时（秒）"}, "advanced": True})
     """握手、会话恢复和取消确认的等待时间，不限制任务执行时长。"""
+
+    acp_turn_timeout: float = Field(default=600, ge=0, json_schema_extra={"label": {"zh_CN": "ACP 单轮执行超时（秒）"}, "advanced": True})
+    """单轮 session/prompt 的最长执行时间，超时后自动取消本轮并回报原会话而不暂停全局队列；0 表示不限制。"""
 

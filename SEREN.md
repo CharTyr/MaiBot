@@ -146,9 +146,9 @@ uv pip install --reinstall --no-deps --python .venv/bin/python maibot-dashboard=
 
 **数据库**：`database.py`（§25 `busy_timeout=30000`）
 
-**ACP 委派**：`src/agent/`、`src/maisaka/chat_loop_service.py`（§39 工具直出、无 resume 兼容、宿主回传与常驻 MCP）。
+**ACP 委派**：`src/agent/`、`src/maisaka/chat_loop_service.py`（§39 全量未覆盖任务兜底委派、无 resume 兼容、hybrid 工具优先+宿主兜底回传、按会话隔离拆批、单轮超时容错、MCP 白名单统一收口与双向图文传话）。
 
-**测试**：`test_maisaka_monitor_protocol.py`、`test_maisaka_tool_call_reconcile.py`、`test_component_query_tool_context.py`、`test_database_pragmas.py`、`pytests/maisaka/test_reply_tool_fact_only_isolation.py`（§30）、`pytests/test_agent_host_reply.py` 与 `pytests/test_agent_mcp_listener.py`（§39）。
+**测试**：`test_maisaka_monitor_protocol.py`、`test_maisaka_tool_call_reconcile.py`、`test_component_query_tool_context.py`、`test_database_pragmas.py`、`pytests/maisaka/test_reply_tool_fact_only_isolation.py`（§30）、`pytests/test_agent_host_reply.py`、`pytests/test_agent_mcp_listener.py` 与 `pytests/test_agent_p0_p3_enhancements.py`（§39）。
 
 ### §16 Replyer Thought 标签清洗
 
@@ -248,12 +248,13 @@ grep "工具意图重试" logs/app_*.log.jsonl | tail -20
 
 | seren 定制 | 行为与边界 | 关键文件 |
 |---|---|---|
-| **Planner 委派** | 普通聊天通过既有白名单后，`agent_talk` 直接进入工具定义；`agent_status` 仍 deferred，Agent 自身工具和权限不变。`_build_subagent_rule()` 不再依赖 `capabilities.planner_subagent`；自定义中文策略优先委派复杂检索、比对或代码分析，普通对话、单步搜索、记忆和基础工具仍由麦麦自己处理。`agent_talk` 入队不等于已执行或已回复。 | `src/agent/provider.py`、`src/maisaka/chat_loop_service.py`、`data/custom_prompts/zh-CN/planner_subagent_policy.prompt`（实例配置） |
-| **无 `resume` 能力的 ACP** | 上游遇到已保存的会话 ID、但对端未声明 `session/resume` 会报错；seren 改为走 `session/new`，新会话不沿用旧的提示词同步标记。若对端声明支持 `resume` 而恢复失败，仍按错误处理，不静默降级；新建会话也不等于保留旧上下文。 | `src/agent/acp_agent.py` |
-| **可选宿主回传** | `reply_delivery = "host"`：一任务一 ACP 会话，不走 ACP MCP 挂载或会话恢复。只在 `end_turn` 后聚合该会话的非空正文片段，按宿主队列 `reply_to` 回到原聊天 Planner；不直发 QQ，不转发思考或失败/取消的半截正文。拒绝共享 Focus 或外接 Planner 目标；WebUI 直发无 `reply_to` 时只留执行记录。ACP 正文流没有进度/终稿标记，正常结束时不能保证只含终稿。 | `src/agent/{acp,acp_agent,config,messaging,service}.py` |
-| **可选常驻 MCP** | `mcp_listener_port` 默认 `0`（关闭），启用后由 `AgentService` 管理回环 HTTP MCP，独立于 `mcp_port`、ACP 进程和会话。稳定 Bearer 从私有 `mcp_token_file` 读取，不传给 ACP，重启复用；换文件后重启可轮换。常驻端口绑定或密钥读取失败不阻断 ACP。只暴露 `agent_talk`、`agent_status`、`agent_chats`、`agent_recent`，不挂载附件工具。凭据代表 Agent 身份，仍有跨聊天查询和传话能力。 | `src/agent/{config,mcp_server,service}.py` |
+| **Planner 兜底委派** | 普通聊天通过白名单后，`agent_talk` 直接可见（`agent_status` 仍 deferred）。工具描述与中文自定义策略明确要求：**凡是麦麦内置/插件工具无法明确一步解决的任务一律交给 `agent_talk`**（涉及聊天图片时必填带图消息 `msg_id` 到 `images`），日常闲聊、记忆读取与现有明确专项工具由麦麦自己处理。`agent_talk` 入队不等于已执行或已回复。 | `src/agent/provider.py`、`src/maisaka/chat_loop_service.py`、`data/custom_prompts/zh-CN/planner_subagent_policy.prompt` |
+| **无 `resume` 能力与按聊天流隔离（P1）** | 对端未声明 `session/resume` 时自动走 `session/new`。新增 `session_scope = "per_chat"`（非 Desktop 默认开启，`max_chat_sessions = 8` LRU `session/close` 淘汰）与同源拆批 `select_same_origin_batch()`：不同群聊/私聊各自独立 ACP 会话与提示词同步标记，绝不混入同一轮 `session/prompt`。 | `src/agent/{acp_agent,config}.py` |
+| **混合兜底与宿主回传（P0）** | `reply_delivery` 支持 `"agent_tool"`（默认）、`"hybrid"` 与 `"host"`。`"hybrid"` 保留持久连接与 MCP 工具，记录本轮 Agent 是否已主动调用 `agent_talk` 回传目标会话：已调用则宿主不重复发送；未调用且 `end_turn` 产出非空正文时，自动按可信 `reply_to` 将正文兜底投回原聊天 Planner。`"host"` 仍为一任务一独立连接无 MCP。 | `src/agent/{acp_agent,config,messaging}.py` |
+| **单轮超时与单任务容错（P2）** | 新增 `acp_turn_timeout`（默认 `600` 秒，`0` 不限）：`session/prompt` 超时自动 `session/cancel` 并抛 `AgentTurnError` 回报原会话，不将全局 `AgentService` 置为 `paused`。单批次输入解包或图片能力不匹配同样仅消费当前批次并转 `AgentTurnError`，防止单条坏任务卡死整条队列。 | `src/agent/{acp_agent,config}.py` |
+| **常驻 MCP 白名单收口与双向传图（P3）** | `mcp_listener_port`（默认 `0`）管理独立回环 HTTP MCP。`agent_chats`、`agent_recent`、`agent_talk(from_agent)` 统一受 `allow_users`/`allow_groups` 白名单约束；`agent_recent` 单次上限 `200` 条并支持 `since_hours` 时间窗。Agent 回传 `images` 除工作区路径与 hash 外，新增支持 `data:image/...;base64` 与公网 `https://` 图片链接（DNS 私网/回环 SSRF 拦截 + 10 MiB 上限 + Pillow 校验），`relay_images/` 自动清理超过 7 天的旧文件。 | `src/agent/{config,images,mcp_server,messaging,provider,service}.py` |
 
-**当前 seren 实例（2026-12-06 核对）**：`connection = "custom"` 接 `museai-acp` v0.2.1 的 `cloud_muse`，`planner_enabled = false`，`capabilities.planner_subagent = false`。`reply_delivery = "agent_tool"`（也是代码默认项）：上游式共享 ACP 会话与显式传话；本地 ACP MCP 仍用临时端口（`mcp_port = 0`），Muse 云端则用自己配置的 Connector 接常驻 MCP（回环 `18766`）。两套 MCP 相互独立。`host` 是保留的可切换路径，不是当前线上回传模式。
+**当前 seren 实例（2026-12-06 核对）**：`connection = "custom"` 接 `museai-acp`（`seren/acp-image-input` 分支：支持 ACP 图片输入 + Noise `BodyChunk` 分片 + 休眠 VM 原生自动唤醒）的 `cloud_muse`，`planner_enabled = false`，`capabilities.planner_subagent = false`。线上配置 `reply_delivery = "hybrid"`、`session_scope = "per_chat"`、`acp_turn_timeout = 600`、常驻 MCP 监听 `18766`（CF Tunnel `/mcp`）。代码默认 `reply_delivery` 仍保持 `"agent_tool"` 以兼容上游基线。
 
 **实例运维，不属于上游补丁**：Muse 包装器处理专用出网和 VM 唤醒；预检日志只到 stderr，stdout 只留 ACP JSON-RPC。Cloudflare Tunnel 仅转发 `https://maibot-mcp.char.icu/mcp`，覆写源站 Host 为 `127.0.0.1:18766`。浏览器完整性检查例外只匹配这个主机的 `/mcp`，不取消 Bearer 鉴权，不影响其他路径。绝不把凭据、代理配置或白名单带进上游分支。
 
