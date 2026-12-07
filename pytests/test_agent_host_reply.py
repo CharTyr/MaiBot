@@ -182,8 +182,8 @@ async def test_local_cancel_does_not_deliver_partial_output(run_setup):
     saw_chunk = asyncio.Event()
     append = agent.history.append
 
-    async def append_with_event(record):
-        await append(record)
+    async def append_with_event(record, *args, **kwargs):
+        await append(record, *args, **kwargs)
         if "unfinished" in json.dumps(record):
             saw_chunk.set()
 

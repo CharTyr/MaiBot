@@ -137,7 +137,10 @@ async def resolve_images(
         if len(data) > MAX_AGENT_IMAGE_BYTES:
             raise ValueError(f"附图超过 {MAX_AGENT_IMAGE_BYTES // (1024 * 1024)} MiB 大小限制")
         with Image.open(BytesIO(data)) as decoded:
-            suffix = decoded.format.lower()
+            image_format = decoded.format
+            if not isinstance(image_format, str) or not image_format:
+                raise ValueError("无法识别图片格式")
+            suffix = image_format.lower()
             decoded.verify()
         image = ImageComponent(binary_hash="", binary_data=data)
         folder.mkdir(parents=True, exist_ok=True)

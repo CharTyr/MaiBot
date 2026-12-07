@@ -582,3 +582,16 @@ grep "工具意图重试" logs/app_*.log.jsonl | tail -20
   - `src/agent/` 与 `chat_loop_service.py`（§39 ACP 定制）上游未改动，完整保留。
 - 依赖与前端：安装官方 `maibot-dashboard==1.10.9.dev20261205628` wheel（`--no-deps` 不触碰插件依赖）并刷新本地可编辑包元数据。
 - 离线验证：`ruff F821` 0 错误；断网门禁下上游新增/变更测试 + SEREN 回归 + ACP P0–P3 回归共 **287 passed**。生产树既有 `maisaka_expression_selector.py` 未提交修改原样保留。
+
+## 2026-12-07 上游同步：dev → seren（1.4.9 → 1.4.10，78 commits，755965bd5 → 5977b20b3）
+
+- 上游目标 `5977b20b3`（v1.4.10 + WebUI 1.10.10）；备份分支 `backup/pre-sync-20261207-221645`。未重启，用户自行重启（`screen -r mai`）后生效。
+- 冲突 7 项全部无损双向合入：
+  - `src/common/database/database.py`：保留 §25 `busy_timeout=30000`，并入上游 `cache_size=-16000`、`temp_store=MEMORY`、`mmap_size=268435456` 性能 PRAGMA。
+  - `src/maisaka/memory/heuristic_injector.py`：同时保留 §11 `get_session_reference` 与上游 `evict`。
+  - `src/maisaka/reasoning_engine.py`：同时保留 `_context_has_bot_self_message` / §24 `anchor_message` 与上游 `_refresh_jargon_reference_message(selected_history)` 及 `planner_response` 类型收窄。
+  - `src/agent/mcp_server.py`：保留 §39 `_EmbeddedMCPServer` 并采用上游局部 `server`/`task` 赋值。
+  - `src/agent/acp_agent.py`：完整保留 §39 `per_chat` 会话隔离、LRU 淘汰、`hybrid` 回传、单轮超时、双向 `resource_link` 文件传输，并入上游 `image` 块处理、`stream_key` 流式合盘、`history.flush()`、`connection is None` 守卫与上下文项类型收窄；配套修正 `pytests/test_agent_host_reply.py` 桩函数透传 `stream_key`。
+  - `pytests/maisaka/test_merged_wait.py`、`test_wait_message_policy.py`：保留 `anchor_message` 传参并并入上游 Pyright `cast(...)` 标注。
+- 依赖与前端：安装官方 `maibot-dashboard==1.10.10` wheel（`--reinstall --no-deps`）并刷新本地 `maibot==1.4.10` 元数据。
+- 离线验证：`ruff F821` 0 错误；`pytests/maisaka/` + ACP 全套 + `test_database_pragmas` + `plugin_runtime` 共 **422 passed / 0 failed**。生产树既有 `maisaka_expression_selector.py` 未提交修改从 stash 恢复原样保留。

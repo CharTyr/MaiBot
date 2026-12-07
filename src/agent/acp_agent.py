@@ -23,7 +23,8 @@ from src.files.provider import FileToolProvider
 
 from src.llm_models.payload_content.context_item import (
     AssistantMessageItem, ContextImagePart, ContextItem, ContextItemBuilder, ContextItemMeta, ContextTextPart,
-    ProviderActivityItem, ReasoningItem, ReasoningRepresentation, RoleType,
+    FunctionCallOutputItem, ProviderActivityItem, ReasoningItem, ReasoningRepresentation, RoleType,
+    SystemMessageItem, UserMessageItem,
 )
 
 from .acp import ACPConnection, ACPRequestError, desktop_manifest, session_cwd
@@ -148,7 +149,10 @@ class AcpAgent:
 
             def image_format(data: bytes) -> str:
                 with Image.open(BytesIO(data)) as decoded:
-                    return decoded.format.lower()
+                    fmt = decoded.format
+                    if not isinstance(fmt, str) or not fmt:
+                        raise ValueError("无法识别图片格式")
+                    return fmt.lower()
             fmt = await asyncio.to_thread(image_format, image.binary_data)
             builder.add_image_content(fmt, base64.b64encode(image.binary_data).decode())
         record = await self.record(kind, [builder.build()])
@@ -293,15 +297,24 @@ class AcpAgent:
                                        representation=ReasoningRepresentation.RAW_TEXT)
                          if kind == "agent_thought_chunk" else
                          AssistantMessageItem(meta=meta, parts=(ContextTextPart(content["text"]),))]
-                await self.history.append(await self.record("step", items))
             elif kind == "agent_message_chunk" and content.get("type") == "resource_link" and content.get("uri"):
                 if self._reply_files is not None:
                     self._reply_files.append(dict(content))
                 meta = ContextItemMeta.create(logical_turn_id=str(update.get("messageId", params["sessionId"])))
                 label = f"[ACP 产物: {content.get('name') or content['uri']} ({content.get('size', '?')} bytes)]"
-                await self.history.append(
-                    await self.record("step", [AssistantMessageItem(meta=meta, parts=(ContextTextPart(label),))])
-                )
+                items = [AssistantMessageItem(meta=meta, parts=(ContextTextPart(label),))]
+            elif content["type"] == "image":
+                items = [ContextItemBuilder().set_role(RoleType.Assistant).add_image_content(
+                    content["mimeType"].split("/")[-1], content["data"],
+                ).build()]
+            else:
+                return
+            record = await self.record("step", items)
+            if content["type"] == "text":
+                message_key = f"{kind}:{update.get('messageId') or params['sessionId']}"
+                await self.history.append(record, stream_key=message_key)
+            else:
+                await self.history.append(record)
         elif kind in {"tool_call", "tool_call_update"}:
             status = update.get("status")
             if kind == "tool_call" or status in {"completed", "failed"}:
@@ -316,12 +329,15 @@ class AcpAgent:
                 await self.history.append(record)
 
     async def _cancel_prompt(self, prompt: asyncio.Task[Any]) -> None:
-        await self.connection.notify("session/cancel", {"sessionId": self._connected_session_id})
+        connection = self.connection
+        if connection is None:
+            raise RuntimeError("ACP 连接未就绪")
+        await connection.notify("session/cancel", {"sessionId": self._connected_session_id})
         grace = min(self.config.acp_timeout, 2) if self.service._closing else self.config.acp_timeout
         try:
             await asyncio.wait_for(asyncio.shield(prompt), grace)
         except asyncio.TimeoutError:
-            await self.connection.close(1)
+            await connection.close(1)
             raise RuntimeError("ACP 未确认取消，连接已关闭；不会重发原任务") from None
 
     async def run_turn(self) -> None:
@@ -365,6 +381,8 @@ class AcpAgent:
                     prompt.append({"type": "text", "text": await self.service.context()})
                 items = await asyncio.to_thread(self.history.unpack, [item for record in batch for item in record["items"]])
                 for item in items:
+                    if not isinstance(item, (SystemMessageItem, UserMessageItem, AssistantMessageItem, FunctionCallOutputItem)):
+                        raise TypeError(f"ACP 输入不支持的上下文项: {type(item).__name__}")
                     for part in item.parts:
                         if isinstance(part, ContextImagePart):
                             if not self.capabilities.get("promptCapabilities", {}).get("image", False):
@@ -384,7 +402,7 @@ class AcpAgent:
                             "mimeType": str(file_item.get("mime_type") or "application/octet-stream"),
                             "size": int(file_item.get("size") or file_path.stat().st_size),
                         })
-            except (OSError, ValueError, KeyError) as exc:
+            except (OSError, ValueError, KeyError, TypeError) as exc:
                 # 单任务输入或能力不匹配仅消耗该批次并回报原聊天，不暂停全局队列。
                 for record in batch:
                     await self.history.append(record)
@@ -392,7 +410,6 @@ class AcpAgent:
                         self.inbox.remove(record)
                 await self.save()
                 raise AgentTurnError(str(exc), batch) from exc
-
             self.pending = {"input_ids": [record["id"] for record in batch]}
             await self.save()
             for record in batch:
@@ -405,8 +422,11 @@ class AcpAgent:
                 self._reply_chunks = []
                 self._reply_files = []
 
+            connection = self.connection
+            if connection is None:
+                raise RuntimeError("ACP 连接未就绪")
             turn_timeout = float(getattr(self.config, "acp_turn_timeout", 0) or 0)
-            task = asyncio.create_task(self.connection.request("session/prompt", {
+            task = asyncio.create_task(connection.request("session/prompt", {
                 "sessionId": self._connected_session_id, "prompt": prompt,
             }), name="agent.acp.prompt")
             try:
@@ -510,25 +530,29 @@ class AcpAgent:
                 logger.exception("独立 ACP 回合清理失败")
             finally:
                 self.state = "idle"
+                await self.history.flush()
 
     async def close(self) -> None:
-        connection, mcp = self.connection, self.mcp
-        open_sids = list(self._open_sessions.values())
-        if self._connected_session_id and self._connected_session_id not in open_sids:
-            open_sids.append(self._connected_session_id)
-        self._open_sessions.clear()
-        self._connected_session_id = None
-        self._mount = None
-        self.connection, self.mcp = None, None
-        async with AsyncExitStack() as cleanup:
-            cleanup.push_async_callback(self.save)
-            if mcp is not None:
-                cleanup.push_async_callback(mcp.close)
-            if connection is not None:
-                cleanup.push_async_callback(connection.close, 1)
-                if connection.failure is None and "close" in self.capabilities.get("sessionCapabilities", {}):
-                    for sid in open_sids:
-                        try:
-                            await connection.request("session/close", {"sessionId": sid}, min(self.config.acp_timeout, 2))
-                        except Exception:
-                            logger.debug("关闭 ACP 会话失败: session=%s", sid, exc_info=True)
+        try:
+            await self.history.flush()
+        finally:
+            connection, mcp = self.connection, self.mcp
+            open_sids = list(self._open_sessions.values())
+            if self._connected_session_id and self._connected_session_id not in open_sids:
+                open_sids.append(self._connected_session_id)
+            self._open_sessions.clear()
+            self._connected_session_id = None
+            self._mount = None
+            self.connection, self.mcp = None, None
+            async with AsyncExitStack() as cleanup:
+                cleanup.push_async_callback(self.save)
+                if mcp is not None:
+                    cleanup.push_async_callback(mcp.close)
+                if connection is not None:
+                    cleanup.push_async_callback(connection.close, 1)
+                    if connection.failure is None and "close" in self.capabilities.get("sessionCapabilities", {}):
+                        for sid in open_sids:
+                            try:
+                                await connection.request("session/close", {"sessionId": sid}, min(self.config.acp_timeout, 2))
+                            except Exception:
+                                logger.debug("关闭 ACP 会话失败: session=%s", sid, exc_info=True)

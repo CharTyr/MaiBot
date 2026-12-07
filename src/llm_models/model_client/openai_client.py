@@ -7,13 +7,12 @@ from httpx import Response
 
 import asyncio
 import base64
-import binascii
 import io
 import json
 import re
 
 from openai import APIConnectionError, APIStatusError, AsyncOpenAI, AsyncStream, DefaultAsyncHttpxClient
-from openai._types import Omit, omit
+from openai._types import Omit, RequestOptions, omit
 from openai.types.chat import (
     ChatCompletion,
     ChatCompletionAssistantMessageParam,
@@ -30,7 +29,6 @@ from openai.types.chat import (
 )
 from openai.types.shared_params.function_definition import FunctionDefinition
 from openai.types.chat.chat_completion_chunk import ChoiceDelta
-from PIL import Image as PILImage
 
 from src.common.llm_json import parse_llm_json
 from src.common.logger import get_logger
@@ -322,52 +320,19 @@ def _build_image_content_part(part: ContextImagePart) -> ChatCompletionContentPa
 
 
 def _normalize_image_part_for_openai(part: ContextImagePart) -> Tuple[str, str] | None:
-    """将图片片段规范化为 OpenAI 兼容格式。
+    """返回已经在线程中归一化过的 OpenAI 图片，不再在事件循环上解码。
 
     Args:
         part: 内部图片片段。
 
     Returns:
-        Tuple[str, str] | None: `(image_format, image_base64)`；无法解析时返回 `None`。
+        Tuple[str, str] | None: `(image_format, image_base64)`；格式不受支持时返回 `None`。
     """
-    try:
-        image_bytes = base64.b64decode(part.image_base64, validate=True)
-    except (binascii.Error, ValueError) as exc:
-        logger.warning(f"图片 Base64 解码失败，已跳过该图片片段: {exc}")
-        return None
-
-    try:
-        with PILImage.open(io.BytesIO(image_bytes)) as image:
-            image_format = (image.format or part.normalized_image_format).lower()
-            if image_format in {"jpg", "jpeg"}:
-                image_format = "jpeg"
-
-            if image_format in SUPPORTED_OPENAI_IMAGE_FORMATS:
-                return image_format, part.image_base64
-
-            if image_format == "gif":
-                # 部分 OpenAI 兼容视觉接口会拒绝动画 GIF 或动画 WebP，因此只传递首帧。
-                image.seek(0)
-                first_frame = image.copy()
-                if first_frame.mode not in {"RGB", "RGBA"}:
-                    first_frame = first_frame.convert("RGBA")
-                output_buffer = io.BytesIO()
-                first_frame.save(output_buffer, format="PNG")
-                converted_base64 = base64.b64encode(output_buffer.getvalue()).decode("utf-8")
-                return "png", converted_base64
-
-            image.seek(0)
-            normalized_image = image.copy()
-            if normalized_image.mode not in {"RGB", "RGBA"}:
-                normalized_image = normalized_image.convert("RGBA")
-
-            output_buffer = io.BytesIO()
-            normalized_image.save(output_buffer, format="PNG")
-            converted_base64 = base64.b64encode(output_buffer.getvalue()).decode("utf-8")
-            return "png", converted_base64
-    except Exception as exc:
-        logger.warning(f"图片内容无法被识别为有效图片，已跳过该图片片段: {exc}")
-        return None
+    image_format = part.normalized_image_format
+    if image_format in SUPPORTED_OPENAI_IMAGE_FORMATS and part.image_base64:
+        return image_format, part.image_base64
+    logger.warning(f"图片格式 {image_format} 未转换为 OpenAI 支持的格式，已跳过该图片片段")
+    return None
 
 
 def _convert_response_format(response_format: RespFormat | None) -> Any:
@@ -448,6 +413,8 @@ def _convert_user_message_content(message: UserMessageItem) -> str | List[ChatCo
             if part.text.strip():
                 content.append(_build_text_content_part(part.text))
             continue
+        if not isinstance(part, ContextImagePart):
+            raise ValueError("用户消息仅支持文本和图片片段")
 
         normalized_image = _normalize_image_part_for_openai(part)
         if normalized_image is None:
@@ -903,8 +870,8 @@ def _extract_content_blocks(
     for content_block in message_content:
         block_type = str(_get_content_block_value(content_block, "type") or "").strip().lower()
         if block_type in {"reasoning", "reasoning_content", "thinking", "thought"}:
-            block_text = _extract_content_block_text(content_block).strip()
-            if block_text:
+            block_text = _extract_content_block_text(content_block)
+            if block_text.strip():
                 reasoning_parts.append(block_text)
             continue
 
@@ -919,16 +886,16 @@ def _extract_content_blocks(
             continue
 
         if block_type in {"text", "output_text", "message"}:
-            block_text = _extract_content_block_text(content_block).strip()
-            if block_text:
+            block_text = _extract_content_block_text(content_block)
+            if block_text.strip():
                 content_parts.append(block_text)
 
     tool_call_source = (
         TOOL_CALL_SOURCE_REASONING if reasoning_parts and not content_parts else TOOL_CALL_SOURCE_RESPONSE
     )
     tool_calls = [_set_tool_call_source(tool_call, tool_call_source) for tool_call in tool_calls]
-    reasoning_content = "\n".join(reasoning_parts).strip() or None
-    content = "\n".join(content_parts).strip() or None
+    reasoning_content = "".join(reasoning_parts).strip() or None
+    content = "".join(content_parts).strip() or None
     return reasoning_content, content, tool_calls or None
 
 
@@ -1451,7 +1418,6 @@ def _default_normal_response_parser(
     )
 
 
-@client_registry.register_client_class("openai")
 class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletion]):
     """OpenAI 兼容客户端。"""
 
@@ -1493,6 +1459,28 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
         """在客户端初始化阶段加载 SDK 资源，避免首次请求在事件循环中同步导入。"""
         # SDK 将这些资源定义为 cached_property；这里只构造资源，不发起请求。
         _ = self.client.chat.completions, self.client.embeddings, self.client.audio.transcriptions, self.client.responses
+
+    async def aclose(self) -> None:
+        """关闭复用的 HTTP 客户端。"""
+        await self.client.close()
+
+    def _save_failed_response_snapshot(
+        self,
+        error: Exception,
+        request: ResponseRequest,
+        provider_request: Dict[str, Any],
+    ) -> Any:
+        """在工作线程内序列化失败快照，避免阻塞事件循环。"""
+        return save_failed_request_snapshot(
+            api_provider=self.api_provider,
+            client_type="openai",
+            error=error,
+            internal_request=serialize_response_request_snapshot(request),
+            model_info=request.model_info,
+            operation="chat.completions.create",
+            provider_request=provider_request,
+            trace_context=request.trace_context,
+        )
 
     def _build_request_headers(self, extra_headers: Dict[str, str]) -> Dict[str, str | Omit] | None:
         """构造单次请求的附加请求头。
@@ -1771,44 +1759,29 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
             return response, usage_record
         except (EmptyResponseException, RespParseException) as exc:
             snapshot_path = await asyncio.to_thread(
-                save_failed_request_snapshot,
-                api_provider=self.api_provider,
-                client_type="openai",
-                error=exc,
-                internal_request=serialize_response_request_snapshot(request),
-                model_info=model_info,
-                operation="chat.completions.create",
-                provider_request=snapshot_provider_request,
-                trace_context=request.trace_context,
+                self._save_failed_response_snapshot,
+                exc,
+                request,
+                snapshot_provider_request,
             )
             attach_request_snapshot(exc, snapshot_path)
             raise
         except APIConnectionError as exc:
             snapshot_path = await asyncio.to_thread(
-                save_failed_request_snapshot,
-                api_provider=self.api_provider,
-                client_type="openai",
-                error=exc,
-                internal_request=serialize_response_request_snapshot(request),
-                model_info=model_info,
-                operation="chat.completions.create",
-                provider_request=snapshot_provider_request,
-                trace_context=request.trace_context,
+                self._save_failed_response_snapshot,
+                exc,
+                request,
+                snapshot_provider_request,
             )
             wrapped_error = NetworkConnectionError(str(exc))
             attach_request_snapshot(wrapped_error, snapshot_path)
             raise wrapped_error from exc
         except APIStatusError as exc:
             snapshot_path = await asyncio.to_thread(
-                save_failed_request_snapshot,
-                api_provider=self.api_provider,
-                client_type="openai",
-                error=exc,
-                internal_request=serialize_response_request_snapshot(request),
-                model_info=model_info,
-                operation="chat.completions.create",
-                provider_request=snapshot_provider_request,
-                trace_context=request.trace_context,
+                self._save_failed_response_snapshot,
+                exc,
+                request,
+                snapshot_provider_request,
             )
             wrapped_error = RespNotOkException(exc.status_code, _build_api_status_message(exc))
             attach_request_snapshot(wrapped_error, snapshot_path)
@@ -1819,15 +1792,10 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
             if has_request_snapshot(exc):
                 raise
             snapshot_path = await asyncio.to_thread(
-                save_failed_request_snapshot,
-                api_provider=self.api_provider,
-                client_type="openai",
-                error=exc,
-                internal_request=serialize_response_request_snapshot(request),
-                model_info=model_info,
-                operation="chat.completions.create",
-                provider_request=snapshot_provider_request,
-                trace_context=request.trace_context,
+                self._save_failed_response_snapshot,
+                exc,
+                request,
+                snapshot_provider_request,
             )
             attach_request_snapshot(exc, snapshot_path)
             raise
@@ -1973,7 +1941,7 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
                 "payload": build_native_image_embedding_diagnostic_payload(native_request.payload),
             },
         }
-        options: Dict[str, Any] = {}
+        options: RequestOptions = {}
         request_headers = self._build_request_headers(native_request.extra_headers)
         if request_headers:
             options["headers"] = request_headers
@@ -2156,11 +2124,14 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
         else:
             raise ValueError(f"不支持的语音合成模型：{model}")
         endpoint = path if self.client.base_url.path.rstrip("/").endswith("/v1") else "/v1" + path
+        speech_headers = self._build_request_headers({"Accept": "audio/wav"})
+        if speech_headers is None:
+            raise RuntimeError("语音合成请求头为空")
         response = await self.client.post(
             endpoint,
             cast_to=Response,
             body=body,
-            options={"headers": self._build_request_headers({"Accept": "audio/wav"})},
+            options={"headers": speech_headers},
         )
         audio = response.content
         if len(audio) <= 44 or audio[:4] != b"RIFF" or audio[8:12] != b"WAVE":
@@ -2314,3 +2285,6 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
             List[str]: 当前客户端支持的图片格式列表。
         """
         return ["jpg", "jpeg", "png", "webp", "gif"]
+
+
+client_registry.register_client_class("openai")(OpenaiClient)
