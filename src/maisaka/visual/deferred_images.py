@@ -6,37 +6,63 @@ ContextVar 隔离并发构建，不改写历史消息、原始图片或公共 Co
 
 from collections import OrderedDict
 from contextvars import ContextVar
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import wraps
 from typing import Callable, Dict, List, Optional, ParamSpec, Tuple, TypeVar
 
 import threading
 import uuid
 
+from src.common.logger import get_logger
 from src.llm_models.payload_content.context_item import (
     AssistantMessageItem,
     ContextContentPart,
     ContextImagePart,
     ContextItem,
     ContextItemBuilder,
+    ContextTextPart,
     SystemMessageItem,
     UserMessageItem,
 )
 
+logger = get_logger("maisaka_deferred_images")
+
 P = ParamSpec("P")
 R = TypeVar("R")
 ImageEncoder = Callable[[], Tuple[str, str]]
-_pending_images: ContextVar[Optional[Dict[str, ImageEncoder]]] = ContextVar("pending_context_images", default=None)
 
 
-def append_context_image(builder: ContextItemBuilder, encode: ImageEncoder) -> None:
+@dataclass(frozen=True)
+class _DeferredImageTask:
+    encode: ImageEncoder
+    fallback_text: Optional[str] = None
+
+
+_pending_images: ContextVar[Optional[Dict[str, _DeferredImageTask]]] = ContextVar(
+    "pending_context_images", default=None
+)
+
+
+def append_context_image(
+    builder: ContextItemBuilder,
+    encode: ImageEncoder,
+    *,
+    fallback_text: Optional[str] = None,
+) -> None:
     """无构建作用域时保持立即编码；作用域内仅登记一次图片出现位置。"""
     pending = _pending_images.get()
     if pending is None:
-        builder.add_image_content(*encode())
+        try:
+            builder.add_image_content(*encode())
+        except (ValueError, OSError) as exc:
+            if fallback_text is None:
+                raise
+            logger.warning(f"视觉二进制加载失败，降级为文本占位: {exc}")
+            if fallback_text:
+                builder.add_text_content(fallback_text)
         return
     marker = f"deferred-image:{uuid.uuid4().hex}"
-    pending[marker] = encode
+    pending[marker] = _DeferredImageTask(encode=encode, fallback_text=fallback_text)
     builder.add_image_content("png", marker)
 
 
@@ -49,16 +75,16 @@ def transform_context_image(
     if pending is None or part.image_base64 not in pending:
         return transform(part)
 
-    encode = pending[part.image_base64]
+    task = pending[part.image_base64]
 
     def encode_transformed() -> Tuple[str, str]:
-        image_format, image_base64 = encode()
+        image_format, image_base64 = task.encode()
         transformed = transform(ContextImagePart(image_format, image_base64))
         return transformed.image_format, transformed.image_base64
 
     # 为变换结果创建独立任务，不改写原片段及其编码器；同图的不同尺寸可共存。
     marker = f"deferred-image:{uuid.uuid4().hex}"
-    pending[marker] = encode_transformed
+    pending[marker] = _DeferredImageTask(encode=encode_transformed, fallback_text=task.fallback_text)
     return replace(part, image_base64=marker)
 
 
@@ -73,7 +99,7 @@ def defer_context_image_encoding(
     def decorate(build: Callable[P, R]) -> Callable[P, R]:
         @wraps(build)
         def wrapped(*args: P.args, **kwargs: P.kwargs) -> R:
-            pending: Dict[str, ImageEncoder] = {}
+            pending: Dict[str, _DeferredImageTask] = {}
             token = _pending_images.set(pending)
             try:
                 result = build(*args, **kwargs)
@@ -91,9 +117,19 @@ def defer_context_image_encoding(
                     changed = False
                     for part in item.parts:
                         if isinstance(part, ContextImagePart) and part.image_base64 in pending:
-                            image_format, image_base64 = pending[part.image_base64]()
-                            parts.append(ContextImagePart(image_format=image_format, image_base64=image_base64))
-                            changed = True
+                            task = pending[part.image_base64]
+                            try:
+                                image_format, image_base64 = task.encode()
+                            except (ValueError, OSError) as exc:
+                                if task.fallback_text is None:
+                                    raise
+                                logger.warning(f"延迟视觉编码降级为文本占位: {exc}")
+                                if task.fallback_text:
+                                    parts.append(ContextTextPart(task.fallback_text))
+                                changed = True
+                            else:
+                                parts.append(ContextImagePart(image_format=image_format, image_base64=image_base64))
+                                changed = True
                         else:
                             parts.append(part)
                     if changed:
@@ -177,8 +213,13 @@ def _read_stored_visual_bytes(binary_hash: str, *, kind: str) -> bytes:
         statement = select(Images).filter_by(image_hash=binary_hash, image_type=image_type).limit(1)
         image_record = session.exec(statement).first()
         if image_record is None or image_record.no_file_flag:
+            fallback_statement = select(Images).filter_by(image_hash=binary_hash, no_file_flag=False).limit(1)
+            image_record = session.exec(fallback_statement).first()
+        if image_record is None or image_record.no_file_flag:
             raise ValueError(f"无法通过 hash 加载视觉二进制数据: kind={kind} hash={binary_hash}")
         image_path = resolve_stored_image_path(image_record.full_path)
+    if not image_path.is_file():
+        raise ValueError(f"视觉二进制文件不存在: kind={kind} hash={binary_hash} path={image_path}")
     return image_path.read_bytes()
 
 

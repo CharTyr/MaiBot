@@ -161,11 +161,13 @@ def _append_emoji_component(
         return True
 
     if enable_visual_message and component.binary_hash and not component.binary_data:
+        fallback_text = component.content.strip() or "[表情包]"
         if not limit_emoji_size:
             builder.add_text_content("[消息类型]表情包")
         append_context_image(
             builder,
             lambda: _encode_stored_emoji(component, limit_emoji_size=limit_emoji_size),
+            fallback_text=fallback_text,
         )
         return True
 
@@ -193,6 +195,8 @@ def _append_image_component(
 ) -> bool:
     """将图片组件追加到 LLM 消息构建器。"""
     if enable_visual_message and component.binary_hash and not component.binary_data:
+        fallback_text = component.content.strip() or "[图片]"
+
         def encode_stored_image() -> Tuple[str, str]:
             image_bytes = visual_byte_cache.load_kind(component.binary_hash, kind="image")
             stored_format = _guess_image_format(image_bytes)
@@ -200,7 +204,7 @@ def _append_image_component(
                 raise ValueError(f"无法识别图片格式: {component.binary_hash}")
             return _encode_image_for_context(image_bytes, stored_format, max_image_side)
 
-        append_context_image(builder, encode_stored_image)
+        append_context_image(builder, encode_stored_image, fallback_text=fallback_text)
         return True
 
     image_format = _guess_image_format(component.binary_data)

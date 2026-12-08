@@ -1,3 +1,4 @@
+from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from functools import partial
@@ -24,6 +25,7 @@ from src.llm_models.payload_content.context_item import (
     ContextItem,
     ContextItemBuilder,
     ContextItemMeta,
+    ContextTextPart,
     FunctionCallOutputItem,
     SystemMessageItem,
     UserMessageItem,
@@ -316,3 +318,171 @@ def test_deferred_image_variants_keep_source_and_skip_discarded_work(limit):
         with Image.open(BytesIO(base64.b64decode(part.image_base64, validate=True))) as image:
             sizes.append(image.size)
     assert sizes == ([(8, 8), (4, 4), (2, 2)] if limit else [])
+
+
+def test_missing_stored_emoji_and_image_degrade_to_text_without_crashing():
+    emoji_entry = context.ContentContextMessage(
+        raw_message=MessageSequence([
+            TextComponent("前文"),
+            EmojiComponent(
+                binary_hash="0377f5bfa9e9f0f352aba684ac257e9694001614479f3670e2614c5e70f76c1a",
+                content="[表情包: 卖萌]",
+                binary_data=b"",
+            ),
+            EmojiComponent(
+                binary_hash="missing-empty-desc-hash",
+                content="",
+                binary_data=b"",
+            ),
+            ImageComponent(
+                binary_hash="missing-image-hash",
+                content="[图片: 截图]",
+                binary_data=b"",
+            ),
+        ]),
+        visible_text="前文",
+        timestamp=datetime(2026, 12, 9, 1, 15, 28),
+    )
+
+    @defer_context_image_encoding(_keep_items)
+    def build() -> List[ContextItem]:
+        return _context_items(
+            *context.build_context_items_from_history_entry(
+                emoji_entry, enable_visual_message=True, limit_emoji_size=True
+            )
+        )
+
+    with patch(
+        "src.maisaka.visual.deferred_images._read_stored_visual_bytes",
+        side_effect=ValueError("无法通过 hash 加载视觉二进制数据: kind=emoji hash=0377f5bf"),
+    ):
+        items = build()
+
+    assert len(items) == 1
+    parts = _parts(items[0])
+    assert not any(isinstance(part, ContextImagePart) for part in parts)
+    texts = [part.text for part in parts if isinstance(part, ContextTextPart)]
+    joined = " ".join(texts)
+    assert "前文" in joined
+    assert "[表情包: 卖萌]" in joined
+    assert "[表情包]" in joined
+    assert "[图片: 截图]" in joined
+
+
+def test_missing_disk_file_degrades_through_transform_context_image():
+    from src.chat.replyer.reply_prompt import _resize_reply_image
+
+    @defer_context_image_encoding(_keep_items)
+    def build() -> List[ContextItem]:
+        builder = ContextItemBuilder()
+        append_context_image(
+            builder,
+            lambda: (_ for _ in ()).throw(FileNotFoundError("emoji file removed from disk")),
+            fallback_text="[表情包]",
+        )
+        original = _image_part(_parts(builder.build())[0])
+        transformed = transform_context_image(original, partial(_resize_reply_image, max_side=128))
+        out_builder = ContextItemBuilder()
+        out_builder.add_image_content(transformed.image_format, transformed.image_base64)
+        return _context_items(out_builder.build())
+
+    items = build()
+    parts = _parts(items[0])
+    assert not any(isinstance(part, ContextImagePart) for part in parts)
+    assert [part.text for part in parts if isinstance(part, ContextTextPart)] == ["[表情包]"]
+
+
+def test_read_stored_visual_bytes_falls_back_across_image_type(tmp_path):
+    from contextlib import contextmanager
+    from sqlalchemy import Table, create_engine
+    from sqlalchemy.orm import class_mapper
+    from sqlmodel import Session, SQLModel
+
+    from src.common.database.database_model import ImageType, Images
+    from src.maisaka.visual.deferred_images import _read_stored_visual_bytes
+
+    payload = image_bytes("PNG")
+    img_file = tmp_path / "cross_type.png"
+    img_file.write_bytes(payload)
+
+    engine = create_engine("sqlite:///:memory:")
+    table = class_mapper(Images).local_table
+    assert isinstance(table, Table)
+    SQLModel.metadata.create_all(engine, tables=[table])
+
+    with Session(engine) as session:
+        session.add(
+            Images(
+                image_hash="80aed11a644416df84750a46c7f0fef1fd1eb4555d7939ead57daaa98bcacea8",
+                full_path=str(img_file),
+                description="",
+                image_type=ImageType.IMAGE,
+                no_file_flag=False,
+            )
+        )
+        session.commit()
+
+    @contextmanager
+    def _session(*_args, **_kwargs):
+        with Session(engine) as s:
+            yield s
+
+    with (
+        patch("src.common.database.database.get_db_session", _session),
+        patch("src.common.utils.image_path.resolve_stored_image_path", side_effect=lambda p: Path(p)),
+    ):
+        loaded = _read_stored_visual_bytes(
+            "80aed11a644416df84750a46c7f0fef1fd1eb4555d7939ead57daaa98bcacea8",
+            kind="emoji",
+        )
+    assert loaded == payload
+
+
+def test_read_stored_visual_bytes_raises_on_no_file_flag_and_missing_disk_file(tmp_path):
+    from contextlib import contextmanager
+    from sqlalchemy import Table, create_engine
+    from sqlalchemy.orm import class_mapper
+    from sqlmodel import Session, SQLModel
+
+    from src.common.database.database_model import ImageType, Images
+    from src.maisaka.visual.deferred_images import _read_stored_visual_bytes
+
+    engine = create_engine("sqlite:///:memory:")
+    table = class_mapper(Images).local_table
+    assert isinstance(table, Table)
+    SQLModel.metadata.create_all(engine, tables=[table])
+
+    with Session(engine) as session:
+        session.add(
+            Images(
+                image_hash="no-file-flag-hash",
+                description="",
+                full_path=str(tmp_path / "gone1.png"),
+                image_type=ImageType.EMOJI,
+                no_file_flag=True,
+            )
+        )
+        session.add(
+            Images(
+                image_hash="missing-disk-hash",
+                description="",
+                full_path=str(tmp_path / "gone2.png"),
+                image_type=ImageType.EMOJI,
+                no_file_flag=False,
+            )
+        )
+        session.commit()
+
+    @contextmanager
+    def _session(*_args, **_kwargs):
+        with Session(engine) as s:
+            yield s
+
+    with (
+        patch("src.common.database.database.get_db_session", _session),
+        patch("src.common.utils.image_path.resolve_stored_image_path", side_effect=lambda p: Path(p)),
+    ):
+        with pytest.raises(ValueError, match="无法通过 hash 加载视觉二进制数据"):
+            _read_stored_visual_bytes("no-file-flag-hash", kind="emoji")
+        with pytest.raises(ValueError, match="视觉二进制文件不存在"):
+            _read_stored_visual_bytes("missing-disk-hash", kind="emoji")
