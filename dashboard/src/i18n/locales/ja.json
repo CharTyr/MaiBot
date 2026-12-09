@@ -631,7 +631,20 @@
       "send": "送信",
       "thinking": "思考中",
       "tool": "操作中",
-      "idle": "待機中"
+      "idle": "待機中",
+      "pause": "一時停止",
+      "cancelTask": "タスク取消",
+      "resetSession": "セッション初期化",
+      "allSessions": "すべてのセッション",
+      "directSession": "WebUI 直接会話",
+      "sharedSession": "共有セッション",
+      "unknownChat": "チャットセッション",
+      "sessionsLabel": "Agent セッション切替",
+      "scopePerChat": "チャット別分離",
+      "scopeShared": "共有セッション",
+      "concurrencyBadge": "並列 {{active}}/{{max}}",
+      "planTitle": "実行計画",
+      "tokensBadge": "{{count}} トークン"
     },
     "setupTrial": {
       "title": "麦麦と話してみましょう",

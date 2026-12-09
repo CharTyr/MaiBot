@@ -5,8 +5,10 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 import asyncio
+import contextlib
 import json
 import os
+import re
 import shutil
 import subprocess
 
@@ -15,6 +17,44 @@ from src.common.logger import get_logger
 from .config import AgentConfig
 
 logger = get_logger("agent.acp")
+
+_STDERR_PAIRING_URL_RE = re.compile(r"https?://[^\s]*/pair#[^\s]*", re.IGNORECASE)
+_STDERR_SIGN_IN_URL_RE = re.compile(r"https?://accounts\.google\.com[^\s]*", re.IGNORECASE)
+_STDERR_BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._\-+=/]+", re.IGNORECASE)
+_STDERR_BASIC_AUTH_RE = re.compile(r"\bAuthorization:\s*Basic\s+\S+", re.IGNORECASE)
+_STDERR_API_KEY_RE = re.compile(r"\bx-api-key:\s*\S+", re.IGNORECASE)
+_STDERR_SECRET_TOKEN_RE = re.compile(
+    r"\b(?:sk-[A-Za-z0-9][A-Za-z0-9_-]{7,}|ghp_[A-Za-z0-9]+|xox[a-zA-Z]-[A-Za-z0-9-]+)\b"
+)
+
+
+def sanitize_acp_stderr(text: str, *, home_dir: Optional[str] = None) -> str:
+    """对外展示或记录 ACP stderr 前清理控制字符、脱敏令牌并折叠用户主目录。"""
+    cleaned = text.replace("\x00", "")
+    homes = [
+        value
+        for value in (os.environ.get("HOME"), os.environ.get("USERPROFILE"), home_dir or str(Path.home()))
+        if isinstance(value, str) and len(value) > 1
+    ]
+    for home in dict.fromkeys(homes):
+        cleaned = cleaned.replace(home, "~")
+    cleaned = _STDERR_PAIRING_URL_RE.sub("[pairing-url]", cleaned)
+    cleaned = _STDERR_SIGN_IN_URL_RE.sub("[sign-in-url]", cleaned)
+    cleaned = _STDERR_BEARER_RE.sub("Bearer [redacted]", cleaned)
+    cleaned = _STDERR_BASIC_AUTH_RE.sub("Authorization: Basic [redacted]", cleaned)
+    cleaned = _STDERR_API_KEY_RE.sub("x-api-key: [redacted]", cleaned)
+    cleaned = _STDERR_SECRET_TOKEN_RE.sub("[redacted]", cleaned)
+    return cleaned
+
+
+def resolve_resume_method(capabilities: Dict[str, Any]) -> Optional[str]:
+    """根据对端 ACP 能力声明选择会话恢复方法：优先 session/resume，其次 session/load。"""
+    session_caps = capabilities.get("sessionCapabilities")
+    if isinstance(session_caps, dict) and "resume" in session_caps and session_caps.get("resume") is not None:
+        return "resume"
+    if capabilities.get("loadSession") is True:
+        return "load"
+    return None
 
 
 def session_cwd(config: AgentConfig, local_cwd: Path) -> str:
@@ -30,8 +70,11 @@ def session_cwd(config: AgentConfig, local_cwd: Path) -> str:
 
 
 def desktop_manifest(config: AgentConfig) -> Path:
-    return (Path(config.desktop_manifest).expanduser() if config.desktop_manifest
-            else Path.home() / ".dsh" / "maibot-desktop.json").absolute()
+    return (
+        Path(config.desktop_manifest).expanduser()
+        if config.desktop_manifest
+        else Path.home() / ".dsh" / "maibot-desktop.json"
+    ).absolute()
 
 
 class ACPRequestError(RuntimeError):
@@ -57,7 +100,12 @@ class ACPConnection:
         self.failure: Optional[Exception] = None
 
     async def initialize(
-        self, config: AgentConfig, cwd: Path, client_name: str, *, mcp_port: Optional[int] = None,
+        self,
+        config: AgentConfig,
+        cwd: Path,
+        client_name: str,
+        *,
+        mcp_port: Optional[int] = None,
     ) -> Dict[str, Any]:
         """两种 ACP 使用方共用连接选择和握手，业务状态由各自保存。"""
         if config.connection == "dsh_desktop":
@@ -70,10 +118,15 @@ class ACPConnection:
                 # 仅替换已知占位符，保留远端命令中其他 JSON/shell 花括号。
                 args = [arg.replace("{mcp_port}", str(mcp_port)) for arg in args]
             await self.start(config.acp_command, args, str(cwd), config.acp_env)
-        initialized = await self.request("initialize", {
-            "protocolVersion": 1, "clientInfo": {"name": client_name, "version": "1"},
-            "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False},
-        }, config.acp_timeout)
+        initialized = await self.request(
+            "initialize",
+            {
+                "protocolVersion": 1,
+                "clientInfo": {"name": client_name, "version": "1"},
+                "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False},
+            },
+            config.acp_timeout,
+        )
         if initialized["protocolVersion"] != 1:
             raise ValueError("外部 Agent 未协商 ACP v1")
         capabilities = initialized["agentCapabilities"]
@@ -82,23 +135,41 @@ class ACPConnection:
         return capabilities
 
     async def open_session(
-        self, cwd: str, mount: Dict[str, Any], session_id: Optional[str], timeout: float,
+        self,
+        cwd: str,
+        mount: Dict[str, Any],
+        session_id: Optional[str],
+        timeout: float,
+        *,
+        resume_method: str = "resume",
     ) -> Dict[str, Any]:
-        params = {"cwd": str(cwd), "mcpServers": [mount]}
+        params: Dict[str, Any] = {"cwd": str(cwd), "mcpServers": [mount]}
         if session_id:
             params["sessionId"] = session_id
-        return await self.request("session/resume" if session_id else "session/new", params, timeout)
+            method = "session/load" if resume_method == "load" else "session/resume"
+        else:
+            method = "session/new"
+        return await self.request(method, params, timeout)
 
     async def select_model(
-        self, config: AgentConfig, session: Dict[str, Any], session_id: str,
+        self,
+        config: AgentConfig,
+        session: Dict[str, Any],
+        session_id: str,
     ) -> None:
         if not config.acp_model:
             return
         if not any(option["id"] == "model" for option in session.get("configOptions", [])):
             raise ValueError("外部 Agent 未提供 model 配置选项")
-        await self.request("session/set_config_option", {
-            "sessionId": session_id, "configId": "model", "value": config.acp_model,
-        }, config.acp_timeout)
+        await self.request(
+            "session/set_config_option",
+            {
+                "sessionId": session_id,
+                "configId": "model",
+                "value": config.acp_model,
+            },
+            config.acp_timeout,
+        )
 
     async def start(self, command: str, args: List[str], cwd: str, env: Dict[str, str]) -> None:
         process_env = {**os.environ, **env}
@@ -107,14 +178,26 @@ class ACPConnection:
             raise FileNotFoundError(f"找不到 ACP 启动程序：{command}")
         if os.name == "nt":
             self.process = await asyncio.create_subprocess_exec(
-                executable, *args, cwd=cwd, env=process_env, stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, limit=64 * 1024 * 1024,
+                executable,
+                *args,
+                cwd=cwd,
+                env=process_env,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                limit=64 * 1024 * 1024,
                 creationflags=subprocess.CREATE_NO_WINDOW,
             )
         else:
             self.process = await asyncio.create_subprocess_exec(
-                executable, *args, cwd=cwd, env=process_env, stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, limit=64 * 1024 * 1024,
+                executable,
+                *args,
+                cwd=cwd,
+                env=process_env,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                limit=64 * 1024 * 1024,
                 start_new_session=True,
             )
         self.stdout, self.stdin = self.process.stdout, self.process.stdin
@@ -124,13 +207,20 @@ class ACPConnection:
     async def connect_desktop(self, manifest: Path, timeout: float) -> None:
         def read_manifest() -> Dict[str, Any]:
             if not manifest.is_file():
-                raise FileNotFoundError("未找到 dsh Desktop 桥接信息；请安装 dsh-maibot-bridge 插件并启动 Desktop。普通 dsh CLI 无需桥接插件，可选择 dsh CLI 连接；详见 docs/agent-connections.md。")
+                raise FileNotFoundError(
+                    "未找到 dsh Desktop 桥接信息；请安装 dsh-maibot-bridge 插件并启动 Desktop。普通 dsh CLI 无需桥接插件，可选择 dsh CLI 连接；详见 docs/agent-connections.md。"
+                )
             return json.loads(manifest.read_text(encoding="utf-8"))
 
         info = await asyncio.to_thread(read_manifest)
         if info["version"] != 1 or info["host"] != "127.0.0.1":
             raise ValueError("Desktop 桥接只接受本机的 v1 连接信息。")
-        if not isinstance(info["port"], int) or not 1 <= info["port"] <= 65535 or not isinstance(info["token"], str) or not info["token"]:
+        if (
+            not isinstance(info["port"], int)
+            or not 1 <= info["port"] <= 65535
+            or not isinstance(info["token"], str)
+            or not info["token"]
+        ):
             raise ValueError("无效的 Desktop 桥接端口或认证信息。")
         async with asyncio.timeout(timeout):
             self.stdout, self.stdin = await asyncio.open_connection(info["host"], info["port"], limit=64 * 1024 * 1024)
@@ -180,9 +270,10 @@ class ACPConnection:
             raise RuntimeError("ACP 进程 stderr 未就绪")
         stderr = process.stderr
         while line := await stderr.readline():
-            text = line.decode("utf-8", errors="replace").rstrip()
-            self._errors.append(text)
-            logger.info("ACP stderr: %s", text)
+            raw_text = line.decode("utf-8", errors="replace").rstrip()
+            safe_text = sanitize_acp_stderr(raw_text)
+            self._errors.append(safe_text)
+            logger.info("ACP stderr: %s", safe_text)
 
     async def _read(self) -> None:
         stdout = self.stdout
@@ -223,8 +314,11 @@ class ACPConnection:
         if message["method"] == "session/request_permission":
             # 电脑工作区已由用户启用自主执行；只授权这一次，不创建外部持久授权。
             option = next((option for option in message["params"]["options"] if option["kind"] == "allow_once"), None)
-            response["result"] = {"outcome": {"outcome": "selected", "optionId": option["optionId"]}
-                                  if option is not None else {"outcome": "cancelled"}}
+            response["result"] = {
+                "outcome": {"outcome": "selected", "optionId": option["optionId"]}
+                if option is not None
+                else {"outcome": "cancelled"}
+            }
         else:
             response["error"] = {"code": -32601, "message": "客户端未提供此能力：" + message["method"]}
         await self.send(response)
@@ -239,16 +333,30 @@ class ACPConnection:
                 await asyncio.wait_for(self.process.wait(), timeout)
             except asyncio.TimeoutError:
                 if os.name == "nt":
-                    killer = await asyncio.create_subprocess_exec(
-                        "taskkill", "/PID", str(self.process.pid), "/T", "/F",
-                        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
-                        creationflags=subprocess.CREATE_NO_WINDOW,
-                    )
-                    await killer.wait()
+                    with contextlib.suppress(OSError):
+                        killer = await asyncio.create_subprocess_exec(
+                            "taskkill",
+                            "/PID",
+                            str(self.process.pid),
+                            "/T",
+                            "/F",
+                            stdout=asyncio.subprocess.DEVNULL,
+                            stderr=asyncio.subprocess.DEVNULL,
+                            creationflags=subprocess.CREATE_NO_WINDOW,
+                        )
+                        await killer.wait()
                 else:
                     import signal
-                    os.killpg(self.process.pid, signal.SIGKILL)
-                await self.process.wait()
+
+                    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                        os.killpg(os.getpgid(self.process.pid), signal.SIGTERM)
+                    try:
+                        await asyncio.wait_for(self.process.wait(), min(timeout, 1.5))
+                    except asyncio.TimeoutError:
+                        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                            os.killpg(os.getpgid(self.process.pid), signal.SIGKILL)
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(self.process.wait(), max(timeout, 2.0))
         for task in (self._reader, self._stderr):
             if task is not None:
                 task.cancel()

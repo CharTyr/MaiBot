@@ -12,7 +12,10 @@ import os
 
 from src.common.async_work import run_sync_work
 from src.llm_models.payload_content.context_item import ContextItem
-from src.llm_models.payload_content.context_snapshot import deserialize_context_item_snapshot, serialize_context_item_snapshot
+from src.llm_models.payload_content.context_snapshot import (
+    deserialize_context_item_snapshot,
+    serialize_context_item_snapshot,
+)
 
 
 class AgentHistory:
@@ -147,9 +150,11 @@ class AgentHistory:
         left_parts = left.get("parts")
         right_parts = right.get("parts")
         if (
-            isinstance(left_parts, list) and isinstance(right_parts, list)
+            isinstance(left_parts, list)
+            and isinstance(right_parts, list)
             and len(left_parts) == len(right_parts) == 1
-            and left_parts[0].get("type") == "text" and right_parts[0].get("type") == "text"
+            and left_parts[0].get("type") == "text"
+            and right_parts[0].get("type") == "text"
         ):
             left_parts[0]["text"] += right_parts[0]["text"]
             return
@@ -172,7 +177,25 @@ class AgentHistory:
                 self._record_ids.discard(old["id"])
 
     def events(self, after: int = 0) -> List[Dict[str, Any]]:
-        return [{"index": index, "id": record["id"], "time": record["time"], "kind": record["kind"],
-                 "items": [{**{key: value for key, value in item.items() if key != "meta"},
-                            "logical_turn_id": item["meta"]["logical_turn_id"]} for item in record["items"]]}
-                for index, record in enumerate(self.records[after:], start=after)]
+        output: List[Dict[str, Any]] = []
+        for index, record in enumerate(self.records[after:], start=after):
+            event: Dict[str, Any] = {
+                "index": index,
+                "id": record["id"],
+                "time": record["time"],
+                "kind": record["kind"],
+                "items": [
+                    {
+                        **{key: value for key, value in item.items() if key != "meta"},
+                        "logical_turn_id": item["meta"]["logical_turn_id"],
+                    }
+                    for item in record["items"]
+                ],
+            }
+            if "scope_key" in record:
+                event["scope_key"] = record["scope_key"]
+            chat_id = record.get("chat_id") or record.get("reply_to")
+            if isinstance(chat_id, str) and chat_id:
+                event["chat_id"] = chat_id
+            output.append(event)
+        return output

@@ -747,6 +747,21 @@
       "back": "대화 목록으로",
       "close": "닫기",
       "settings": "설정"
+    },
+    "agent": {
+      "pause": "일시정지",
+      "cancelTask": "작업 취소",
+      "resetSession": "세션 초기화",
+      "allSessions": "모든 세션",
+      "directSession": "WebUI 직접 대화",
+      "sharedSession": "공유 세션",
+      "unknownChat": "채팅 세션",
+      "sessionsLabel": "Agent 세션 필터",
+      "scopePerChat": "채팅별 세션 분리",
+      "scopeShared": "공유 세션",
+      "concurrencyBadge": "동시 실행 {{active}}/{{max}}",
+      "planTitle": "실행 계획",
+      "tokensBadge": "{{count}} 토큰"
     }
   },
   "layout": {

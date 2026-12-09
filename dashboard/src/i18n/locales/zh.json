@@ -631,7 +631,20 @@
       "send": "发送",
       "thinking": "思考中",
       "tool": "操作中",
-      "idle": "空闲"
+      "idle": "空闲",
+      "pause": "暂停运行",
+      "cancelTask": "取消任务",
+      "resetSession": "重置会话",
+      "allSessions": "全部会话",
+      "directSession": "WebUI 直接对话",
+      "sharedSession": "共享会话",
+      "unknownChat": "聊天会话",
+      "sessionsLabel": "Agent 会话筛选",
+      "scopePerChat": "按聊天隔离",
+      "scopeShared": "共享会话",
+      "concurrencyBadge": "并发 {{active}}/{{max}}",
+      "planTitle": "执行计划",
+      "tokensBadge": "{{count}} tokens"
     },
     "setupTrial": {
       "title": "试试和麦麦聊天",

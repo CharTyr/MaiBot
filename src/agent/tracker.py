@@ -1,0 +1,542 @@
+"""外接 ACP Agent 的任务台账、按会话运行状态与原生 Plan 进度追踪。"""
+
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Any, Callable, Deque, Dict, List, Literal, Optional, Sequence
+
+import re
+import time
+
+TaskStatus = Literal["queued", "running", "completed", "failed", "cancelled", "timed_out"]
+ScopeActivityState = Literal["idle", "thinking", "tool"]
+
+SHARED_SCOPE_KEY = "__shared__"
+DIRECT_SCOPE_KEY = "__direct__"
+MAX_RECENT_TASKS = 100
+_RELAY_HEADER_RE = re.compile(r"^\[传话 [^\n\]]+\]\s*\n?")
+_SUMMARY_MAX_CHARS = 120
+
+
+def summarize_request_text(text: str) -> str:
+    """提取任务请求的简洁单行摘要，剥离传话固定头。"""
+    cleaned = _RELAY_HEADER_RE.sub("", text.strip())
+    single_line = " ".join(cleaned.split())
+    if len(single_line) <= _SUMMARY_MAX_CHARS:
+        return single_line
+    return single_line[: _SUMMARY_MAX_CHARS - 1].rstrip() + "…"
+
+
+def extract_record_summary(record: Dict[str, Any]) -> str:
+    """从队列记录提取摘要文本，用于重启恢复任务台账。"""
+    parts: List[str] = []
+    for item in record.get("items", []):
+        if not isinstance(item, dict):
+            continue
+        for part in item.get("parts", []):
+            if isinstance(part, dict) and part.get("type") == "text":
+                text = part.get("text")
+                if isinstance(text, str) and text.strip():
+                    parts.append(text)
+    return summarize_request_text("\n".join(parts))
+
+
+def normalize_plan_entries(raw_entries: Sequence[Any]) -> List[Dict[str, Any]]:
+    """规范化 ACP v1 sessionUpdate='plan' 的条目列表。"""
+    normalized: List[Dict[str, Any]] = []
+    for entry in raw_entries:
+        if not isinstance(entry, dict):
+            continue
+        content = entry.get("content")
+        if not isinstance(content, str) or not content.strip():
+            continue
+        raw_status = entry.get("status")
+        status = raw_status if raw_status in {"pending", "in_progress", "completed"} else "pending"
+        item: Dict[str, Any] = {"content": content.strip(), "status": status}
+        priority = entry.get("priority")
+        if isinstance(priority, str) and priority.strip():
+            item["priority"] = priority.strip()
+        normalized.append(item)
+    return normalized
+
+
+_PLAN_CHECKBOX_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s*\[([ xX~/-])\]\s*(.+?)\s*$")
+_PLAN_BULLET_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(.+?)\s*$")
+
+
+def parse_plan_markdown(markdown: str) -> List[Dict[str, Any]]:
+    """将 ACP v1 plan_update(type='markdown') 文本解析为标准化计划条目。"""
+    entries: List[Dict[str, Any]] = []
+    for raw_line in markdown.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        checkbox = _PLAN_CHECKBOX_RE.match(raw_line)
+        if checkbox:
+            mark, content = checkbox.group(1).lower(), checkbox.group(2).strip()
+            status = "completed" if mark == "x" else ("in_progress" if mark in {"-", "~", "/"} else "pending")
+            if content:
+                entries.append({"content": content, "status": status, "priority": "medium"})
+            continue
+        bullet = _PLAN_BULLET_RE.match(raw_line)
+        if bullet:
+            content = bullet.group(1).strip()
+            if content:
+                entries.append({"content": content, "status": "pending", "priority": "medium"})
+    if not entries and markdown.strip():
+        first_line = next((ln.strip() for ln in markdown.splitlines() if ln.strip()), "")
+        if first_line:
+            entries.append({"content": first_line[:240], "status": "in_progress", "priority": "medium"})
+    return entries
+
+
+def normalize_usage_payload(raw_usage: Any) -> Optional[Dict[str, int]]:
+    """归一化 ACP usage_update 载荷（兼容 camelCase 与 snake_case 字段）。"""
+    if not isinstance(raw_usage, dict):
+        return None
+    nested = raw_usage.get("usage")
+    source: Dict[str, Any] = nested if isinstance(nested, dict) else raw_usage
+    mapping = {
+        "total_tokens": ("totalTokens", "total_tokens"),
+        "input_tokens": ("inputTokens", "input_tokens"),
+        "output_tokens": ("outputTokens", "output_tokens"),
+        "cached_read_tokens": ("cachedReadTokens", "cached_read_tokens"),
+        "thought_tokens": ("thoughtTokens", "thought_tokens"),
+    }
+    out: Dict[str, int] = {}
+    for target_key, candidates in mapping.items():
+        for cand in candidates:
+            val = source.get(cand)
+            if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+                out[target_key] = val
+                break
+    if "total_tokens" not in out and ("input_tokens" in out or "output_tokens" in out):
+        out["total_tokens"] = out.get("input_tokens", 0) + out.get("output_tokens", 0)
+    return out or None
+
+
+@dataclass
+class AgentTaskRecord:
+    task_id: str
+    scope_key: str
+    chat_id: str
+    summary: str
+    status: TaskStatus = "queued"
+    created_at: float = field(default_factory=time.time)
+    started_at: Optional[float] = None
+    finished_at: Optional[float] = None
+    external_session_id: Optional[str] = None
+    active_tool: Optional[str] = None
+    last_tool: Optional[str] = None
+    tool_calls_count: int = 0
+    error: str = ""
+
+    def to_dict(
+        self,
+        *,
+        chat_name_resolver: Callable[[str], str],
+        now: float,
+        queue_position: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        elapsed_sec: Optional[float] = None
+        if self.started_at is not None:
+            end_ts = self.finished_at if self.finished_at is not None else now
+            elapsed_sec = round(max(0.0, end_ts - self.started_at), 1)
+        payload: Dict[str, Any] = {
+            "task_id": self.task_id,
+            "scope_key": self.scope_key,
+            "chat_id": self.chat_id,
+            "chat_name": chat_name_resolver(self.chat_id) if self.chat_id else "",
+            "summary": self.summary,
+            "status": self.status,
+            "created_at": self.created_at,
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+            "elapsed_sec": elapsed_sec,
+            "external_session_id": self.external_session_id,
+            "active_tool": self.active_tool,
+            "last_tool": self.last_tool,
+            "tool_calls_count": self.tool_calls_count,
+            "error": self.error,
+        }
+        if queue_position is not None:
+            payload["queue_position"] = queue_position
+        return payload
+
+
+@dataclass
+class ScopeRuntimeState:
+    scope_key: str
+    chat_id: str = ""
+    external_session_id: Optional[str] = None
+    state: ScopeActivityState = "idle"
+    active_task_ids: List[str] = field(default_factory=list)
+    started_at: Optional[float] = None
+    last_activity_at: float = field(default_factory=time.time)
+    active_tool: Optional[str] = None
+    last_tool: Optional[str] = None
+    plan: List[Dict[str, Any]] = field(default_factory=list)
+    last_thought: str = ""
+    usage: Optional[Dict[str, int]] = None
+    stop_reason: Optional[str] = None
+    last_error: str = ""
+
+    def to_dict(
+        self,
+        *,
+        chat_name_resolver: Callable[[str], str],
+        now: float,
+        queued_count: int,
+    ) -> Dict[str, Any]:
+        elapsed_sec: Optional[float] = None
+        if self.started_at is not None and self.state != "idle":
+            elapsed_sec = round(max(0.0, now - self.started_at), 1)
+        return {
+            "scope_key": self.scope_key,
+            "chat_id": self.chat_id,
+            "chat_name": chat_name_resolver(self.chat_id) if self.chat_id else "",
+            "external_session_id": self.external_session_id,
+            "state": self.state,
+            "active_task_ids": list(self.active_task_ids),
+            "queued_count": queued_count,
+            "started_at": self.started_at,
+            "elapsed_sec": elapsed_sec,
+            "last_activity_at": self.last_activity_at,
+            "active_tool": self.active_tool,
+            "last_tool": self.last_tool,
+            "plan": [dict(entry) for entry in self.plan],
+            "last_thought": self.last_thought,
+            "usage": dict(self.usage) if self.usage is not None else None,
+            "stop_reason": self.stop_reason,
+            "last_error": self.last_error,
+        }
+
+
+class AgentTaskTracker:
+    """集中维护按聊天流隔离的 ACP 任务状态、工具活动与原生 Plan 进度。"""
+
+    def __init__(self, max_recent: int = MAX_RECENT_TASKS) -> None:
+        self._max_recent = max_recent
+        self._tasks: Dict[str, AgentTaskRecord] = {}
+        self._recent_ids: Deque[str] = deque()
+        self._scopes: Dict[str, ScopeRuntimeState] = {}
+
+    def _ensure_scope(self, scope_key: str, chat_id: str = "") -> ScopeRuntimeState:
+        scope = self._scopes.get(scope_key)
+        if scope is None:
+            resolved_chat = chat_id or ("" if scope_key in {SHARED_SCOPE_KEY, DIRECT_SCOPE_KEY} else scope_key)
+            scope = ScopeRuntimeState(scope_key=scope_key, chat_id=resolved_chat)
+            self._scopes[scope_key] = scope
+        elif chat_id and not scope.chat_id:
+            scope.chat_id = chat_id
+        return scope
+
+    def register_queued(self, task_id: str, scope_key: str, chat_id: str, text: str) -> AgentTaskRecord:
+        record = AgentTaskRecord(
+            task_id=task_id,
+            scope_key=scope_key,
+            chat_id=chat_id,
+            summary=summarize_request_text(text),
+            status="queued",
+        )
+        self._tasks[task_id] = record
+        self._ensure_scope(scope_key, chat_id)
+        return record
+
+    def restore_state(
+        self,
+        inbox: Sequence[Dict[str, Any]],
+        backend_state: Dict[str, Any],
+        scope_resolver: Callable[[str], str],
+    ) -> None:
+        """从持久化的 state.json 恢复已知会话与排队任务摘要。"""
+        sessions = backend_state.get("sessions")
+        if isinstance(sessions, dict):
+            for scope_key, entry in sessions.items():
+                if not isinstance(scope_key, str) or not isinstance(entry, dict):
+                    continue
+                scope = self._ensure_scope(scope_key)
+                sid = entry.get("session_id")
+                if isinstance(sid, str) and sid:
+                    scope.external_session_id = sid
+                updated_at = entry.get("updated_at")
+                if isinstance(updated_at, (int, float)):
+                    scope.last_activity_at = float(updated_at)
+        elif isinstance(backend_state.get("session_id"), str) and backend_state["session_id"]:
+            scope = self._ensure_scope(SHARED_SCOPE_KEY)
+            scope.external_session_id = backend_state["session_id"]
+
+        for record in inbox:
+            task_id = record.get("id")
+            if not isinstance(task_id, str) or not task_id or task_id in self._tasks:
+                continue
+            chat_id = str(record.get("reply_to", ""))
+            scope_key = scope_resolver(chat_id)
+            self._tasks[task_id] = AgentTaskRecord(
+                task_id=task_id,
+                scope_key=scope_key,
+                chat_id=chat_id,
+                summary=extract_record_summary(record),
+                status="queued",
+            )
+            self._ensure_scope(scope_key, chat_id)
+
+    def bind_session(self, scope_key: str, external_session_id: Optional[str], chat_id: str = "") -> None:
+        scope = self._ensure_scope(scope_key, chat_id)
+        scope.external_session_id = external_session_id
+        scope.last_activity_at = time.time()
+
+    def mark_running(
+        self,
+        scope_key: str,
+        chat_id: str,
+        task_ids: Sequence[str],
+        external_session_id: Optional[str],
+    ) -> None:
+        now = time.time()
+        scope = self._ensure_scope(scope_key, chat_id)
+        scope.external_session_id = external_session_id
+        scope.state = "thinking"
+        scope.active_task_ids = list(task_ids)
+        scope.started_at = now
+        scope.last_activity_at = now
+        scope.active_tool = None
+        scope.last_error = ""
+        scope.last_thought = ""
+        scope.usage = None
+        scope.plan = []
+        for task_id in task_ids:
+            record = self._tasks.get(task_id)
+            if record is None:
+                record = AgentTaskRecord(task_id=task_id, scope_key=scope_key, chat_id=chat_id, summary="")
+                self._tasks[task_id] = record
+            record.scope_key = scope_key
+            if chat_id and not record.chat_id:
+                record.chat_id = chat_id
+            record.status = "running"
+            record.started_at = now
+            record.external_session_id = external_session_id
+            record.active_tool = None
+            record.error = ""
+
+    def note_activity(self, scope_key: str) -> None:
+        scope = self._scopes.get(scope_key)
+        if scope is not None:
+            scope.last_activity_at = time.time()
+
+    def note_thought(self, scope_key: str, text: str) -> None:
+        """记录外接 Agent 实时思考摘要预览（仅保留最新一行，上限 240 字符）。"""
+        if not text:
+            return
+        scope = self._ensure_scope(scope_key)
+        scope.last_activity_at = time.time()
+        combined = (scope.last_thought + text).strip()
+        lines = [line.strip() for line in combined.splitlines() if line.strip()]
+        latest = lines[-1] if lines else combined
+        if len(latest) > 240:
+            latest = "…" + latest[-239:]
+        scope.last_thought = latest
+
+    def note_usage(self, scope_key: str, raw_usage: Any) -> Optional[Dict[str, int]]:
+        """记录外接 Agent 上报的 token 用量统计。"""
+        normalized = normalize_usage_payload(raw_usage)
+        if normalized is None:
+            return None
+        scope = self._ensure_scope(scope_key)
+        scope.usage = normalized
+        return dict(normalized)
+
+    def note_tool_update(self, scope_key: str, *, title: str, status: str) -> None:
+        now = time.time()
+        scope = self._ensure_scope(scope_key)
+        scope.last_activity_at = now
+        is_active = status in {"pending", "in_progress"}
+        scope.state = "tool" if is_active else ("thinking" if scope.active_task_ids else "idle")
+        scope.active_tool = title if is_active else None
+        scope.last_tool = title
+        for task_id in scope.active_task_ids:
+            record = self._tasks.get(task_id)
+            if record is None:
+                continue
+            record.active_tool = title if is_active else None
+            record.last_tool = title
+            if status == "pending":
+                record.tool_calls_count += 1
+
+    def update_plan(self, scope_key: str, raw_entries: Sequence[Any]) -> Optional[List[Dict[str, Any]]]:
+        """更新指定会话的 ACP 原生计划步骤；内容未变化时返回 None 以避免刷屏。"""
+        normalized = normalize_plan_entries(raw_entries)
+        scope = self._ensure_scope(scope_key)
+        scope.last_activity_at = time.time()
+        if scope.plan == normalized:
+            return None
+        scope.plan = normalized
+        return [dict(entry) for entry in normalized]
+
+    def update_plan_markdown(self, scope_key: str, markdown: str) -> Optional[List[Dict[str, Any]]]:
+        return self.update_plan(scope_key, parse_plan_markdown(markdown))
+
+    def clear_plan(self, scope_key: str) -> bool:
+        scope = self._scopes.get(scope_key)
+        if scope is None or not scope.plan:
+            return False
+        scope.plan = []
+        scope.last_activity_at = time.time()
+        return True
+
+    def mark_finished(
+        self,
+        scope_key: str,
+        task_ids: Sequence[str],
+        *,
+        status: TaskStatus,
+        stop_reason: Optional[str] = None,
+        error: str = "",
+    ) -> None:
+        now = time.time()
+        scope = self._ensure_scope(scope_key)
+        scope.state = "idle"
+        scope.active_task_ids = []
+        scope.started_at = None
+        scope.last_activity_at = now
+        scope.active_tool = None
+        scope.last_thought = ""
+        if stop_reason is not None:
+            scope.stop_reason = stop_reason
+        scope.last_error = error
+        for task_id in task_ids:
+            record = self._tasks.get(task_id)
+            if record is None:
+                continue
+            record.status = status
+            record.finished_at = now
+            record.active_tool = None
+            record.error = error
+            self._record_recent(task_id)
+
+    def mark_queued_cancelled(self, task_id: str) -> bool:
+        record = self._tasks.get(task_id)
+        if record is None or record.status != "queued":
+            return False
+        record.status = "cancelled"
+        record.finished_at = time.time()
+        record.error = "已取消排队任务"
+        self._record_recent(task_id)
+        return True
+
+    def clear_scope(self, scope_key: str) -> None:
+        """重置单个聊天流会话时清空外部会话绑定与计划状态。"""
+        self._scopes.pop(scope_key, None)
+
+    def find_task(self, task_id: str) -> Optional[AgentTaskRecord]:
+        return self._tasks.get(task_id)
+
+    def scope_for_task(self, task_id: str) -> Optional[str]:
+        record = self._tasks.get(task_id)
+        return record.scope_key if record is not None else None
+
+    def aggregate_state(self) -> ScopeActivityState:
+        if any(scope.state == "tool" for scope in self._scopes.values()):
+            return "tool"
+        if any(scope.state == "thinking" for scope in self._scopes.values()):
+            return "thinking"
+        return "idle"
+
+    def _record_recent(self, task_id: str) -> None:
+        if task_id in self._recent_ids:
+            self._recent_ids.remove(task_id)
+        self._recent_ids.append(task_id)
+        while len(self._recent_ids) > self._max_recent:
+            evicted = self._recent_ids.popleft()
+            record = self._tasks.get(evicted)
+            if record is not None and record.status not in {"queued", "running"}:
+                self._tasks.pop(evicted, None)
+
+    def snapshot(
+        self,
+        *,
+        inbox: Sequence[Dict[str, Any]],
+        scope_resolver: Callable[[str], str],
+        chat_name_resolver: Callable[[str], str],
+        chat_id: Optional[str] = None,
+        recent_limit: int = 10,
+    ) -> Dict[str, Any]:
+        """生成状态快照；传入 chat_id 时仅暴露该聊天自己的任务与会话，避免跨聊信息泄露。"""
+        now = time.time()
+        queued_positions: Dict[str, int] = {}
+        queued_per_scope: Dict[str, int] = {}
+        queued_tasks: List[Dict[str, Any]] = []
+
+        for position, record in enumerate(inbox, start=1):
+            task_id = str(record.get("id", ""))
+            origin = str(record.get("reply_to", ""))
+            scope_key = scope_resolver(origin)
+            queued_positions[task_id] = position
+            queued_per_scope[scope_key] = queued_per_scope.get(scope_key, 0) + 1
+            if chat_id is not None and origin != chat_id:
+                continue
+            tracked = self._tasks.get(task_id)
+            if tracked is None:
+                tracked = AgentTaskRecord(
+                    task_id=task_id,
+                    scope_key=scope_key,
+                    chat_id=origin,
+                    summary=extract_record_summary(record),
+                    status="queued",
+                )
+            queued_tasks.append(
+                tracked.to_dict(
+                    chat_name_resolver=chat_name_resolver,
+                    now=now,
+                    queue_position=position,
+                )
+            )
+
+        active_tasks: List[Dict[str, Any]] = []
+        for task in self._tasks.values():
+            if task.status != "running":
+                continue
+            if chat_id is not None and task.chat_id != chat_id:
+                continue
+            active_tasks.append(task.to_dict(chat_name_resolver=chat_name_resolver, now=now))
+        active_tasks.sort(key=lambda item: item["started_at"] or 0.0)
+
+        recent_tasks: List[Dict[str, Any]] = []
+        for task_id in reversed(self._recent_ids):
+            task = self._tasks.get(task_id)
+            if task is None or task.status in {"queued", "running"}:
+                continue
+            if chat_id is not None and task.chat_id != chat_id:
+                continue
+            recent_tasks.append(task.to_dict(chat_name_resolver=chat_name_resolver, now=now))
+            if len(recent_tasks) >= recent_limit:
+                break
+
+        sessions: List[Dict[str, Any]] = []
+        for scope_key, scope in self._scopes.items():
+            if chat_id is not None:
+                target_scope = scope_resolver(chat_id)
+                if scope_key != target_scope and scope.chat_id != chat_id:
+                    continue
+            sessions.append(
+                scope.to_dict(
+                    chat_name_resolver=chat_name_resolver,
+                    now=now,
+                    queued_count=queued_per_scope.get(scope_key, 0),
+                )
+            )
+        sessions.sort(
+            key=lambda item: (
+                item["state"] != "idle",
+                item["queued_count"] > 0,
+                item["last_activity_at"],
+            ),
+            reverse=True,
+        )
+
+        return {
+            "active_tasks": active_tasks,
+            "queued_tasks": queued_tasks,
+            "recent_tasks": recent_tasks,
+            "sessions": sessions,
+            "total_queued_count": len(inbox),
+        }
