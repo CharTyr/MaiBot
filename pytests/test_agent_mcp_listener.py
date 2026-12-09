@@ -78,7 +78,7 @@ async def test_listener_starts_before_acp_and_survives_acp_start_failure(setup, 
             })
             assert init.json()["result"]["serverInfo"]["name"] == "maibot-agent"
             tools = (await rpc(client, "tools/list")).json()["result"]["tools"]
-            assert {t["name"] for t in tools} == {"agent_status", "agent_talk", "agent_chats", "agent_recent"}
+            assert {t["name"] for t in tools} == {"agent_status", "agent_talk", "agent_chats", "agent_recent", "agent_cancel", "agent_reset_session"}
             with pytest.raises(OSError):
                 await service.require_agent().connect()
             assert service.require_agent().connection is None

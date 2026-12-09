@@ -33,6 +33,7 @@ from src.llm_models.payload_content.context_item import (
 from src.maisaka.context import messages as context
 from src.maisaka.context.messages import LLMContextMessage
 from src.maisaka.visual.deferred_images import (
+    VisualDataError,
     append_context_image,
     defer_context_image_encoding,
     transform_context_image,
@@ -354,7 +355,7 @@ def test_missing_stored_emoji_and_image_degrade_to_text_without_crashing():
 
     with patch(
         "src.maisaka.visual.deferred_images._read_stored_visual_bytes",
-        side_effect=ValueError("无法通过 hash 加载视觉二进制数据: kind=emoji hash=0377f5bf"),
+        side_effect=VisualDataError("无法通过 hash 加载视觉二进制数据: kind=emoji hash=0377f5bf"),
     ):
         items = build()
 
@@ -378,7 +379,7 @@ def test_missing_disk_file_degrades_through_transform_context_image():
         append_context_image(
             builder,
             lambda: (_ for _ in ()).throw(FileNotFoundError("emoji file removed from disk")),
-            fallback_text="[表情包]",
+            replacement_text="[表情包]",
         )
         original = _image_part(_parts(builder.build())[0])
         transformed = transform_context_image(original, partial(_resize_reply_image, max_side=128))
@@ -484,5 +485,5 @@ def test_read_stored_visual_bytes_raises_on_no_file_flag_and_missing_disk_file(t
     ):
         with pytest.raises(ValueError, match="无法通过 hash 加载视觉二进制数据"):
             _read_stored_visual_bytes("no-file-flag-hash", kind="emoji")
-        with pytest.raises(ValueError, match="视觉二进制文件不存在"):
+        with pytest.raises(ValueError, match="视觉二进制文件缺失"):
             _read_stored_visual_bytes("missing-disk-hash", kind="emoji")

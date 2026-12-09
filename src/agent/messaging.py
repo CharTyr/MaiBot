@@ -330,7 +330,16 @@ async def tell(
             task_id = await agent.enqueue(task_text, media, reply_to=caller, files=file_attachments)
         else:
             task_id = await agent.enqueue(task_text, media, reply_to=caller)
-        receipt = {"task_id": task_id, "queued": True, "paused": service.paused}
+        scope_key = agent.scope_key_for(caller) if hasattr(agent, "scope_key_for") else ""
+        active_turns = getattr(service, "_active_turns", {})
+        receipt = {
+            "task_id": task_id,
+            "queued": True,
+            "paused": service.paused,
+            "scope_key": scope_key,
+            "queue_position": len(getattr(agent, "inbox", ())),
+            "active_in_scope": bool(scope_key and scope_key in active_turns),
+        }
         if service.paused:
             receipt["error"] = service.error
             receipt["notice"] = "Agent 已暂停，消息仅入队；请在 WebUI 恢复后执行。"

@@ -1,4 +1,4 @@
-"""外接 Agent 传话与状态工具。"""
+"""外接 Agent 传话、状态观测与任务生命周期控制工具。"""
 
 from typing import Any, Dict, List, Optional
 
@@ -7,12 +7,18 @@ import json
 import traceback
 
 from src.core.local_operator import build_scoped_user_id, normalize_operator_permissions
-from src.core.tooling import ToolAvailabilityContext, ToolExecutionContext, ToolExecutionResult, ToolInvocation, ToolSpec
+from src.core.tooling import (
+    ToolAvailabilityContext,
+    ToolExecutionContext,
+    ToolExecutionResult,
+    ToolInvocation,
+    ToolSpec,
+)
 
 from . import messaging
 from .service import AgentService, agent_service
 
-CHAT_TOOLS = {"agent_talk", "agent_status"}
+CHAT_TOOLS = {"agent_talk", "agent_status", "agent_cancel", "agent_reset_session"}
 
 
 def tool_specs() -> List[ToolSpec]:
@@ -25,8 +31,14 @@ def tool_specs() -> List[ToolSpec]:
             "上下文与交付要求写入 text。Agent 回信时 target 填写 agent_chats 返回的真实 session_id。"
             "回执仅表示已入队，不代表已经向 IM 发言。",
             {
-                "text": {"type": "string", "description": "传话正文：普通聊天写明任务目标、已知线索与期望输出格式；Agent 写回传结论或提问。"},
-                "target": {"type": "string", "description": "普通聊天留空；Agent 回信时填写消息头「回复目标」里的真实聊天 session_id（严禁填 __maibot_agent__）。"},
+                "text": {
+                    "type": "string",
+                    "description": "传话正文：普通聊天写明任务目标、已知线索与期望输出格式；Agent 写回传结论或提问。",
+                },
+                "target": {
+                    "type": "string",
+                    "description": "普通聊天留空；Agent 回信时填写消息头「回复目标」里的真实聊天 session_id（严禁填 __maibot_agent__）。",
+                },
                 "images": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -40,24 +52,68 @@ def tool_specs() -> List[ToolSpec]:
             },
             ["text"],
         ),
-        ("agent_status", "查看 Agent 后端及运行状态。", {}, []),
+        (
+            "agent_status",
+            "查看 Agent 后端运行状态、当前聊天的在途任务、排队位置、最近工具活动与 ACP 计划步骤。",
+            {},
+            [],
+        ),
+        (
+            "agent_cancel",
+            "取消排队中或正在执行的外接 Agent 任务，不影响其他聊天。普通聊天仅可取消本聊天发起的任务；留空 task_id 时取消本聊天当前运行中的回合。",
+            {
+                "task_id": {"type": "string", "description": "要取消的任务 ID；留空时取消当前会话运行中的回合。"},
+                "target": {"type": "string", "description": "仅 Agent 自身调用时可指定目标会话 scope_key。"},
+            },
+            [],
+        ),
+        (
+            "agent_reset_session",
+            "重置外部 ACP 会话上下文，使下一次任务重新建立全新外部会话。普通聊天在按会话隔离模式下仅可重置本聊天的会话。",
+            {
+                "target": {"type": "string", "description": "仅 Agent 自身调用时可指定目标会话 scope_key。"},
+            },
+            [],
+        ),
         ("agent_chats", "列出已授权且已加载的真实聊天流及其名称和最近活跃时间。", {}, []),
         (
             "agent_recent",
             "读取已授权真实聊天流的近期消息，单次最多返回 200 条，可按 since_hours 限定最近几小时。",
             {
                 "target": {"type": "string", "description": "目标聊天流的真实 session_id。"},
-                "limit": {"type": "integer", "minimum": 0, "maximum": 200, "default": 20, "description": "返回消息条数上限（默认 20，0 或超限按 200 截断）。"},
-                "since_hours": {"type": "number", "minimum": 0, "default": 0, "description": "仅读取最近 N 小时内的消息（如 24 表示过去一天），0 表示不限时间。"},
+                "limit": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 200,
+                    "default": 20,
+                    "description": "返回消息条数上限（默认 20，0 或超限按 200 截断）。",
+                },
+                "since_hours": {
+                    "type": "number",
+                    "minimum": 0,
+                    "default": 0,
+                    "description": "仅读取最近 N 小时内的消息（如 24 表示过去一天），0 表示不限时间。",
+                },
             },
             ["target"],
         ),
     ]
-    return [ToolSpec(name=name, description=description, provider_name="agent", provider_type="builtin",
-                     parameters_schema={"type": "object", "properties": properties, "required": required,
-                                        "additionalProperties": False},
-                     metadata={"visibility": "deferred"})
-            for name, description, properties, required in definitions]
+    return [
+        ToolSpec(
+            name=name,
+            description=description,
+            provider_name="agent",
+            provider_type="builtin",
+            parameters_schema={
+                "type": "object",
+                "properties": properties,
+                "required": required,
+                "additionalProperties": False,
+            },
+            metadata={"visibility": "deferred"},
+        )
+        for name, description, properties, required in definitions
+    ]
 
 
 class AgentToolProvider:
@@ -67,8 +123,8 @@ class AgentToolProvider:
     def __init__(self, service: AgentService = agent_service) -> None:
         self.service = service
 
-    def _allowed_chat(self, context: Optional[Any]) -> bool:
-        if context is not None and context.session_id == self.service.agent_id:
+    def _allowed_chat(self, context: Optional[ToolAvailabilityContext | ToolExecutionContext]) -> bool:
+        if context is not None and context.session_id and context.session_id == self.service.agent_id:
             return True
         users, groups = self.service.config.allow_users, self.service.config.allow_groups
         if not users and not groups:
@@ -96,7 +152,11 @@ class AgentToolProvider:
             tools.append(spec)
         return tools
 
-    async def invoke(self, invocation: ToolInvocation, context: Optional[ToolExecutionContext] = None) -> ToolExecutionResult:
+    async def invoke(
+        self,
+        invocation: ToolInvocation,
+        context: Optional[ToolExecutionContext] = None,
+    ) -> ToolExecutionResult:
         try:
             if context is None:
                 raise PermissionError("Agent 工具需要可信执行上下文。")
@@ -104,6 +164,7 @@ class AgentToolProvider:
                 raise PermissionError("当前聊天没有指挥外接 Agent 的权限。")
             self.service.require_agent()
             name, args = invocation.tool_name, invocation.arguments
+            trusted = context.session_id == self.service.agent_id
             if name not in CHAT_TOOLS:
                 self.service.require_owner(context.session_id)
             result: Dict[str, Any]
@@ -111,16 +172,34 @@ class AgentToolProvider:
                 files_arg = args.get("files")
                 if files_arg:
                     result = await messaging.tell(
-                        self.service, context.session_id, args["text"],
-                        args.get("target", ""), args.get("images", []), files_arg,
+                        self.service,
+                        context.session_id,
+                        args["text"],
+                        args.get("target", ""),
+                        args.get("images", []),
+                        files_arg,
                     )
                 else:
                     result = await messaging.tell(
-                        self.service, context.session_id, args["text"],
-                        args.get("target", ""), args.get("images", []),
+                        self.service,
+                        context.session_id,
+                        args["text"],
+                        args.get("target", ""),
+                        args.get("images", []),
                     )
             elif name == "agent_status":
-                result = self.service.status()
+                result = self.service.status(chat_id=None if trusted else context.session_id)
+            elif name == "agent_cancel":
+                result = await self.service.cancel_task(
+                    task_id=args.get("task_id", ""),
+                    scope_key=args.get("target", "") if trusted else "",
+                    caller_chat_id=None if trusted else context.session_id,
+                )
+            elif name == "agent_reset_session":
+                result = await self.service.reset_session(
+                    scope_key=args.get("target", "") if trusted else "",
+                    caller_chat_id=None if trusted else context.session_id,
+                )
             elif name == "agent_chats":
                 result = {"chats": messaging.chats(self.service)}
             elif name == "agent_recent":
@@ -132,11 +211,19 @@ class AgentToolProvider:
                 )
             else:
                 raise ValueError(f"未知 Agent 工具：{name}")
-            return ToolExecutionResult(tool_name=name, success=result.get("success", True),
-                                       content=await asyncio.to_thread(json.dumps, result, ensure_ascii=False),
-                                       structured_content=result, error_message=result.get("error", ""))
-        except (OSError, RuntimeError, ValueError, KeyError):
-            return ToolExecutionResult(tool_name=invocation.tool_name, success=False, error_message=traceback.format_exc())
+            return ToolExecutionResult(
+                tool_name=name,
+                success=result.get("success", True),
+                content=await asyncio.to_thread(json.dumps, result, ensure_ascii=False),
+                structured_content=result,
+                error_message=result.get("error", ""),
+            )
+        except (OSError, RuntimeError, ValueError, KeyError, PermissionError):
+            return ToolExecutionResult(
+                tool_name=invocation.tool_name,
+                success=False,
+                error_message=traceback.format_exc(),
+            )
 
     async def close(self) -> None:
         """关闭普通聊天不结束独立 Agent。"""
