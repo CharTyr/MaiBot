@@ -140,6 +140,7 @@ class AcpAgent:
         self._reply_chunks: Dict[str, List[str]] = {}
         self._reply_files: Dict[str, List[Dict[str, Any]]] = {}
         self._relayed_targets: Dict[str, Set[str]] = {}
+        self._relayed_file_names: Dict[str, Set[str]] = {}
 
     @property
     def host_delivers_reply(self) -> bool:
@@ -186,14 +187,41 @@ class AcpAgent:
             return ""
         return scope_key
 
-    def note_agent_relay(self, target: str) -> None:
+    @staticmethod
+    def _extract_ref_basenames(refs: Sequence[str]) -> Set[str]:
+        names: Set[str] = set()
+        for raw in refs:
+            if not isinstance(raw, str):
+                continue
+            cleaned = raw.strip().split("?", 1)[0].split("#", 1)[0].rstrip("/")
+            if not cleaned:
+                continue
+            base = cleaned.rsplit("/", 1)[-1].rsplit("\\", 1)[-1].strip().lower()
+            if base:
+                names.add(base)
+        return names
+
+    def note_agent_relay(
+        self,
+        target: str,
+        *,
+        file_refs: Sequence[str] = (),
+        image_refs: Sequence[str] = (),
+    ) -> None:
         if not target:
             return
         target_scope = self.scope_key_for(target)
+        active_scope: Optional[str] = None
         if target_scope in self._active_scopes:
-            self._relayed_targets.setdefault(target_scope, set()).add(target)
+            active_scope = target_scope
         elif SHARED_SCOPE_KEY in self._active_scopes:
-            self._relayed_targets.setdefault(SHARED_SCOPE_KEY, set()).add(target)
+            active_scope = SHARED_SCOPE_KEY
+        if active_scope is None:
+            return
+        self._relayed_targets.setdefault(active_scope, set()).add(target)
+        basenames = self._extract_ref_basenames((*file_refs, *image_refs))
+        if basenames:
+            self._relayed_file_names.setdefault(active_scope, set()).update(basenames)
 
     async def load(self) -> None:
         await asyncio.to_thread(self.history.load)
@@ -207,9 +235,7 @@ class AcpAgent:
                 raw_pending_turns = current.get("pending_turns")
                 if isinstance(raw_pending_turns, dict):
                     self.pending_turns = {
-                        str(key): dict(value)
-                        for key, value in raw_pending_turns.items()
-                        if isinstance(value, dict)
+                        str(key): dict(value) for key, value in raw_pending_turns.items() if isinstance(value, dict)
                     }
                 legacy_pending = current.get("pending")
                 if isinstance(legacy_pending, dict) and not self.pending_turns:
@@ -412,12 +438,30 @@ class AcpAgent:
                 if saved_sid and not can_resume:
                     saved_sid = None
                     entry.pop("session_id", None)
-                session = await connection.open_session(
-                    self._remote_cwd,
-                    self._mount,
-                    saved_sid,
-                    self.config.acp_timeout,
-                )
+                try:
+                    session = await connection.open_session(
+                        self._remote_cwd,
+                        self._mount,
+                        saved_sid,
+                        self.config.acp_timeout,
+                    )
+                except ACPRequestError as exc:
+                    if not saved_sid:
+                        raise
+                    logger.warning(
+                        "ACP session/resume 失败，回退为新建会话: scope=%s session=%s error=%s",
+                        resolved_scope,
+                        saved_sid,
+                        exc,
+                    )
+                    saved_sid = None
+                    entry.pop("session_id", None)
+                    session = await connection.open_session(
+                        self._remote_cwd,
+                        self._mount,
+                        None,
+                        self.config.acp_timeout,
+                    )
                 connected_session_id = saved_sid if saved_sid else session["sessionId"]
                 if not isinstance(connected_session_id, str) or not connected_session_id:
                     raise ValueError("ACP 会话未返回 sessionId")
@@ -459,7 +503,9 @@ class AcpAgent:
             self.tracker.note_activity(scope_key)
             content = update["content"]
             if content["type"] == "text" and content["text"]:
-                if kind == "agent_message_chunk" and scope_key in self._reply_chunks:
+                if kind == "agent_thought_chunk":
+                    self.tracker.note_thought(scope_key, content["text"])
+                elif kind == "agent_message_chunk" and scope_key in self._reply_chunks:
                     self._reply_chunks[scope_key].append(content["text"])
                 meta = ContextItemMeta.create(logical_turn_id=str(update.get("messageId", session_id)))
                 items: List[ContextItem] = [
@@ -572,9 +618,13 @@ class AcpAgent:
                     drained_ids.add(item_id)
         if drained_ids:
             self.inbox = [record for record in self.inbox if record["id"] not in drained_ids]
-        warning = ContextItemBuilder().add_text_content(
-            "上次 ACP 回合在进程中断前未确认结束，执行结果未知，未重发原任务。请检查外部会话及原桌面操作 ID。",
-        ).build()
+        warning = (
+            ContextItemBuilder()
+            .add_text_content(
+                "上次 ACP 回合在进程中断前未确认结束，执行结果未知，未重发原任务。请检查外部会话及原桌面操作 ID。",
+            )
+            .build()
+        )
         await self.history.append(
             await self.record("step", [warning], scope_key=scope_key, chat_id=self.chat_id_for_scope(scope_key))
         )
@@ -692,6 +742,7 @@ class AcpAgent:
             await self.save()
             self.tracker.mark_running(scope_key, origin, task_ids, session_id)
             self._relayed_targets[scope_key] = set()
+            self._relayed_file_names[scope_key] = set()
             if target:
                 self._reply_chunks[scope_key] = []
                 self._reply_files[scope_key] = []
@@ -781,10 +832,24 @@ class AcpAgent:
 
             ingested_files: List[Dict[str, Any]] = []
             reply_files = self._reply_files.get(scope_key) or []
+            relayed_names = self._relayed_file_names.get(scope_key, set())
             if target and reply_files:
                 from .files import ingest_acp_resource_file
 
                 for resource_block in reply_files:
+                    candidate_names = self._extract_ref_basenames(
+                        (
+                            str(resource_block.get("name") or ""),
+                            str(resource_block.get("uri") or ""),
+                        )
+                    )
+                    if relayed_names and (candidate_names & relayed_names):
+                        logger.debug(
+                            "跳过已通过 agent_talk 回传的 ACP 产物: target=%s name=%s",
+                            target,
+                            resource_block.get("name") or resource_block.get("uri"),
+                        )
+                        continue
                     try:
                         ingested_files.append(await ingest_acp_resource_file(self.service, target, resource_block))
                     except Exception:
@@ -796,10 +861,24 @@ class AcpAgent:
                         )
 
             relayed = self._relayed_targets.get(scope_key, set())
-            if target and (isolated or target not in relayed):
+            raw_reply_text = "".join(self._reply_chunks.get(scope_key) or ()).strip()
+            deferred_mcp = bool(
+                hybrid
+                and target
+                and target not in relayed
+                and not ingested_files
+                and raw_reply_text.upper().startswith("[DEFER_MCP]")
+            )
+            if deferred_mcp:
+                logger.info(
+                    "ACP hybrid 回合声明异步 MCP 交付，跳过宿主兜底投递: scope=%s target=%s",
+                    scope_key,
+                    target,
+                )
+            elif target and (isolated or target not in relayed):
                 from .messaging import deliver_host_reply
 
-                text = "".join(self._reply_chunks.get(scope_key) or ()).strip()
+                text = raw_reply_text
                 if not text and not ingested_files:
                     no_text_error = "外接 Agent 未返回可回传的正文"
                     self.tracker.mark_finished(scope_key, task_ids, status="failed", error=no_text_error)
@@ -845,6 +924,7 @@ class AcpAgent:
             self._reply_chunks.pop(scope_key, None)
             self._reply_files.pop(scope_key, None)
             self._relayed_targets.pop(scope_key, None)
+            self._relayed_file_names.pop(scope_key, None)
             self._active_scopes.discard(scope_key)
             try:
                 if isolated and self.connection is not None:

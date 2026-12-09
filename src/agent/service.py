@@ -74,7 +74,17 @@ class AgentService:
 
     def policy(self) -> str:
         profile = {"nickname": global_config.bot.nickname, "personality": global_config.personality.personality}
-        return load_prompt("agent_acp", maibot_profile=json.dumps(profile, ensure_ascii=False))
+        base = load_prompt("agent_acp", maibot_profile=json.dumps(profile, ensure_ascii=False))
+        if self.config.reply_delivery == "hybrid":
+            hybrid_note = (
+                "\n[当前投递模式：hybrid 兜底]\n"
+                "- 若本轮已调用 agent_talk(target=真实会话ID) 向原聊天回传结果，你本轮的直接输出正文仅留存 Agent 执行记录，不会重复投递到聊天。\n"
+                "- 若本轮未调用 agent_talk，本轮结束时你的直接输出正文会自动兜底投回原聊天；因此请勿在任务未完成时直接结束回合输出“稍后通过 MCP 发群里”之类的中间播报。\n"
+                "- 若你确需把后续工作交给异步子任务并稍后由 MCP agent_talk 交卷、不想把本轮中间状态投回原聊天，请在直接输出首行写 `[DEFER_MCP]`（仅留存执行记录，不触发宿主兜底）。\n"
+                "- agent_talk 的 images 参数同样支持 `sandbox://workspace/...` 云端图片路径，会后台拉取并作为聊天图片投递。"
+            )
+            return base + hybrid_note
+        return base
 
     def image_path(self, reference: str) -> Path:
         workspace = self.workspace.resolve()

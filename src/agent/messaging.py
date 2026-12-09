@@ -64,8 +64,7 @@ def resolve_allowed_chat(service: "AgentService", session_id: str) -> BotChatSes
 
 def chats(service: Optional["AgentService"] = None) -> List[Dict[str, Any]]:
     sessions = [
-        session for session in chat_manager.sessions.values()
-        if service is None or is_session_allowed(service, session)
+        session for session in chat_manager.sessions.values() if service is None or is_session_allowed(service, session)
     ]
     return [
         {
@@ -103,6 +102,7 @@ async def recent(
 
     def query() -> str:
         from src.services.message_service import build_readable_messages, get_messages_by_time_in_chat
+
         return build_readable_messages(
             get_messages_by_time_in_chat(target, start_time, end_time, limit=effective_limit)
         )
@@ -176,6 +176,22 @@ def _build_relay_text(
     return relay_text
 
 
+def _notify_agent_relay(
+    agent: Any,
+    target: str,
+    *,
+    file_refs: Sequence[str] = (),
+    image_refs: Sequence[str] = (),
+) -> None:
+    note = getattr(agent, "note_agent_relay", None)
+    if not callable(note):
+        return
+    try:
+        note(target, file_refs=file_refs, image_refs=image_refs)
+    except TypeError:
+        note(target)
+
+
 async def _deliver_async_inbound_relay(
     *,
     service: "AgentService",
@@ -187,16 +203,80 @@ async def _deliver_async_inbound_relay(
     media: List[ImageComponent],
     attachments: List[Dict[str, Any]],
     files: List[str],
+    image_refs: Sequence[str] = (),
 ) -> None:
     from src.chat.heart_flow.heartflow_manager import heartflow_manager
+    from src.files.service import get_file_service
 
-    from .files import resolve_inbound_files_partial
+    from .files import (
+        MAX_AGENT_FILE_BYTES,
+        classify_sandbox_ref_sync,
+        effective_file_limit_bytes,
+        fetch_sandbox_files_batch,
+        resolve_inbound_files_partial,
+    )
+    from .images import MAX_AGENT_IMAGE_BYTES, resolve_images_partial
 
-    try:
-        registered, failed = await resolve_inbound_files_partial(service, target, files)
-    except Exception as exc:  # noqa: BLE001
-        logger.exception("MCP 后台附件批量拉取异常: relay=%s target=%s", relay_id, target)
-        registered, failed = [], [{"ref": "(batch)", "error": str(exc)}]
+    prefetched: Dict[str, Dict[str, Any]] = {}
+    unique_sandbox_refs: List[str] = []
+    if image_refs or files:
+
+        def _collect_sandbox() -> List[str]:
+            seen: set[str] = set()
+            ordered: List[str] = []
+            for raw_ref in (*image_refs, *files):
+                norm = classify_sandbox_ref_sync(service, raw_ref)
+                if norm is not None and norm not in seen:
+                    seen.add(norm)
+                    ordered.append(norm)
+            return ordered
+
+        unique_sandbox_refs = await asyncio.to_thread(_collect_sandbox)
+
+    if unique_sandbox_refs:
+        batch_cap = MAX_AGENT_IMAGE_BYTES
+        if files:
+            try:
+                batch_cap = max(
+                    batch_cap,
+                    effective_file_limit_bytes(get_file_service(), cap=MAX_AGENT_FILE_BYTES),
+                )
+            except Exception:  # noqa: BLE001
+                batch_cap = max(batch_cap, MAX_AGENT_FILE_BYTES)
+        try:
+            batch_items = await fetch_sandbox_files_batch(service, unique_sandbox_refs, batch_cap)
+            for norm, item in zip(unique_sandbox_refs, batch_items, strict=True):
+                prefetched[norm] = item
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("MCP 后台单连接批量拉取沙箱资源失败: relay=%s error=%s", relay_id, exc)
+            for norm in unique_sandbox_refs:
+                prefetched[norm] = {"ok": False, "error": str(exc)}
+
+    failed: List[Dict[str, str]] = []
+    resolved_media = list(media)
+    resolved_attachments = list(attachments)
+    if image_refs:
+        try:
+            img_media, img_att, img_failed = await resolve_images_partial(
+                service, caller, image_refs, prefetched_sandbox=prefetched
+            )
+            resolved_media.extend(img_media)
+            resolved_attachments.extend(img_att)
+            failed.extend(img_failed)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("MCP 后台附图批量拉取异常: relay=%s target=%s", relay_id, target)
+            failed.append({"ref": "(images)", "error": str(exc)})
+
+    registered: List[Dict[str, Any]] = []
+    if files:
+        try:
+            registered, file_failed = await resolve_inbound_files_partial(
+                service, target, files, prefetched_sandbox=prefetched
+            )
+            failed.extend(file_failed)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("MCP 后台附件批量拉取异常: relay=%s target=%s", relay_id, target)
+            failed.append({"ref": "(files)", "error": str(exc)})
 
     relay_text = _build_relay_text(
         service=service,
@@ -205,7 +285,7 @@ async def _deliver_async_inbound_relay(
         caller=caller,
         text=text,
         from_agent=True,
-        attachments=attachments,
+        attachments=resolved_attachments,
         file_attachments=registered,
         failed_files=failed,
     )
@@ -215,12 +295,13 @@ async def _deliver_async_inbound_relay(
             source_kind=service.relay_kind,
             text=relay_text,
             reason=service.name + "传话",
-            images=media,
+            images=resolved_media,
         )
         logger.info(
-            "MCP 后台附件拉取完成并已投递至 Planner: relay=%s target=%s ok=%d failed=%d planner_task=%s",
+            "MCP 后台附件拉取完成并已投递至 Planner: relay=%s target=%s ok_images=%d ok=%d failed=%d planner_task=%s",
             relay_id,
             target,
+            len(resolved_media),
             len(registered),
             len(failed),
             receipt.get("task_id", ""),
@@ -230,7 +311,10 @@ async def _deliver_async_inbound_relay(
 
 
 async def tell(
-    service: "AgentService", caller: str, text: str, target: str = "",
+    service: "AgentService",
+    caller: str,
+    text: str,
+    target: str = "",
     images: Optional[List[str]] = None,
     files: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
@@ -240,7 +324,7 @@ async def tell(
         resolve_outbound_files,
         should_fetch_inbound_files_async,
     )
-    from .images import resolve_images
+    from .images import prevalidate_inbound_images, resolve_images, should_fetch_inbound_images_async
 
     agent = service.require_agent()
     if not text.strip() and not images and not files:
@@ -260,15 +344,20 @@ async def tell(
         if target and target != service.agent_id:
             raise PermissionError("普通聊天只能向指定 Agent 传话。")
         target = service.agent_id
-    media, attachments = await resolve_images(service, caller, images if images is not None else [])
-    relay_id = uuid4().hex
-    name = service.name if from_agent else chat_manager.get_session_name(caller)
 
-    if from_agent and files and await should_fetch_inbound_files_async(service, files):
-        await prevalidate_inbound_files(service, files)
-        note = getattr(agent, "note_agent_relay", None)
-        if callable(note):
-            note(target)
+    image_list = list(images) if images is not None else []
+    file_list = list(files) if files is not None else []
+    relay_id = uuid4().hex
+    name = service.name if from_agent else (chat_manager.get_session_name(caller) or caller)
+
+    async_files = bool(from_agent and file_list and await should_fetch_inbound_files_async(service, file_list))
+    async_images = bool(from_agent and image_list and await should_fetch_inbound_images_async(service, image_list))
+    if async_files or async_images:
+        if image_list:
+            await prevalidate_inbound_images(service, image_list)
+        if file_list:
+            await prevalidate_inbound_files(service, file_list)
+        _notify_agent_relay(agent, target, file_refs=file_list, image_refs=image_list)
         task = asyncio.create_task(
             _deliver_async_inbound_relay(
                 service=service,
@@ -277,27 +366,34 @@ async def tell(
                 relay_id=relay_id,
                 name=name,
                 text=text,
-                media=list(media),
-                attachments=list(attachments),
-                files=list(files),
+                media=[],
+                attachments=[],
+                files=file_list,
+                image_refs=image_list,
             ),
-            name=f"agent-relay-files-{relay_id[:8]}",
+            name=f"agent-relay-media-{relay_id[:8]}",
         )
         _BACKGROUND_RELAY_TASKS.add(task)
         task.add_done_callback(_BACKGROUND_RELAY_TASKS.discard)
-        return {
+        receipt_body: Dict[str, Any] = {
             "delivered": True,
             "relay_id": relay_id,
             "target": target,
             "name": chat_manager.get_session_name(target),
-            "images": attachments,
-            "queued_files": len(files),
-            "async_files": True,
+            "images": [],
+            "queued_files": len(file_list),
+            "async_files": async_files or bool(file_list),
             "notice": (
-                "已受理并立即返回回执，远程/沙箱附件已转入后台单连接批量拉取；"
-                "完成后会自动登记为聊天附件并投递给目标聊天 Planner（无需等待或重发）。"
+                "已受理并立即返回回执，远程/沙箱图片与附件已转入后台单连接批量拉取；"
+                "完成后会自动登记并投递给目标聊天 Planner（无需等待或重发）。"
             ),
         }
+        if image_list:
+            receipt_body["queued_images"] = len(image_list)
+            receipt_body["async_images"] = True
+        return receipt_body
+
+    media, attachments = await resolve_images(service, caller, image_list)
 
     file_attachments = (
         await resolve_inbound_files(service, target, files)
@@ -321,9 +417,7 @@ async def tell(
         receipt = runtime.enqueue_internal_task(
             source_kind=service.relay_kind, text=relay_text, reason=service.name + "传话", images=media
         )
-        note = getattr(agent, "note_agent_relay", None)
-        if callable(note):
-            note(target)
+        _notify_agent_relay(agent, target, file_refs=file_list, image_refs=image_list)
     else:
         task_text = text if agent.host_delivers_reply else relay_text
         if file_attachments:
@@ -353,8 +447,7 @@ async def tell(
     }
     if file_attachments:
         response["files"] = [
-            {k: item[k] for k in ("file_ref", "name", "mime_type", "size") if k in item}
-            for item in file_attachments
+            {k: item[k] for k in ("file_ref", "name", "mime_type", "size") if k in item} for item in file_attachments
         ]
     return response
 
@@ -397,7 +490,10 @@ async def deliver_host_reply(
     )
     logger.info(
         "ACP 结果已投递至 Planner: task=%s target=%s files=%d planner_task=%s",
-        task_id, target, len(files or ()), receipt["task_id"],
+        task_id,
+        target,
+        len(files or ()),
+        receipt["task_id"],
     )
 
 
@@ -407,12 +503,17 @@ async def report_failure(service: "AgentService", target: str, task_ids: List[st
 
     resolve_chat(target)
     message = await asyncio.to_thread(
-        load_prompt, "agent_acp_failure", agent_name=service.name,
-        task_ids=", ".join(task_ids), error=error,
+        load_prompt,
+        "agent_acp_failure",
+        agent_name=service.name,
+        task_ids=", ".join(task_ids),
+        error=error,
     )
-    runtime = (await _original_chat_runtime(service, target)
-               if service.config.reply_delivery in {"host", "hybrid"}
-               else await heartflow_manager.get_or_create_heartflow_chat(target))
+    runtime = (
+        await _original_chat_runtime(service, target)
+        if service.config.reply_delivery in {"host", "hybrid"}
+        else await heartflow_manager.get_or_create_heartflow_chat(target)
+    )
     runtime.enqueue_internal_task(
         source_kind=service.relay_kind,
         text=message,

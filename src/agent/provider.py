@@ -42,7 +42,7 @@ def tool_specs() -> List[ToolSpec]:
                 "images": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "普通聊天涉及图片时必填对应带图消息的 msg_id 或图片 hash；Agent 回传图片可填工作区路径、data:image/...;base64,... 或公开 https 图片链接。",
+                    "description": "普通聊天涉及图片时必填对应带图消息的 msg_id 或图片 hash；Agent 回传图片可填 sandbox://workspace/... 云端沙箱图片路径（后台单连接拉取后按聊天图片投递）、工作区路径、data:image/...;base64,... 或公开 https 图片链接。",
                 },
                 "files": {
                     "type": "array",

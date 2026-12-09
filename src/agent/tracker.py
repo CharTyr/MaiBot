@@ -120,6 +120,7 @@ class ScopeRuntimeState:
     active_tool: Optional[str] = None
     last_tool: Optional[str] = None
     plan: List[Dict[str, Any]] = field(default_factory=list)
+    last_thought: str = ""
     stop_reason: Optional[str] = None
     last_error: str = ""
 
@@ -147,6 +148,7 @@ class ScopeRuntimeState:
             "active_tool": self.active_tool,
             "last_tool": self.last_tool,
             "plan": [dict(entry) for entry in self.plan],
+            "last_thought": self.last_thought,
             "stop_reason": self.stop_reason,
             "last_error": self.last_error,
         }
@@ -242,6 +244,7 @@ class AgentTaskTracker:
         scope.last_activity_at = now
         scope.active_tool = None
         scope.last_error = ""
+        scope.last_thought = ""
         scope.plan = []
         for task_id in task_ids:
             record = self._tasks.get(task_id)
@@ -261,6 +264,19 @@ class AgentTaskTracker:
         scope = self._scopes.get(scope_key)
         if scope is not None:
             scope.last_activity_at = time.time()
+
+    def note_thought(self, scope_key: str, text: str) -> None:
+        """记录外接 Agent 的实时思考/中间播报预览，供 agent_status 与 WebUI 展示。"""
+        if not text:
+            return
+        scope = self._ensure_scope(scope_key)
+        scope.last_activity_at = time.time()
+        combined = (scope.last_thought + text).strip()
+        lines = [line.strip() for line in combined.splitlines() if line.strip()]
+        latest = lines[-1] if lines else combined
+        if len(latest) > 240:
+            latest = "…" + latest[-239:]
+        scope.last_thought = latest
 
     def note_tool_update(self, scope_key: str, *, title: str, status: str) -> None:
         now = time.time()
@@ -305,6 +321,7 @@ class AgentTaskTracker:
         scope.started_at = None
         scope.last_activity_at = now
         scope.active_tool = None
+        scope.last_thought = ""
         if stop_reason is not None:
             scope.stop_reason = stop_reason
         scope.last_error = error

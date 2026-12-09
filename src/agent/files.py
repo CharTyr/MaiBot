@@ -350,9 +350,7 @@ async def _fetch_sandbox_files_batch(
                 results.append({"ok": False, "error": "云端沙箱文件内容为空"})
                 continue
             if len(data) > max_bytes:
-                results.append(
-                    {"ok": False, "error": f"云端沙箱文件超过 {max_bytes // (1024 * 1024)} MiB 大小限制"}
-                )
+                results.append({"ok": False, "error": f"云端沙箱文件超过 {max_bytes // (1024 * 1024)} MiB 大小限制"})
                 continue
             filename = sanitize_filename(str(item.get("filename") or cleaned.rsplit("/", 1)[-1]))
             mime_type = (
@@ -376,7 +374,9 @@ async def _fetch_sandbox_files_batch(
 def _resolve_workspace_file(service: "AgentService", reference: str, max_bytes: int) -> tuple[bytes, str, str]:
     workspace = service.workspace.resolve()
     raw_ref = reference.strip()
-    candidate = _file_uri_to_path(raw_ref) if raw_ref.lower().startswith("file:") else (workspace / Path(raw_ref).expanduser())
+    candidate = (
+        _file_uri_to_path(raw_ref) if raw_ref.lower().startswith("file:") else (workspace / Path(raw_ref).expanduser())
+    )
     resolved = candidate.resolve()
     if not resolved.is_relative_to(workspace):
         raise ValueError("附件必须位于当前 Agent 工作目录内")
@@ -412,6 +412,36 @@ def _classify_inbound_ref_sync(service: "AgentService", reference: str) -> tuple
     if ref.startswith("workspace/") and _resolve_sandbox_fetcher_python(service) is not None:
         return "sandbox", "sandbox://" + ref
     return "workspace", ref
+
+
+def classify_sandbox_ref_sync(service: "AgentService", reference: str) -> Optional[str]:
+    """若引用指向云端沙箱文件（sandbox://、/media/raw/ 或非本地的 workspace/），返回规范化引用。"""
+    kind, norm = _classify_inbound_ref_sync(service, reference)
+    return norm if kind == "sandbox" else None
+
+
+def effective_file_limit_bytes(file_service: Any, *, cap: int = MAX_AGENT_FILE_BYTES) -> int:
+    return _effective_limit_bytes(file_service, cap=cap)
+
+
+def validate_sandbox_ref(reference: str) -> str:
+    return _validate_sandbox_ref(reference)
+
+
+def resolve_sandbox_fetcher_python(service: "AgentService") -> Optional[Path]:
+    return _resolve_sandbox_fetcher_python(service)
+
+
+async def fetch_sandbox_file(service: "AgentService", reference: str, max_bytes: int) -> Tuple[bytes, str, str]:
+    return await _fetch_sandbox_file(service, reference, max_bytes)
+
+
+async def fetch_sandbox_files_batch(
+    service: "AgentService",
+    references: Sequence[str],
+    max_bytes: int,
+) -> List[Dict[str, Any]]:
+    return await _fetch_sandbox_files_batch(service, references, max_bytes)
 
 
 async def should_fetch_inbound_files_async(
@@ -502,7 +532,9 @@ async def resolve_outbound_files(
         asset = await file_service.ensure(file_ref, caller)
         blob_path = await asyncio.to_thread(file_service.store.path, asset.file_ref)
 
-        def stage_one(src: Path = blob_path, name: str = asset.name, mime: str = asset.mime_type, ref: str = asset.file_ref) -> Dict[str, Any]:
+        def stage_one(
+            src: Path = blob_path, name: str = asset.name, mime: str = asset.mime_type, ref: str = asset.file_ref
+        ) -> Dict[str, Any]:
             if not src.is_file():
                 raise ValueError(f"附件缓存文件不存在：{ref}")
             size = src.stat().st_size
@@ -531,6 +563,8 @@ async def resolve_inbound_files_partial(
     service: "AgentService",
     target: str,
     references: Sequence[str],
+    *,
+    prefetched_sandbox: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, str]]]:
     """外接 Agent -> 普通聊天：批量拉取并逐个容错登记，单文件失败不连累其余文件。"""
     if isinstance(references, str) or not all(isinstance(ref, str) and ref.strip() for ref in references):
@@ -545,23 +579,32 @@ async def resolve_inbound_files_partial(
     max_bytes = _effective_limit_bytes(file_service, cap=MAX_AGENT_FILE_BYTES)
 
     classified: List[Tuple[int, str, str, str]] = await asyncio.to_thread(
-        lambda: [(idx, raw_ref, *_classify_inbound_ref_sync(service, raw_ref)) for idx, raw_ref in enumerate(references)]
+        lambda: [
+            (idx, raw_ref, *_classify_inbound_ref_sync(service, raw_ref)) for idx, raw_ref in enumerate(references)
+        ]
     )
 
     sandbox_entries = [(idx, raw_ref, norm) for idx, raw_ref, kind, norm in classified if kind == "sandbox"]
     sandbox_results: Dict[int, Dict[str, Any]] = {}
-    if sandbox_entries:
+    missing_sandbox: List[Tuple[int, str, str]] = []
+    for entry in sandbox_entries:
+        idx, _raw_ref, norm = entry
+        if prefetched_sandbox is not None and norm in prefetched_sandbox:
+            sandbox_results[idx] = prefetched_sandbox[norm]
+        else:
+            missing_sandbox.append(entry)
+    if missing_sandbox:
         try:
             batch_out = await _fetch_sandbox_files_batch(
                 service,
-                [norm for _, _, norm in sandbox_entries],
+                [norm for _, _, norm in missing_sandbox],
                 max_bytes,
             )
-            for (idx, _, _), item in zip(sandbox_entries, batch_out):
+            for (idx, _, _), item in zip(missing_sandbox, batch_out, strict=True):
                 sandbox_results[idx] = item
         except Exception as exc:  # noqa: BLE001
             logger.warning("批量拉取沙箱附件整体失败: %s", exc)
-            for idx, _, _ in sandbox_entries:
+            for idx, _, _ in missing_sandbox:
                 sandbox_results[idx] = {"ok": False, "error": str(exc)}
 
     registered: List[Dict[str, Any]] = []
@@ -573,6 +616,8 @@ async def resolve_inbound_files_partial(
                 if not item.get("ok"):
                     raise RuntimeError(str(item.get("error") or "云端沙箱拉取失败"))
                 data = item["data"]
+                if len(data) > max_bytes:
+                    raise ValueError(f"附件超过大小限制（{len(data)} > {max_bytes} 字节）")
                 filename = item["filename"]
                 mime_type = item["mime_type"]
             elif kind == "data":
