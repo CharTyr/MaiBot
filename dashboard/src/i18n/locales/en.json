@@ -631,7 +631,19 @@
       "send": "Send",
       "thinking": "Thinking",
       "tool": "Using a tool",
-      "idle": "Idle"
+      "idle": "Idle",
+      "pause": "Pause",
+      "cancelTask": "Cancel task",
+      "resetSession": "Reset session",
+      "allSessions": "All sessions",
+      "directSession": "WebUI Direct",
+      "sharedSession": "Shared session",
+      "unknownChat": "Chat session",
+      "sessionsLabel": "Agent session filter",
+      "scopePerChat": "Per-chat sessions",
+      "scopeShared": "Shared session",
+      "concurrencyBadge": "Active {{active}}/{{max}}",
+      "planTitle": "Execution plan"
     },
     "setupTrial": {
       "title": "Try chatting with the bot",

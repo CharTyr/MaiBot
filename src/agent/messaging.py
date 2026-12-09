@@ -23,19 +23,31 @@ def resolve_chat(session_id: str) -> BotChatSession:
 
 
 def chats() -> List[Dict[str, Any]]:
-    return [{"session_id": session.session_id, "name": chat_manager.get_session_name(session.session_id),
-             "platform": session.platform, "last_active": str(session.last_active_timestamp)}
-            for session in sorted(chat_manager.sessions.values(),
-                                  key=lambda item: (item.last_active_timestamp is not None, item.last_active_timestamp), reverse=True)]
+    return [
+        {
+            "session_id": session.session_id,
+            "name": chat_manager.get_session_name(session.session_id),
+            "platform": session.platform,
+            "last_active": str(session.last_active_timestamp),
+        }
+        for session in sorted(
+            chat_manager.sessions.values(),
+            key=lambda item: (item.last_active_timestamp is not None, item.last_active_timestamp),
+            reverse=True,
+        )
+    ]
 
 
 async def recent(target: str, limit: int) -> Dict[str, Any]:
     resolve_chat(target)
     if limit < 0:
         raise ValueError("limit 不能为负数，0 表示全部。")
+
     def query() -> str:
         from src.services.message_service import build_readable_messages, get_messages_by_time_in_chat
+
         return build_readable_messages(get_messages_by_time_in_chat(target, 0, time.time(), limit=limit))
+
     return {"name": chat_manager.get_session_name(target), "messages": await asyncio.to_thread(query)}
 
 
@@ -59,7 +71,10 @@ async def source_images(caller: str) -> Dict[str, List[ImageComponent]]:
 
 
 async def tell(
-    service: "AgentService", caller: str, text: str, target: str = "",
+    service: "AgentService",
+    caller: str,
+    text: str,
+    target: str = "",
     images: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     from .images import resolve_images
@@ -86,16 +101,34 @@ async def tell(
         from src.chat.heart_flow.heartflow_manager import heartflow_manager
 
         runtime = await heartflow_manager.get_or_create_heartflow_chat(target)
-        receipt = runtime.enqueue_internal_task(source_kind=service.relay_kind, text=relay_text, reason=service.name + "传话", images=media)
+        receipt = runtime.enqueue_internal_task(
+            source_kind=service.relay_kind,
+            text=relay_text,
+            reason=service.name + "传话",
+            images=media,
+        )
     else:
-        receipt = {"task_id": await agent.enqueue(relay_text, media, reply_to=caller), "queued": True,
-                   "paused": service.paused}
+        task_id = await agent.enqueue(relay_text, media, reply_to=caller)
+        scope_key = agent.scope_key_for(caller)
+        receipt = {
+            "task_id": task_id,
+            "queued": True,
+            "paused": service.paused,
+            "scope_key": scope_key,
+            "queue_position": len(agent.inbox),
+            "active_in_scope": scope_key in service._active_turns,
+        }
         if service.paused:
             receipt["error"] = service.error
             receipt["notice"] = "Agent 已暂停，消息仅入队；请在 WebUI 恢复后执行。"
-    return {"delivered": True, "relay_id": relay_id, "target": target,
-            "name": chat_manager.get_session_name(target) if from_agent else service.name,
-            "images": attachments, **receipt}
+    return {
+        "delivered": True,
+        "relay_id": relay_id,
+        "target": target,
+        "name": chat_manager.get_session_name(target) if from_agent else service.name,
+        "images": attachments,
+        **receipt,
+    }
 
 
 async def report_failure(service: "AgentService", target: str, task_ids: List[str], error: str) -> None:
@@ -104,8 +137,11 @@ async def report_failure(service: "AgentService", target: str, task_ids: List[st
 
     resolve_chat(target)
     message = await asyncio.to_thread(
-        load_prompt, "agent_acp_failure", agent_name=service.name,
-        task_ids=", ".join(task_ids), error=error,
+        load_prompt,
+        "agent_acp_failure",
+        agent_name=service.name,
+        task_ids=", ".join(task_ids),
+        error=error,
     )
     runtime = await heartflow_manager.get_or_create_heartflow_chat(target)
     runtime.enqueue_internal_task(
