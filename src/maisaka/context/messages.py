@@ -98,9 +98,7 @@ def _transcode_first_frame_for_context(image_bytes: bytes, max_side: Optional[in
     return transcoded_format, base64.b64encode(output_buffer.getvalue()).decode("utf-8")
 
 
-def _encode_image_for_context(
-    image_bytes: bytes, image_format: str, max_side: Optional[int] = None
-) -> Tuple[str, str]:
+def _encode_image_for_context(image_bytes: bytes, image_format: str, max_side: Optional[int] = None) -> Tuple[str, str]:
     """将图片编码为上下文图片片段可接受的 `(image_format, image_base64)`。
 
     未启用尺寸限制或尺寸未超限时，受支持的格式直接透传原始字节；其余格式取首帧转码为 JPEG（含透明信息时为 PNG）。
@@ -154,6 +152,7 @@ def _append_emoji_component(
     """将表情组件追加到 LLM 消息构建器。"""
     replacement_text = component.content.strip() or "[表情包]"
     if enable_visual_message and limit_emoji_size and component.binary_data:
+
         def encode_emoji() -> Tuple[str, str]:
             part = emoji_image_cache.get(component.binary_hash, component.binary_data)
             return part.image_format, part.image_base64
@@ -196,6 +195,7 @@ def _append_image_component(
     normalized_content = component.content.strip()
     replacement_text = normalized_content or "[图片]"
     if enable_visual_message and component.binary_hash and not component.binary_data:
+
         def encode_stored_image() -> Tuple[str, str]:
             image_bytes = visual_byte_cache.load_kind(component.binary_hash, kind="image")
             stored_format = _guess_image_format(image_bytes)
@@ -368,9 +368,7 @@ def _render_components_for_browser(
     for component in components:
         if isinstance(component, ForwardNodeComponent):
             nested_path = [*parent_path, nested_component_index]
-            rendered_parts.append(
-                f"[嵌套转发消息，path={nested_path}，可再次调用 view_forward_message 展开]"
-            )
+            rendered_parts.append(f"[嵌套转发消息，path={nested_path}，可再次调用 view_forward_message 展开]")
             nested_component_index += 1
             continue
 
@@ -560,6 +558,7 @@ class ReferenceMessageType(str, Enum):
     JARGON = "jargon"
     MEMORY = "memory"
     TOOL_HINT = "tool_hint"
+    PLANNER_TOOL_HINT = "planner_tool_hint"  # seren §21：Planner 工具意图重试提示专用
 
 
 class LLMContextMessage(ABC):
@@ -638,7 +637,10 @@ class ContentContextMessage(LLMContextMessage):
         return self.source_kind
 
     def to_context_item(
-        self, enable_visual_message: bool = True, *, limit_emoji_size: bool = False,
+        self,
+        enable_visual_message: bool = True,
+        *,
+        limit_emoji_size: bool = False,
         max_image_side: Optional[int] = None,
     ) -> ContextItem | None:
         return _build_item_from_sequence(
@@ -709,7 +711,9 @@ class SessionBackedMessage(ContentContextMessage):
     def render_visible_text(self, *, include_reply_components: bool = True) -> str:
         from .history import build_session_message_visible_text
 
-        return build_session_message_visible_text(self.original_message, include_reply_components=include_reply_components)
+        return build_session_message_visible_text(
+            self.original_message, include_reply_components=include_reply_components
+        )
 
     @classmethod
     def from_session_message(
@@ -743,7 +747,10 @@ class ComplexSessionMessage(SessionBackedMessage):
         return f"{self.source_kind}:{self.complex_message_type}"
 
     def to_context_item(
-        self, enable_visual_message: bool = True, *, limit_emoji_size: bool = False,
+        self,
+        enable_visual_message: bool = True,
+        *,
+        limit_emoji_size: bool = False,
         max_image_side: Optional[int] = None,
     ) -> ContextItem | None:
         del enable_visual_message, limit_emoji_size, max_image_side

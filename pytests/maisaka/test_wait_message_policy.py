@@ -45,14 +45,18 @@ async def test_stale_wait_decision_is_not_executed(tool):
     engine._tool_intent_pending_tools = set()
     engine._active_logical_turn_id = "turn"
     engine._build_tool_availability_context = Mock(return_value=ToolAvailabilityContext())
-    runtime = SimpleNamespace(_has_pending_messages=lambda: True,
-                             _wait_for_message_quiet_period=AsyncMock(), _chat_history=[])
+    runtime = SimpleNamespace(
+        _has_pending_messages=lambda: True, _wait_for_message_quiet_period=AsyncMock(), _chat_history=[]
+    )
     engine._runtime = cast(MaisakaHeartFlowChatting, runtime)
     response = SimpleNamespace(tool_calls=[] if tool is None else [SimpleNamespace(func_name=tool)])
     state = SimpleNamespace()
     assert not await engine._handle_planner_response_actions(
-        response=cast(ChatResponse, response), anchor_message=cast(Any, None), cycle_detail=cast(CycleDetail, None),
-        state=cast(CycleRuntimeState, state), planner_extra_lines=[],
+        response=cast(ChatResponse, response),
+        anchor_message=cast(Any, None),
+        cycle_detail=cast(CycleDetail, None),
+        state=cast(CycleRuntimeState, state),
+        planner_extra_lines=[],
     )
     runtime._wait_for_message_quiet_period.assert_awaited_once()
     assert state.cycle_end.reason == "tool_continue"
@@ -91,8 +95,11 @@ async def test_untimed_wait_ends_ordinary_planner_turn(private_screen: bool) -> 
     state = CycleRuntimeState()
 
     assert await engine._handle_planner_response_actions(
-        response=cast(ChatResponse, response), anchor_message=cast(Any, None), cycle_detail=cast(CycleDetail, None),
-        state=state, planner_extra_lines=[],
+        response=cast(ChatResponse, response),
+        anchor_message=cast(Any, None),
+        cycle_detail=cast(CycleDetail, None),
+        state=state,
+        planner_extra_lines=[],
     )
     runtime._enter_stop_state.assert_called_once_with()
     assert state.cycle_end == engine._cycle_end_for_pause_tool("wait:end")
@@ -137,11 +144,35 @@ async def test_blocked_wait_does_not_take_the_shortcut(monkeypatch: pytest.Monke
 @pytest.mark.asyncio
 async def test_wait_seconds_and_validation():
     runtime = SimpleNamespace(_enter_counted_wait_state=Mock(return_value=1))
-    ctx = SimpleNamespace(runtime=runtime, engine=SimpleNamespace(active_logical_turn_id="turn"),
-                          build_success_result=Mock())
+    ctx = SimpleNamespace(
+        runtime=runtime, engine=SimpleNamespace(active_logical_turn_id="turn"), build_success_result=Mock()
+    )
     invocation = SimpleNamespace(arguments={"seconds": 60}, call_id="call", tool_name="wait")
     await handle_tool(cast(BuiltinToolRuntimeContext, ctx), cast(ToolInvocation, invocation))
     assert runtime._enter_counted_wait_state.call_args.kwargs["seconds"] == 60
     invocation.arguments = {"seconds": -1}
     with pytest.raises(ValueError):
         await handle_tool(cast(BuiltinToolRuntimeContext, ctx), cast(ToolInvocation, invocation))
+
+
+def test_planner_tool_hint_enum_and_clear() -> None:
+    """防止后续合并上游时漏掉 seren §21 的 ReferenceMessageType.PLANNER_TOOL_HINT。"""
+    from datetime import datetime
+
+    from src.maisaka.context.messages import ReferenceMessage, ReferenceMessageType
+
+    assert ReferenceMessageType.PLANNER_TOOL_HINT.value == "planner_tool_hint"
+    engine = object.__new__(MaisakaReasoningEngine)
+    keep = ReferenceMessage(
+        content="keep",
+        timestamp=datetime.now(),
+        reference_type=ReferenceMessageType.TOOL_HINT,
+    )
+    hint = ReferenceMessage(
+        content="retry with tool call",
+        timestamp=datetime.now(),
+        reference_type=ReferenceMessageType.PLANNER_TOOL_HINT,
+    )
+    engine._runtime = SimpleNamespace(_chat_history=[keep, hint])
+    engine._clear_planner_no_tool_hints()
+    assert engine._runtime._chat_history == [keep]
