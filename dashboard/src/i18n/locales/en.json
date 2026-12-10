@@ -644,7 +644,15 @@
       "scopeShared": "Shared session",
       "concurrencyBadge": "Active {{active}}/{{max}}",
       "planTitle": "Execution plan",
-      "tokensBadge": "{{count}} tokens"
+      "tokensBadge": "{{count}} tokens",
+      "permissionRequests": "Pending Approvals",
+      "permissionTitle": "Permission Request",
+      "allowOnce": "Allow Once",
+      "allowAlways": "Always Allow",
+      "rejectOnce": "Deny",
+      "outsideWorkspace": "Outside workspace",
+      "sessionMode": "Mode",
+      "sessionControls": "Session Controls"
     },
     "setupTrial": {
       "title": "Try chatting with the bot",

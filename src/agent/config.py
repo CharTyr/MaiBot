@@ -154,3 +154,20 @@ class AgentConfig(ConfigBase):
         json_schema_extra={"label": {"zh_CN": "ACP 单轮无进展超时（秒）"}, "advanced": True},
     )
     """单轮执行期间允许连续无真实进展（正文、思考、工具调用、计划变更）的最长静音时间；0 表示关闭静音看门狗。"""
+
+    acp_permission_policy: Literal["allow", "ask", "read_only", "deny"] = Field(
+        default="allow",
+        json_schema_extra={
+            "label": {"zh_CN": "ACP 工具权限策略"},
+            "x-widget": "select",
+            "options": ["allow", "ask", "read_only", "deny"],
+            "x-option-labels": {
+                "allow": "自动放行（默认）",
+                "ask": "写/执行前需审批",
+                "read_only": "仅放行只读",
+                "deny": "全部拒绝",
+            },
+            "advanced": True,
+        },
+    )
+    """控制外部 Agent 请求 session/request_permission 时的审批策略：allow 自动放行单次授权；ask 对只读自动放行，对写/删/执行在 WebUI 弹出实时审批卡片；read_only 仅放行只读工具并拒绝其余请求；deny 拒绝所有权限请求。"""

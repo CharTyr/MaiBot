@@ -109,3 +109,15 @@ Desktop 重启后桥接端口和令牌可能改变，需要更新隧道和 manif
 
 - 普通聊天调用 `agent_status` 时仅返回自身聊天的在途任务、排队位置、已耗时、最近工具活动以及外部 Agent 通过 ACP `sessionUpdate = "plan"` 上报的计划步骤，不暴露其他聊天信息。
 - 聊天侧和 WebUI 均支持按任务或按会话精准取消（`agent_cancel` / `POST /api/webui/agent/cancel`）以及重置单个聊天流的外部 ACP 会话（`agent_reset_session` / `POST /api/webui/agent/sessions/reset`），不影响其他并发聊天的运行。
+
+## 权限审批、动态会话控制与跨 Agent 协议兼容
+
+独立 Agent 支持面向多款 ACP Agent 的权限治理与传输自适应：
+
+- `acp_permission_policy`：控制外部 Agent 发起 `session/request_permission` 时的策略（默认 `allow` 保持自动单次放行兼容）：
+  - `allow`：自动放行单次授权（`allow_once`）。
+  - `ask`：对 `read`/`search`/`think` 等只读工具自动放行，对写文件、删除、移动与命令执行在 WebUI 弹出实时审批卡片（支持「仅本次允许 / 本会话始终允许 / 拒绝」并通过 `POST /api/webui/agent/permissions/respond` 响应）；对文件修改同时进行基于 `realpath` 的工作区边界校验，超出工作区或路径不可校验时显式告警且不自动继承会话宽授权；审批等待期间暂停该会话的无进展静音超时。
+  - `read_only`：仅自动放行只读工具，拒绝所有写入与执行请求。
+  - `deny`：拒绝所有权限请求。
+- 动态模式与配置协商：自动读取外部 Agent 返回的 `modes` 与 `configOptions`（并对重复暴露的模式项去重），实时跟踪 `current_mode_update` / `config_option_update`，可在 WebUI 中通过 `POST /api/webui/agent/sessions/mode` 与 `POST /api/webui/agent/sessions/config` 动态切换会话模式、思考深度或布尔开关。
+- MCP 传输自动降级与认证提示：当外部 Agent 声明 `mcpCapabilities.http = true` 时直接挂载本机 Streamable HTTP MCP；未声明 HTTP MCP 能力的本机 ACP Agent（如仅支持 stdio MCP 的 CLI）会自动启用内置 stdio↔HTTP 桥接（`python -m src.agent.mcp_stdio_bridge`，经环境变量传递地址与令牌，不暴露在命令行参数中）；配置 `acp_remote_cwd` 的远程连接仍要求对端支持 HTTP MCP。对标准 ACP `-32000`（`auth_required`）错误会自动结合 `authMethods` 输出中文登录指引。

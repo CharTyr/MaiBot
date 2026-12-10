@@ -12,6 +12,8 @@ import {
   Play,
   RotateCcw,
   Send,
+  ShieldAlert,
+  SlidersHorizontal,
   Square,
   Wrench,
 } from 'lucide-react'
@@ -27,6 +29,8 @@ import { PageFrame } from '@/components/ui/surface'
 import {
   type AgentApi,
   type AgentEvent,
+  type AgentPendingPermission,
+  type AgentPermissionDecision,
   type AgentPlanEntry,
   type AgentSessionSummary,
   type AgentTaskSummary,
@@ -252,6 +256,7 @@ function AgentHistory({
   const [sessions, setSessions] = useState<AgentSessionSummary[]>([])
   const [activeTasks, setActiveTasks] = useState<AgentTaskSummary[]>([])
   const [queuedTasks, setQueuedTasks] = useState<AgentTaskSummary[]>([])
+  const [pendingPermissions, setPendingPermissions] = useState<AgentPendingPermission[]>([])
   const [sessionScope, setSessionScope] = useState<'per_chat' | 'shared'>('per_chat')
   const [maxConcurrent, setMaxConcurrent] = useState(1)
   const [activeTurnsCount, setActiveTurnsCount] = useState(0)
@@ -286,6 +291,7 @@ function AgentHistory({
           if (result.sessions) setSessions(result.sessions)
           if (result.active_tasks) setActiveTasks(result.active_tasks)
           if (result.queued_tasks) setQueuedTasks(result.queued_tasks)
+          if (result.pending_permissions) setPendingPermissions(result.pending_permissions)
           if (result.session_scope) setSessionScope(result.session_scope)
           if (typeof result.max_concurrent_turns === 'number') {
             setMaxConcurrent(result.max_concurrent_turns)
@@ -397,13 +403,24 @@ function AgentHistory({
     [queuedTasks, effectiveScope]
   )
 
+  const scopedPermissions = useMemo(
+    () =>
+      effectiveScope === ALL_SCOPES
+        ? pendingPermissions
+        : pendingPermissions.filter((item) => item.scope_key === effectiveScope),
+    [pendingPermissions, effectiveScope]
+  )
+
   const activePlanSessions = useMemo(() => {
     const candidates = selectedSession ? [selectedSession] : sessions
     return candidates.filter((session) => session.plan.length > 0)
   }, [selectedSession, sessions])
 
   const showLivePanel =
-    scopedActiveTasks.length > 0 || scopedQueuedTasks.length > 0 || activePlanSessions.length > 0
+    scopedPermissions.length > 0 ||
+    scopedActiveTasks.length > 0 ||
+    scopedQueuedTasks.length > 0 ||
+    activePlanSessions.length > 0
 
   const handleTogglePause = async (operation: 'pause' | 'resume') => {
     setActionBusy(true)
@@ -442,6 +459,73 @@ function AgentHistory({
       if (effectiveScope === scopeKey) {
         onSelectScope(ALL_SCOPES)
       }
+    } catch (cause) {
+      setError(String(cause))
+    } finally {
+      setActionBusy(false)
+    }
+  }
+
+  const handleRespondPermission = async (
+    requestId: string,
+    decision: AgentPermissionDecision
+  ) => {
+    setActionBusy(true)
+    try {
+      await api.respondPermission(requestId, decision)
+      setPendingPermissions((current) =>
+        current.filter((item) => item.request_id !== requestId)
+      )
+      setError('')
+    } catch (cause) {
+      setError(String(cause))
+    } finally {
+      setActionBusy(false)
+    }
+  }
+
+  const handleChangeSessionMode = async (scopeKey: string, modeId: string) => {
+    setActionBusy(true)
+    try {
+      await api.setSessionMode(scopeKey, modeId)
+      setSessions((current) =>
+        current.map((session) =>
+          session.scope_key === scopeKey && session.modes
+            ? { ...session, modes: { ...session.modes, current_mode_id: modeId } }
+            : session
+        )
+      )
+      setError('')
+    } catch (cause) {
+      setError(String(cause))
+    } finally {
+      setActionBusy(false)
+    }
+  }
+
+  const handleChangeSessionConfig = async (
+    scopeKey: string,
+    configId: string,
+    value: string | boolean
+  ) => {
+    setActionBusy(true)
+    try {
+      const result = await api.setSessionConfig(scopeKey, configId, value)
+      setSessions((current) =>
+        current.map((session) => {
+          if (session.scope_key !== scopeKey) return session
+          if (result.config_options && result.config_options.length > 0) {
+            return { ...session, config_options: result.config_options }
+          }
+          return {
+            ...session,
+            config_options: (session.config_options ?? []).map((opt) =>
+              opt.id === configId ? { ...opt, current_value: value } : opt
+            ),
+          }
+        })
+      )
+      setError('')
     } catch (cause) {
       setError(String(cause))
     } finally {
@@ -560,8 +644,174 @@ function AgentHistory({
         </div>
       )}
 
+      {selectedSession &&
+        ((selectedSession.modes && selectedSession.modes.available_modes.length > 1) ||
+          (selectedSession.config_options && selectedSession.config_options.length > 0)) && (
+          <div
+            role="region"
+            aria-label={t('chat.agent.sessionControls')}
+            className="bg-muted/5 flex flex-wrap items-center gap-3 border-b px-5 py-2 text-xs"
+          >
+            <SlidersHorizontal
+              aria-hidden="true"
+              className="text-muted-foreground size-3.5 shrink-0"
+            />
+            {selectedSession.modes && selectedSession.modes.available_modes.length > 1 && (
+              <label className="flex items-center gap-1.5">
+                <span className="text-muted-foreground">{t('chat.agent.sessionMode')}</span>
+                <select
+                  aria-label={t('chat.agent.sessionMode')}
+                  disabled={actionBusy}
+                  value={selectedSession.modes.current_mode_id}
+                  onChange={(event) =>
+                    void handleChangeSessionMode(selectedSession.scope_key, event.target.value)
+                  }
+                  className="bg-background border-input h-7 rounded-md border px-2 text-xs"
+                >
+                  {selectedSession.modes.available_modes.map((mode) => (
+                    <option key={mode.id} value={mode.id}>
+                      {mode.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+            {(selectedSession.config_options ?? []).map((option) =>
+              option.type === 'boolean' ? (
+                <Button
+                  key={option.id}
+                  type="button"
+                  size="sm"
+                  variant={option.current_value ? 'default' : 'outline'}
+                  disabled={actionBusy}
+                  aria-pressed={Boolean(option.current_value)}
+                  onClick={() =>
+                    void handleChangeSessionConfig(
+                      selectedSession.scope_key,
+                      option.id,
+                      !option.current_value
+                    )
+                  }
+                >
+                  {option.name}
+                </Button>
+              ) : (
+                option.options &&
+                option.options.length > 0 && (
+                  <label key={option.id} className="flex items-center gap-1.5">
+                    <span className="text-muted-foreground">{option.name}</span>
+                    <select
+                      aria-label={option.name}
+                      disabled={actionBusy}
+                      value={String(option.current_value)}
+                      onChange={(event) =>
+                        void handleChangeSessionConfig(
+                          selectedSession.scope_key,
+                          option.id,
+                          event.target.value
+                        )
+                      }
+                      className="bg-background border-input h-7 rounded-md border px-2 text-xs"
+                    >
+                      {option.options.map((choice) => (
+                        <option key={choice.value} value={choice.value}>
+                          {choice.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )
+              )
+            )}
+          </div>
+        )}
+
       {showLivePanel && (
         <div className="bg-muted/10 space-y-2 border-b px-5 py-3">
+          {scopedPermissions.length > 0 && (
+            <div
+              role="region"
+              aria-label={t('chat.agent.permissionRequests')}
+              className="space-y-2"
+            >
+              {scopedPermissions.map((perm) => {
+                const label = resolveScopeLabel(perm.scope_key, perm.chat_name, t)
+                return (
+                  <div
+                    key={perm.request_id}
+                    data-agent-permission={perm.request_id}
+                    className="rounded-lg border border-amber-500/40 bg-amber-500/5 px-3 py-2.5 text-xs"
+                  >
+                    <div className="flex flex-wrap items-center gap-2">
+                      <ShieldAlert
+                        aria-hidden="true"
+                        className="size-4 shrink-0 text-amber-500"
+                      />
+                      <span className="font-medium">{t('chat.agent.permissionTitle')}</span>
+                      <Badge variant="outline">{label}</Badge>
+                      <Badge variant="secondary" className="font-mono text-[11px]">
+                        {perm.tool_kind}
+                      </Badge>
+                      {(perm.within_workspace === false || perm.paths_unknown) && (
+                        <Badge variant="destructive" className="text-[11px]">
+                          {t('chat.agent.outsideWorkspace')}
+                        </Badge>
+                      )}
+                      <span className="min-w-0 flex-1 truncate font-medium">{perm.title}</span>
+                    </div>
+                    {perm.detail && (
+                      <p className="text-muted-foreground mt-1.5 break-all font-mono text-[11px]">
+                        {perm.detail}
+                      </p>
+                    )}
+                    {perm.changed_paths.length > 0 && (
+                      <p className="text-muted-foreground mt-1 truncate font-mono text-[11px]">
+                        {perm.changed_paths.slice(0, 4).join(', ')}
+                        {perm.changed_paths.length > 4
+                          ? ` (+${perm.changed_paths.length - 4})`
+                          : ''}
+                      </p>
+                    )}
+                    <div className="mt-2 flex flex-wrap items-center gap-2">
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled={actionBusy}
+                        onClick={() =>
+                          void handleRespondPermission(perm.request_id, 'allow_once')
+                        }
+                      >
+                        {t('chat.agent.allowOnce')}
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={actionBusy}
+                        onClick={() =>
+                          void handleRespondPermission(perm.request_id, 'allow_always')
+                        }
+                      >
+                        {t('chat.agent.allowAlways')}
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={actionBusy}
+                        onClick={() =>
+                          void handleRespondPermission(perm.request_id, 'reject_once')
+                        }
+                      >
+                        {t('chat.agent.rejectOnce')}
+                      </Button>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          )}
+
           {scopedActiveTasks.length > 0 && (
             <ul className="space-y-1.5">
               {scopedActiveTasks.map((task) => {

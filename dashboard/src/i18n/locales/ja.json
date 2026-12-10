@@ -644,7 +644,15 @@
       "scopeShared": "共有セッション",
       "concurrencyBadge": "並列 {{active}}/{{max}}",
       "planTitle": "実行計画",
-      "tokensBadge": "{{count}} トークン"
+      "tokensBadge": "{{count}} トークン",
+      "permissionRequests": "承認待ちの権限",
+      "permissionTitle": "ツール権限の確認",
+      "allowOnce": "今回のみ許可",
+      "allowAlways": "このセッションで常に許可",
+      "rejectOnce": "拒否",
+      "outsideWorkspace": "ワークスペース外",
+      "sessionMode": "モード",
+      "sessionControls": "セッション設定"
     },
     "setupTrial": {
       "title": "麦麦と話してみましょう",

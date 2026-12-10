@@ -2,7 +2,7 @@
 
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Any, Callable, Deque, Dict, List, Literal, Optional, Sequence
+from typing import Any, Callable, Deque, Dict, List, Literal, Optional, Sequence, Set, Union
 
 import re
 import time
@@ -114,6 +114,214 @@ def normalize_usage_payload(raw_usage: Any) -> Optional[Dict[str, int]]:
     return out or None
 
 
+_MAX_CONFIG_OPTIONS = 16
+_MAX_OPTION_CHOICES = 64
+_MAX_OPTION_TEXT_LEN = 256
+_MAX_OPTION_DESC_LEN = 1024
+
+
+def _bounded_text(value: Any, limit: int) -> str:
+    if not isinstance(value, str):
+        return ""
+    return value.strip()[:limit]
+
+
+def normalize_session_modes(raw_modes: Any) -> Optional[Dict[str, Any]]:
+    """归一化 ACP 会话模式状态（modes: currentModeId / availableModes）。"""
+    if not isinstance(raw_modes, dict):
+        return None
+    raw_list = raw_modes.get("availableModes")
+    if not isinstance(raw_list, list):
+        return None
+    seen: Set[str] = set()
+    available: List[Dict[str, str]] = []
+    for entry in raw_list:
+        if not isinstance(entry, dict):
+            continue
+        mode_id = _bounded_text(entry.get("id"), _MAX_OPTION_TEXT_LEN)
+        if not mode_id or mode_id in seen:
+            continue
+        seen.add(mode_id)
+        item: Dict[str, str] = {
+            "id": mode_id,
+            "name": _bounded_text(entry.get("name"), _MAX_OPTION_TEXT_LEN) or mode_id,
+        }
+        desc = _bounded_text(entry.get("description"), _MAX_OPTION_DESC_LEN)
+        if desc:
+            item["description"] = desc
+        available.append(item)
+        if len(available) >= _MAX_OPTION_CHOICES:
+            break
+    if not available:
+        return None
+    current_mode_id = _bounded_text(raw_modes.get("currentModeId"), _MAX_OPTION_TEXT_LEN)
+    if current_mode_id not in seen:
+        current_mode_id = available[0]["id"]
+    return {
+        "current_mode_id": current_mode_id,
+        "available_modes": available,
+    }
+
+
+def _flatten_select_choices(raw_options: Any) -> List[Dict[str, str]]:
+    if not isinstance(raw_options, list):
+        return []
+    flattened: List[Dict[str, Any]] = []
+    for candidate in raw_options:
+        if not isinstance(candidate, dict):
+            continue
+        nested = candidate.get("options")
+        if isinstance(nested, list):
+            for child in nested:
+                if isinstance(child, dict):
+                    flattened.append(child)
+        else:
+            flattened.append(candidate)
+    seen: Set[str] = set()
+    choices: List[Dict[str, str]] = []
+    for entry in flattened:
+        raw_val = entry.get("value")
+        if not isinstance(raw_val, str):
+            continue
+        val = raw_val.strip()[:_MAX_OPTION_TEXT_LEN]
+        if val in seen:
+            continue
+        seen.add(val)
+        item: Dict[str, str] = {
+            "value": val,
+            "name": _bounded_text(entry.get("name"), _MAX_OPTION_TEXT_LEN) or val,
+        }
+        desc = _bounded_text(entry.get("description"), _MAX_OPTION_DESC_LEN)
+        if desc:
+            item["description"] = desc
+        choices.append(item)
+        if len(choices) >= _MAX_OPTION_CHOICES:
+            break
+    return choices
+
+
+def normalize_config_options(raw_options: Any) -> List[Dict[str, Any]]:
+    """归一化 ACP configOptions（支持分组 select 与 boolean 类型）。"""
+    if not isinstance(raw_options, list):
+        return []
+    seen: Set[str] = set()
+    normalized: List[Dict[str, Any]] = []
+    for option in raw_options:
+        if not isinstance(option, dict):
+            continue
+        opt_id = _bounded_text(option.get("id"), _MAX_OPTION_TEXT_LEN)
+        if not opt_id or opt_id in seen:
+            continue
+        opt_type = option.get("type")
+        category = _bounded_text(option.get("category"), 64)
+        base: Dict[str, Any] = {
+            "id": opt_id,
+            "name": _bounded_text(option.get("name"), _MAX_OPTION_TEXT_LEN) or opt_id,
+        }
+        desc = _bounded_text(option.get("description"), _MAX_OPTION_DESC_LEN)
+        if desc:
+            base["description"] = desc
+        if category:
+            base["category"] = category
+
+        if opt_type == "boolean":
+            seen.add(opt_id)
+            normalized.append(
+                {
+                    **base,
+                    "type": "boolean",
+                    "current_value": bool(option.get("currentValue", False)),
+                }
+            )
+        else:
+            choices = _flatten_select_choices(option.get("options"))
+            if not choices:
+                continue
+            seen.add(opt_id)
+            raw_cur = option.get("currentValue")
+            current_value = raw_cur.strip()[:_MAX_OPTION_TEXT_LEN] if isinstance(raw_cur, str) else ""
+            if current_value not in {choice["value"] for choice in choices}:
+                current_value = choices[0]["value"]
+            normalized.append(
+                {
+                    **base,
+                    "type": "select",
+                    "current_value": current_value,
+                    "options": choices,
+                }
+            )
+        if len(normalized) >= _MAX_CONFIG_OPTIONS:
+            break
+    return normalized
+
+
+def deduplicate_modes_with_config_options(
+    modes: Optional[Dict[str, Any]],
+    config_options: Sequence[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """当 configOptions 已提供 mode 分类或与 modes 选项完全重合时，去重抑制独立模式选择器。"""
+    if modes is None:
+        return None
+    available = modes.get("available_modes")
+    if not isinstance(available, list) or len(available) <= 1:
+        return None
+    mode_ids = {str(item.get("id", "")) for item in available if isinstance(item, dict) and item.get("id")}
+    for option in config_options:
+        if option.get("category") == "mode":
+            return None
+        if option.get("type") == "select":
+            opt_choices = option.get("options")
+            if isinstance(opt_choices, list):
+                choice_ids = {str(item.get("value", "")) for item in opt_choices if isinstance(item, dict)}
+                if choice_ids and choice_ids == mode_ids:
+                    return None
+    return {
+        "current_mode_id": modes["current_mode_id"],
+        "available_modes": [dict(item) for item in available],
+    }
+
+
+@dataclass
+class PendingPermissionRecord:
+    request_id: str
+    scope_key: str
+    chat_id: str
+    session_id: str
+    tool_call_id: str
+    tool_kind: str
+    title: str
+    detail: str = ""
+    changed_paths: List[str] = field(default_factory=list)
+    paths_unknown: bool = False
+    within_workspace: Optional[bool] = None
+    options: List[Dict[str, str]] = field(default_factory=list)
+    created_at: float = field(default_factory=time.time)
+
+    def to_dict(
+        self,
+        *,
+        chat_name_resolver: Callable[[str], str],
+        now: float,
+    ) -> Dict[str, Any]:
+        return {
+            "request_id": self.request_id,
+            "scope_key": self.scope_key,
+            "chat_id": self.chat_id,
+            "chat_name": chat_name_resolver(self.chat_id) if self.chat_id else "",
+            "session_id": self.session_id,
+            "tool_call_id": self.tool_call_id,
+            "tool_kind": self.tool_kind,
+            "title": self.title,
+            "detail": self.detail,
+            "changed_paths": list(self.changed_paths),
+            "paths_unknown": self.paths_unknown,
+            "within_workspace": self.within_workspace,
+            "options": [dict(item) for item in self.options],
+            "created_at": self.created_at,
+            "waiting_sec": round(max(0.0, now - self.created_at), 1),
+        }
+
+
 @dataclass
 class AgentTaskRecord:
     task_id: str
@@ -177,6 +385,8 @@ class ScopeRuntimeState:
     plan: List[Dict[str, Any]] = field(default_factory=list)
     last_thought: str = ""
     usage: Optional[Dict[str, int]] = None
+    modes: Optional[Dict[str, Any]] = None
+    config_options: List[Dict[str, Any]] = field(default_factory=list)
     stop_reason: Optional[str] = None
     last_error: str = ""
 
@@ -206,6 +416,8 @@ class ScopeRuntimeState:
             "plan": [dict(entry) for entry in self.plan],
             "last_thought": self.last_thought,
             "usage": dict(self.usage) if self.usage is not None else None,
+            "modes": deduplicate_modes_with_config_options(self.modes, self.config_options),
+            "config_options": [dict(item) for item in self.config_options],
             "stop_reason": self.stop_reason,
             "last_error": self.last_error,
         }
@@ -219,6 +431,7 @@ class AgentTaskTracker:
         self._tasks: Dict[str, AgentTaskRecord] = {}
         self._recent_ids: Deque[str] = deque()
         self._scopes: Dict[str, ScopeRuntimeState] = {}
+        self._pending_permissions: Dict[str, PendingPermissionRecord] = {}
 
     def _ensure_scope(self, scope_key: str, chat_id: str = "") -> ScopeRuntimeState:
         scope = self._scopes.get(scope_key)
@@ -423,9 +636,101 @@ class AgentTaskTracker:
         self._record_recent(task_id)
         return True
 
+    def set_session_modes(self, scope_key: str, raw_modes: Any) -> Optional[Dict[str, Any]]:
+        normalized = normalize_session_modes(raw_modes)
+        scope = self._ensure_scope(scope_key)
+        scope.modes = normalized
+        return normalized
+
+    def update_current_mode(self, scope_key: str, mode_id: str) -> bool:
+        cleaned = mode_id.strip()
+        if not cleaned:
+            return False
+        scope = self._ensure_scope(scope_key)
+        if scope.modes is None:
+            scope.modes = {
+                "current_mode_id": cleaned,
+                "available_modes": [{"id": cleaned, "name": cleaned}],
+            }
+            return True
+        scope.modes["current_mode_id"] = cleaned
+        return True
+
+    def set_session_config_options(self, scope_key: str, raw_options: Any) -> List[Dict[str, Any]]:
+        normalized = normalize_config_options(raw_options)
+        scope = self._ensure_scope(scope_key)
+        scope.config_options = normalized
+        return [dict(item) for item in normalized]
+
+    def update_config_option_value(self, scope_key: str, config_id: str, value: Union[str, bool]) -> bool:
+        scope = self._scopes.get(scope_key)
+        if scope is None:
+            return False
+        for item in scope.config_options:
+            if item.get("id") == config_id:
+                item["current_value"] = value
+                return True
+        return False
+
+    def add_pending_permission(
+        self,
+        *,
+        request_id: str,
+        scope_key: str,
+        chat_id: str,
+        session_id: str,
+        tool_call_id: str,
+        tool_kind: str,
+        title: str,
+        detail: str = "",
+        changed_paths: Sequence[str] = (),
+        paths_unknown: bool = False,
+        within_workspace: Optional[bool] = None,
+        options: Sequence[Dict[str, Any]] = (),
+    ) -> PendingPermissionRecord:
+        self._ensure_scope(scope_key, chat_id)
+        normalized_options: List[Dict[str, str]] = []
+        for opt in options:
+            if not isinstance(opt, dict):
+                continue
+            opt_id = str(opt.get("optionId") or "").strip()
+            kind = str(opt.get("kind") or "").strip()
+            name = str(opt.get("name") or kind or opt_id).strip()
+            if opt_id and kind:
+                normalized_options.append({"option_id": opt_id, "kind": kind, "name": name})
+        record = PendingPermissionRecord(
+            request_id=request_id,
+            scope_key=scope_key,
+            chat_id=chat_id,
+            session_id=session_id,
+            tool_call_id=tool_call_id,
+            tool_kind=tool_kind,
+            title=title,
+            detail=detail,
+            changed_paths=list(changed_paths)[:32],
+            paths_unknown=paths_unknown,
+            within_workspace=within_workspace,
+            options=normalized_options,
+        )
+        self._pending_permissions[request_id] = record
+        return record
+
+    def remove_pending_permission(self, request_id: str) -> Optional[PendingPermissionRecord]:
+        return self._pending_permissions.pop(request_id, None)
+
+    def clear_scope_permissions(self, scope_key: str) -> List[str]:
+        removed = [req_id for req_id, rec in self._pending_permissions.items() if rec.scope_key == scope_key]
+        for req_id in removed:
+            self._pending_permissions.pop(req_id, None)
+        return removed
+
+    def has_pending_permissions(self, scope_key: str) -> bool:
+        return any(rec.scope_key == scope_key for rec in self._pending_permissions.values())
+
     def clear_scope(self, scope_key: str) -> None:
-        """重置单个聊天流会话时清空外部会话绑定与计划状态。"""
+        """重置单个聊天流会话时清空外部会话绑定、待审批权限与计划状态。"""
         self._scopes.pop(scope_key, None)
+        self.clear_scope_permissions(scope_key)
 
     def find_task(self, task_id: str) -> Optional[AgentTaskRecord]:
         return self._tasks.get(task_id)
@@ -533,10 +838,17 @@ class AgentTaskTracker:
             reverse=True,
         )
 
+        pending_permissions: List[Dict[str, Any]] = []
+        for perm in sorted(self._pending_permissions.values(), key=lambda item: item.created_at):
+            if chat_id is not None and perm.chat_id != chat_id:
+                continue
+            pending_permissions.append(perm.to_dict(chat_name_resolver=chat_name_resolver, now=now))
+
         return {
             "active_tasks": active_tasks,
             "queued_tasks": queued_tasks,
             "recent_tasks": recent_tasks,
             "sessions": sessions,
+            "pending_permissions": pending_permissions,
             "total_queued_count": len(inbox),
         }

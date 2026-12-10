@@ -2,7 +2,7 @@
 
 from contextlib import AsyncExitStack, suppress
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Union
 
 import asyncio
 import json
@@ -19,6 +19,7 @@ from src.config.config import config_manager, global_config
 
 from .acp_agent import AcpAgent, AgentTurnError
 from .config import AgentConfig
+from .policy import PermissionDecision
 from .tracker import DIRECT_SCOPE_KEY, SHARED_SCOPE_KEY
 
 logger = get_logger("agent")
@@ -375,6 +376,42 @@ class AgentService:
         result["chat_name"] = self.resolve_chat_name(result["chat_id"])
         return result
 
+    async def respond_permission(
+        self,
+        request_id: str,
+        decision: PermissionDecision,
+    ) -> Dict[str, Any]:
+        """响应一条挂起的 ACP 工具权限审批请求。"""
+        agent = self.require_agent()
+        result = agent.resolve_permission(request_id, decision)
+        result["chat_name"] = self.resolve_chat_name(result.get("chat_id", ""))
+        return result
+
+    async def set_session_mode(
+        self,
+        scope_key: str,
+        mode_id: str,
+    ) -> Dict[str, Any]:
+        """动态切换指定会话的外部 ACP 模式（session/set_mode）。"""
+        agent = self.require_agent()
+        resolved_scope = scope_key.strip() or (DIRECT_SCOPE_KEY if agent.uses_per_chat_sessions else SHARED_SCOPE_KEY)
+        result = await agent.set_session_mode(resolved_scope, mode_id)
+        result["chat_name"] = self.resolve_chat_name(result.get("chat_id", ""))
+        return result
+
+    async def set_session_config(
+        self,
+        scope_key: str,
+        config_id: str,
+        value: Union[str, bool],
+    ) -> Dict[str, Any]:
+        """动态修改指定会话的外部 ACP 配置选项（session/set_config_option）。"""
+        agent = self.require_agent()
+        resolved_scope = scope_key.strip() or (DIRECT_SCOPE_KEY if agent.uses_per_chat_sessions else SHARED_SCOPE_KEY)
+        result = await agent.set_session_config(resolved_scope, config_id, value)
+        result["chat_name"] = self.resolve_chat_name(result.get("chat_id", ""))
+        return result
+
     def status(self, *, chat_id: Optional[str] = None) -> Dict[str, Any]:
         agent = self.agent
         base: Dict[str, Any] = {
@@ -395,7 +432,7 @@ class AgentService:
             "total_queued_count": len(agent.inbox) if agent is not None else 0,
         }
         if agent is None:
-            base.update(active_tasks=[], queued_tasks=[], recent_tasks=[], sessions=[])
+            base.update(active_tasks=[], queued_tasks=[], recent_tasks=[], sessions=[], pending_permissions=[])
             return base
         tracked = agent.tracker.snapshot(
             inbox=agent.inbox,

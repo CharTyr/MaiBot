@@ -86,6 +86,32 @@ function buildSnapshot(): AgentEventsResponse {
         ],
         last_thought: '正在对比两篇论文的实验口径',
         usage: { total_tokens: 4200, input_tokens: 3000, output_tokens: 1200 },
+        modes: {
+          current_mode_id: 'code',
+          available_modes: [
+            { id: 'code', name: '编码模式' },
+            { id: 'plan', name: '规划模式' },
+          ],
+        },
+        config_options: [
+          {
+            id: 'thought_level',
+            name: '思考深度',
+            category: 'thought_level',
+            type: 'select',
+            current_value: 'low',
+            options: [
+              { value: 'low', name: '低' },
+              { value: 'high', name: '高' },
+            ],
+          },
+          {
+            id: 'fast_mode',
+            name: '快速模式',
+            type: 'boolean',
+            current_value: false,
+          },
+        ],
         stop_reason: null,
         last_error: '',
       },
@@ -128,6 +154,29 @@ function buildSnapshot(): AgentEventsResponse {
     ],
     queued_tasks: [],
     recent_tasks: [],
+    pending_permissions: [
+      {
+        request_id: 'perm-1',
+        scope_key: 'chat_a',
+        chat_id: 'chat_a',
+        chat_name: '群聊 Alpha',
+        session_id: 'ext-1',
+        tool_call_id: 'tc-1',
+        tool_kind: 'edit',
+        title: '修改 /etc/hosts',
+        detail: '/etc/hosts',
+        changed_paths: ['/etc/hosts'],
+        paths_unknown: false,
+        within_workspace: false,
+        options: [
+          { option_id: 'opt-allow', kind: 'allow_once', name: 'Allow once' },
+          { option_id: 'opt-always', kind: 'allow_always', name: 'Always' },
+          { option_id: 'opt-deny', kind: 'reject_once', name: 'Deny' },
+        ],
+        created_at: 1005,
+        waiting_sec: 3.2,
+      },
+    ],
   }
 }
 
@@ -158,6 +207,32 @@ function makeMockApi(): AgentApi {
       chat_id: 'chat_a',
       chat_name: '群聊 Alpha',
       previous_session_id: 'ext-1',
+    }),
+    respondPermission: vi.fn().mockResolvedValue({
+      resolved: true,
+      request_id: 'perm-1',
+      decision: 'allow_once',
+      scope_key: 'chat_a',
+      chat_id: 'chat_a',
+      chat_name: '群聊 Alpha',
+    }),
+    setSessionMode: vi.fn().mockResolvedValue({
+      updated: true,
+      scope_key: 'chat_a',
+      chat_id: 'chat_a',
+      chat_name: '群聊 Alpha',
+      session_id: 'ext-1',
+      mode_id: 'plan',
+    }),
+    setSessionConfig: vi.fn().mockResolvedValue({
+      updated: true,
+      scope_key: 'chat_a',
+      chat_id: 'chat_a',
+      chat_name: '群聊 Alpha',
+      session_id: 'ext-1',
+      config_id: 'thought_level',
+      value: 'high',
+      config_options: [],
     }),
   }
 }
@@ -197,6 +272,34 @@ describe('AgentWorkspace', () => {
     expect(alphaTab).toHaveAttribute('aria-selected', 'true')
     expect(screen.getByText('Alpha 调研进度')).toBeInTheDocument()
     expect(screen.queryByText('拉取资料')).not.toBeInTheDocument()
+
+    // 校验实时权限审批卡片（含超出工作区警示）与审批按钮
+    expect(screen.getByText('修改 /etc/hosts')).toBeInTheDocument()
+    expect(screen.getByText('chat.agent.outsideWorkspace')).toBeInTheDocument()
+    const allowOnceBtn = screen.getByRole('button', { name: 'chat.agent.allowOnce' })
+    fireEvent.click(allowOnceBtn)
+    await waitFor(() => {
+      expect(api.respondPermission).toHaveBeenCalledWith('perm-1', 'allow_once')
+    })
+
+    // 校验动态会话模式与配置项控件
+    const modeSelect = screen.getByLabelText('chat.agent.sessionMode')
+    fireEvent.change(modeSelect, { target: { value: 'plan' } })
+    await waitFor(() => {
+      expect(api.setSessionMode).toHaveBeenCalledWith('chat_a', 'plan')
+    })
+
+    const thoughtSelect = screen.getByLabelText('思考深度')
+    fireEvent.change(thoughtSelect, { target: { value: 'high' } })
+    await waitFor(() => {
+      expect(api.setSessionConfig).toHaveBeenCalledWith('chat_a', 'thought_level', 'high')
+    })
+
+    const fastToggle = screen.getByRole('button', { name: '快速模式' })
+    fireEvent.click(fastToggle)
+    await waitFor(() => {
+      expect(api.setSessionConfig).toHaveBeenCalledWith('chat_a', 'fast_mode', true)
+    })
 
     const resetButton = screen.getByRole('button', { name: 'chat.agent.resetSession 群聊 Alpha' })
     fireEvent.click(resetButton)

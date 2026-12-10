@@ -5,7 +5,7 @@ from contextlib import AsyncExitStack
 from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Literal, Optional, Sequence, Set, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Literal, Optional, Sequence, Set, Tuple, Union
 from uuid import uuid4
 
 import asyncio
@@ -36,7 +36,24 @@ from src.llm_models.payload_content.context_item import (
     UserMessageItem,
 )
 
-from .acp import ACPConnection, ACPRequestError, desktop_manifest, resolve_resume_method, session_cwd
+from .acp import (
+    ACPConnection,
+    ACPRequestError,
+    build_mcp_server_mount,
+    desktop_manifest,
+    resolve_resume_method,
+    session_cwd,
+)
+from .policy import (
+    ChangedPaths,
+    PermissionDecision,
+    evaluate_permission_policy,
+    extract_changed_paths,
+    merge_changed_paths,
+    permission_grant_key,
+    pick_permission_option,
+    resolve_tool_kind,
+)
 from .history import AgentHistory
 from .mcp_server import ToolMCPServer
 from .tracker import (
@@ -150,6 +167,10 @@ class AcpAgent:
         self._active_scopes: Set[str] = set()
         self._replaying_sessions: Set[str] = set()
         self._scope_activity_events: Dict[str, asyncio.Event] = {}
+        self._tracked_tool_calls: Dict[str, OrderedDict[str, Dict[str, Any]]] = {}
+        self._session_permission_grants: Dict[str, Set[str]] = {}
+        self._session_permission_denials: Dict[str, Set[str]] = {}
+        self._permission_waiters: Dict[str, Tuple[str, asyncio.Future[PermissionDecision]]] = {}
 
     @property
     def uses_per_chat_sessions(self) -> bool:
@@ -305,6 +326,9 @@ class AcpAgent:
                 return
             self._open_sessions.pop(victim_scope, None)
             self._session_to_scope.pop(victim_sid, None)
+            self._tracked_tool_calls.pop(victim_sid, None)
+            self._session_permission_grants.pop(victim_sid, None)
+            self._session_permission_denials.pop(victim_sid, None)
             sessions = self.backend_state.get("sessions")
             if isinstance(sessions, dict):
                 sessions.pop(victim_scope, None)
@@ -348,6 +372,8 @@ class AcpAgent:
                     port=self.config.mcp_port,
                 )
                 connection = ACPConnection(self._update)
+                if hasattr(connection, "permission_handler"):
+                    connection.permission_handler = self._handle_permission_request
                 self.connection = connection
                 try:
                     self._mount = await self.mcp.start()
@@ -386,11 +412,16 @@ class AcpAgent:
                 if saved_sid and resume_method == "load":
                     self._replaying_sessions.add(saved_sid)
                     self._session_to_scope[saved_sid] = resolved_scope
+                effective_mount = build_mcp_server_mount(
+                    self.capabilities,
+                    mount,
+                    remote_cwd=self.config.acp_remote_cwd,
+                )
                 try:
                     if saved_sid and resume_method == "load":
                         session = await connection.open_session(
                             self._remote_cwd,
-                            mount,
+                            effective_mount,
                             saved_sid,
                             self.config.acp_timeout,
                             resume_method="load",
@@ -398,7 +429,7 @@ class AcpAgent:
                     else:
                         session = await connection.open_session(
                             self._remote_cwd,
-                            mount,
+                            effective_mount,
                             saved_sid,
                             self.config.acp_timeout,
                         )
@@ -425,8 +456,14 @@ class AcpAgent:
                     connected_session_id,
                     chat_id=self.chat_id_for_scope(resolved_scope),
                 )
+                if isinstance(session.get("modes"), dict):
+                    self.tracker.set_session_modes(resolved_scope, session["modes"])
+                if isinstance(session.get("configOptions"), list):
+                    self.tracker.set_session_config_options(resolved_scope, session["configOptions"])
                 await self.save()
-                await connection.select_model(self.config, session, connected_session_id)
+                model_update = await connection.select_model(self.config, session, connected_session_id)
+                if isinstance(model_update, dict) and isinstance(model_update.get("configOptions"), list):
+                    self.tracker.set_session_config_options(resolved_scope, model_update["configOptions"])
                 return connected_session_id
             except BaseException:
                 if not self._open_sessions:
@@ -475,6 +512,228 @@ class AcpAgent:
             return "".join(parts)
         return ""
 
+    def _record_tracked_tool_call(self, session_id: str, update: Dict[str, Any]) -> None:
+        tool_call_id = update.get("toolCallId")
+        if not isinstance(tool_call_id, str) or not tool_call_id:
+            return
+        bucket = self._tracked_tool_calls.setdefault(session_id, OrderedDict())
+        existing = bucket.get(tool_call_id)
+        merged: Dict[str, Any] = dict(existing) if existing is not None else {"toolCallId": tool_call_id}
+        for key in ("kind", "title", "name", "status", "locations", "content", "rawInput"):
+            val = update.get(key)
+            if val is not None:
+                merged[key] = val
+        prev_paths: Optional[ChangedPaths] = merged.get("_changed_paths")
+        merged["_changed_paths"] = merge_changed_paths(prev_paths, extract_changed_paths(update))
+        bucket[tool_call_id] = merged
+        bucket.move_to_end(tool_call_id)
+        while len(bucket) > 256:
+            bucket.popitem(last=False)
+
+    def _enrich_permission_tool_call(
+        self,
+        session_id: str,
+        tool_call: Dict[str, Any],
+    ) -> Tuple[Dict[str, Any], ChangedPaths]:
+        enriched = dict(tool_call)
+        tool_call_id = enriched.get("toolCallId")
+        tracked = (
+            self._tracked_tool_calls.get(session_id, {}).get(tool_call_id)
+            if isinstance(tool_call_id, str) and tool_call_id
+            else None
+        )
+        tracked_paths: Optional[ChangedPaths] = None
+        if isinstance(tracked, dict):
+            for key in ("kind", "title", "name", "locations", "content", "rawInput"):
+                if enriched.get(key) is None and tracked.get(key) is not None:
+                    enriched[key] = tracked[key]
+            tracked_paths = tracked.get("_changed_paths")
+        request_paths = extract_changed_paths(enriched)
+        return enriched, merge_changed_paths(tracked_paths, request_paths)
+
+    @staticmethod
+    def _format_permission_detail(tool_call: Dict[str, Any], params: Dict[str, Any]) -> str:
+        description = params.get("description")
+        if isinstance(description, str) and description.strip():
+            return description.strip()[:500]
+        raw_input = tool_call.get("rawInput")
+        if isinstance(raw_input, dict):
+            for key in ("command", "cmd", "script", "path", "filePath", "file_path", "url"):
+                val = raw_input.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()[:500]
+            serialized = json.dumps(raw_input, ensure_ascii=False)
+            return serialized[:500] if serialized != "{}" else ""
+        if isinstance(raw_input, str) and raw_input.strip():
+            return raw_input.strip()[:500]
+        return ""
+
+    async def _handle_permission_request(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        session_id = str(params.get("sessionId") or "")
+        options_raw = params.get("options")
+        options: List[Dict[str, Any]] = (
+            [opt for opt in options_raw if isinstance(opt, dict)] if isinstance(options_raw, list) else []
+        )
+        raw_tool_call = params.get("toolCall")
+        tool_call_dict = raw_tool_call if isinstance(raw_tool_call, dict) else {}
+        raw_subject = params.get("subject")
+        subject_dict = raw_subject if isinstance(raw_subject, dict) else None
+
+        enriched_call, changed_paths = self._enrich_permission_tool_call(session_id, tool_call_dict)
+        scope_key = self._session_to_scope.get(session_id) or self.scope_key_for("")
+        chat_id = self.chat_id_for_scope(scope_key)
+        cwd = self._remote_cwd or str(self.service.workspace)
+        policy = self.service.config.acp_permission_policy
+
+        disposition, within_ws = evaluate_permission_policy(
+            policy,
+            enriched_call,
+            subject=subject_dict,
+            changed_paths=changed_paths,
+            cwd=cwd,
+            session_grants=self._session_permission_grants.get(session_id),
+            session_denials=self._session_permission_denials.get(session_id),
+        )
+        if disposition == "allow":
+            return pick_permission_option(options, "allow_once")
+        if disposition == "deny":
+            return pick_permission_option(options, "reject_once")
+
+        # 交互审批模式：登记挂起卡片并在 WebUI 等待人工决定，同时暂停该会话的静音超时。
+        request_id = uuid4().hex
+        tool_kind = resolve_tool_kind(enriched_call, subject=subject_dict)
+        title = str(
+            params.get("title")
+            or enriched_call.get("title")
+            or enriched_call.get("name")
+            or enriched_call.get("toolCallId")
+            or tool_kind
+        ).strip()
+        detail = self._format_permission_detail(enriched_call, params)
+        paths_list = changed_paths if isinstance(changed_paths, list) else []
+        paths_unknown = changed_paths == "unknown"
+
+        future: asyncio.Future[PermissionDecision] = asyncio.get_running_loop().create_future()
+        self._permission_waiters[request_id] = (scope_key, future)
+        self.tracker.add_pending_permission(
+            request_id=request_id,
+            scope_key=scope_key,
+            chat_id=chat_id,
+            session_id=session_id,
+            tool_call_id=str(enriched_call.get("toolCallId") or ""),
+            tool_kind=tool_kind,
+            title=title,
+            detail=detail,
+            changed_paths=paths_list,
+            paths_unknown=paths_unknown,
+            within_workspace=within_ws,
+            options=options,
+        )
+        self._pulse_prompt_activity(scope_key)
+        try:
+            decision = await future
+        except asyncio.CancelledError:
+            return {"outcome": {"outcome": "cancelled"}}
+        finally:
+            self._permission_waiters.pop(request_id, None)
+            self.tracker.remove_pending_permission(request_id)
+            self._pulse_prompt_activity(scope_key)
+
+        grant_key = permission_grant_key(enriched_call, subject=subject_dict)
+        if decision == "allow_always" and session_id:
+            self._session_permission_grants.setdefault(session_id, set()).add(grant_key)
+        elif decision == "reject_always" and session_id:
+            self._session_permission_denials.setdefault(session_id, set()).add(grant_key)
+        return pick_permission_option(options, decision)
+
+    def resolve_permission(self, request_id: str, decision: PermissionDecision) -> Dict[str, Any]:
+        """响应一条挂起的 ACP 工具权限请求。"""
+        entry = self._permission_waiters.get(request_id)
+        if entry is None:
+            raise ValueError("该权限审批请求不存在或已处理。")
+        scope_key, future = entry
+        if future.done():
+            raise ValueError("该权限审批请求已完成。")
+        future.set_result(decision)
+        self.tracker.remove_pending_permission(request_id)
+        return {
+            "resolved": True,
+            "request_id": request_id,
+            "decision": decision,
+            "scope_key": scope_key,
+            "chat_id": self.chat_id_for_scope(scope_key),
+        }
+
+    def _cancel_scope_permissions(self, scope_key: str) -> None:
+        for req_id, (req_scope, future) in list(self._permission_waiters.items()):
+            if req_scope != scope_key:
+                continue
+            self._permission_waiters.pop(req_id, None)
+            if not future.done():
+                future.cancel()
+        self.tracker.clear_scope_permissions(scope_key)
+
+    def _cancel_all_permissions(self) -> None:
+        for req_id, (_req_scope, future) in list(self._permission_waiters.items()):
+            self._permission_waiters.pop(req_id, None)
+            if not future.done():
+                future.cancel()
+            self.tracker.remove_pending_permission(req_id)
+
+    async def set_session_mode(self, scope_key: str, mode_id: str) -> Dict[str, Any]:
+        """向外部 ACP 会话发送 session/set_mode 并刷新本地模式状态。"""
+        connection = self.connection
+        session_id = self._open_sessions.get(scope_key)
+        if connection is None or connection.failure is not None or not session_id:
+            raise ValueError("目标聊天尚未建立活动的外部 ACP 会话。")
+        await connection.request(
+            "session/set_mode",
+            {"sessionId": session_id, "modeId": mode_id},
+            self.config.acp_timeout,
+        )
+        self.tracker.update_current_mode(scope_key, mode_id)
+        return {
+            "updated": True,
+            "scope_key": scope_key,
+            "chat_id": self.chat_id_for_scope(scope_key),
+            "session_id": session_id,
+            "mode_id": mode_id,
+        }
+
+    async def set_session_config(
+        self,
+        scope_key: str,
+        config_id: str,
+        value: Union[str, bool],
+    ) -> Dict[str, Any]:
+        """向外部 ACP 会话发送 session/set_config_option 并刷新配置选项状态。"""
+        connection = self.connection
+        session_id = self._open_sessions.get(scope_key)
+        if connection is None or connection.failure is not None or not session_id:
+            raise ValueError("目标聊天尚未建立活动的外部 ACP 会话。")
+        payload: Dict[str, Any] = {
+            "sessionId": session_id,
+            "configId": config_id,
+            "value": value,
+        }
+        if isinstance(value, bool):
+            payload["type"] = "boolean"
+        resp = await connection.request("session/set_config_option", payload, self.config.acp_timeout)
+        if isinstance(resp, dict) and isinstance(resp.get("configOptions"), list):
+            updated_options = self.tracker.set_session_config_options(scope_key, resp["configOptions"])
+        else:
+            self.tracker.update_config_option_value(scope_key, config_id, value)
+            updated_options = []
+        return {
+            "updated": True,
+            "scope_key": scope_key,
+            "chat_id": self.chat_id_for_scope(scope_key),
+            "session_id": session_id,
+            "config_id": config_id,
+            "value": value,
+            "config_options": updated_options,
+        }
+
     async def _update(self, params: Dict[str, Any]) -> None:
         session_id = params.get("sessionId")
         if not isinstance(session_id, str):
@@ -511,6 +770,10 @@ class AcpAgent:
                 self.tracker.clear_plan(scope_key)
             elif kind == "usage_update":
                 self.tracker.note_usage(scope_key, update)
+            elif kind == "current_mode_update" and isinstance(update.get("currentModeId"), str):
+                self.tracker.update_current_mode(scope_key, update["currentModeId"])
+            elif kind == "config_option_update" and isinstance(update.get("configOptions"), list):
+                self.tracker.set_session_config_options(scope_key, update["configOptions"])
             return
 
         if kind in {"agent_message_chunk", "agent_thought_chunk", "agent_message", "agent_thought"}:
@@ -553,6 +816,7 @@ class AcpAgent:
                 await self.history.append(record)
         elif kind in {"tool_call", "tool_call_update"}:
             self._pulse_prompt_activity(scope_key)
+            self._record_tracked_tool_call(session_id, update)
             status = update.get("status", "pending")
             title = update.get("title", update["toolCallId"])
             self.tracker.note_tool_update(scope_key, title=title, status=status)
@@ -606,6 +870,10 @@ class AcpAgent:
         elif kind == "usage_update":
             # usage_update 属于统计元数据，不重置无进展看门狗。
             self.tracker.note_usage(scope_key, update)
+        elif kind == "current_mode_update" and isinstance(update.get("currentModeId"), str):
+            self.tracker.update_current_mode(scope_key, update["currentModeId"])
+        elif kind == "config_option_update" and isinstance(update.get("configOptions"), list):
+            self.tracker.set_session_config_options(scope_key, update["configOptions"])
         elif kind in ACP_PROMPT_ACTIVITY_UPDATES:
             self.tracker.note_activity(scope_key)
             self._pulse_prompt_activity(scope_key)
@@ -617,6 +885,7 @@ class AcpAgent:
         activity_event: asyncio.Event,
         turn_timeout: float,
         idle_timeout: float,
+        idle_paused: Optional[Callable[[], bool]] = None,
     ) -> Tuple[Any, Optional[str]]:
         """等待单轮 session/prompt 完成，同时监测总超时与基于真实进展的静音看门狗。"""
         if turn_timeout <= 0 and idle_timeout <= 0:
@@ -629,7 +898,10 @@ class AcpAgent:
             if turn_deadline is not None and now >= turn_deadline:
                 return None, "turn"
             if idle_deadline is not None and now >= idle_deadline:
-                return None, "idle"
+                if idle_paused is not None and idle_paused():
+                    idle_deadline = now + idle_timeout
+                else:
+                    return None, "idle"
             waits: List[float] = []
             if turn_deadline is not None:
                 waits.append(max(0.0, turn_deadline - now))
@@ -657,10 +929,14 @@ class AcpAgent:
             if turn_deadline is not None and now_after >= turn_deadline:
                 return None, "turn"
             if idle_deadline is not None and now_after >= idle_deadline:
+                if idle_paused is not None and idle_paused():
+                    idle_deadline = now_after + idle_timeout
+                    continue
                 return None, "idle"
         return task.result(), None
 
     async def _cancel_prompt(self, scope_key: str, session_id: str, prompt: asyncio.Task[Any]) -> None:
+        self._cancel_scope_permissions(scope_key)
         connection = self.connection
         if connection is None:
             raise RuntimeError("ACP 连接未就绪")
@@ -783,6 +1059,7 @@ class AcpAgent:
                     activity_event=activity_event,
                     turn_timeout=turn_timeout,
                     idle_timeout=idle_timeout,
+                    idle_paused=lambda sk=scope_key: self.tracker.has_pending_permissions(sk),
                 )
                 if timeout_reason is not None:
                     try:
@@ -909,6 +1186,11 @@ class AcpAgent:
                         stored = removed.get("session_id")
                         if isinstance(stored, str):
                             previous_sid = stored
+            self._cancel_scope_permissions(scope_key)
+            if previous_sid is not None:
+                self._tracked_tool_calls.pop(previous_sid, None)
+                self._session_permission_grants.pop(previous_sid, None)
+                self._session_permission_denials.pop(previous_sid, None)
             self.pending_turns.pop(scope_key, None)
             self.tracker.clear_scope(scope_key)
             if (
@@ -941,9 +1223,13 @@ class AcpAgent:
             open_sids = list(self._open_sessions.values())
             if self._connected_session_id and self._connected_session_id not in open_sids:
                 open_sids.append(self._connected_session_id)
+            self._cancel_all_permissions()
             self._open_sessions.clear()
             self._session_to_scope.clear()
             self._active_scopes.clear()
+            self._tracked_tool_calls.clear()
+            self._session_permission_grants.clear()
+            self._session_permission_denials.clear()
             self._connected_session_id = None
             self._mount = None
             self.connection, self.mcp = None, None
