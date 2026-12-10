@@ -34,7 +34,7 @@ function buildSnapshot(): AgentEventsResponse {
         items: [
           {
             item_type: 'AssistantMessageItem',
-            parts: [{ type: 'text', text: 'Alpha 调研进度' }],
+            parts: [{ type: 'text', text: '### Alpha 调研进度\n\n- **核心结论**：`verified`' }],
           },
         ],
       },
@@ -270,7 +270,9 @@ describe('AgentWorkspace', () => {
     fireEvent.keyDown(allTab, { key: 'ArrowRight' })
     const alphaTab = screen.getByRole('tab', { name: /群聊 Alpha/ })
     expect(alphaTab).toHaveAttribute('aria-selected', 'true')
-    expect(screen.getByText('Alpha 调研进度')).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Alpha 调研进度' })).toBeInTheDocument()
+    expect(screen.getByText('核心结论').tagName).toBe('STRONG')
+    expect(screen.getByText('verified').tagName).toBe('CODE')
     expect(screen.queryByText('拉取资料')).not.toBeInTheDocument()
 
     // 校验实时权限审批卡片（含超出工作区警示）与审批按钮

@@ -18,6 +18,7 @@ import {
 import { type KeyboardEvent, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { MarkdownRenderer } from '@/components/markdown-renderer'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -228,6 +229,15 @@ function HistoryItem({ item }: { item: AgentEvent['items'][number] }) {
           {text}
         </p>
       </details>
+    )
+  }
+  if (item.item_type === 'AssistantMessageItem') {
+    return (
+      <MarkdownRenderer
+        content={text}
+        untrusted
+        className="text-sm leading-7 break-words [&>*:first-child]:mt-0 [&>*:last-child]:mb-0 [&_h1]:text-lg [&_h2]:text-base [&_h3]:text-sm [&_h4]:text-sm"
+      />
     )
   }
   return <div className="text-sm leading-7 break-words whitespace-pre-wrap">{text}</div>
