@@ -16,6 +16,12 @@ export interface AgentUsageSummary {
   context_size?: number
 }
 
+export type AgentPermissionPolicy =
+  | 'approval_required'
+  | 'auto_accept_edits'
+  | 'auto'
+  | 'full_access'
+
 export type AgentPermissionDecision =
   | 'allow_once'
   | 'allow_always'
@@ -140,6 +146,7 @@ export interface AgentEventsResponse {
   history_next_index?: number
   history_reset?: boolean
   session_scope?: 'per_chat' | 'shared'
+  permission_policy?: AgentPermissionPolicy
   max_concurrent_turns?: number
   active_turns_count?: number
   sessions?: AgentSessionSummary[]
@@ -231,6 +238,7 @@ export const agentApi = {
       chat_name: string
       session_id: string
       mode_id: string
+      config_options?: AgentConfigOption[]
     }>(`${root}/sessions/mode`, {
       body: { scope_key: scopeKey, mode_id: modeId },
       signal,
@@ -249,7 +257,8 @@ export const agentApi = {
       session_id: string
       config_id: string
       value: string | boolean
-      config_options: AgentConfigOption[]
+      config_options?: AgentConfigOption[]
+      mode_id?: string
     }>(`${root}/sessions/config`, {
       body: { scope_key: scopeKey, config_id: configId, value },
       signal,

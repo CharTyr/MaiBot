@@ -653,7 +653,15 @@
       "rejectAlways": "Always Deny",
       "outsideWorkspace": "Outside workspace",
       "sessionMode": "Mode",
-      "sessionControls": "Session Controls"
+      "sessionControls": "Session Controls",
+      "policyApprovalRequired": "Supervised",
+      "policyApprovalRequiredDesc": "Ask before commands and file changes.",
+      "policyAutoAcceptEdits": "Auto-accept edits",
+      "policyAutoAcceptEditsDesc": "Auto-approve edits, ask before other actions.",
+      "policyAuto": "Auto",
+      "policyAutoDesc": "Supported providers approve routine actions; others still ask.",
+      "policyFullAccess": "Full access",
+      "policyFullAccessDesc": "Allow commands and edits without prompts."
     },
     "setupTrial": {
       "title": "Try chatting with the bot",

@@ -1,8 +1,12 @@
 """外接 ACP Agent 连接配置。"""
 
-from typing import Dict, List, Literal
+from typing import Annotated, Dict, List, Literal
+
+from pydantic import BeforeValidator
 
 from src.config.config_base import ConfigBase, Field
+
+from .policy import PermissionPolicyMode, normalize_permission_policy
 
 
 class AgentConfig(ConfigBase):
@@ -189,20 +193,19 @@ class AgentConfig(ConfigBase):
     )
     """单轮执行期间允许连续无真实进展（正文、思考、工具调用、计划变更）的最长静音时间；0 表示关闭静音看门狗。"""
 
-    acp_permission_policy: Literal["always_allow", "allow_once", "ask", "read_only", "deny"] = Field(
-        default="always_allow",
+    acp_permission_policy: Annotated[PermissionPolicyMode, BeforeValidator(normalize_permission_policy)] = Field(
+        default="full_access",
         json_schema_extra={
             "label": {"zh_CN": "ACP 工具权限策略"},
             "x-widget": "select",
-            "options": ["always_allow", "allow_once", "ask", "read_only", "deny"],
+            "options": ["approval_required", "auto_accept_edits", "auto", "full_access"],
             "x-option-labels": {
-                "always_allow": "自动始终放行（默认）",
-                "allow_once": "每次单次放行",
-                "ask": "写/执行前需审批",
-                "read_only": "仅放行只读",
-                "deny": "全部拒绝",
+                "approval_required": "需审批（执行命令和修改文件前询问）",
+                "auto_accept_edits": "自动接受编辑（自动批准编辑，其他操作前询问）",
+                "auto": "自动（支持此模式的提供方自动批准常规操作，其他仍会询问）",
+                "full_access": "完全访问（允许执行命令和编辑，无需确认）",
             },
             "advanced": True,
         },
     )
-    """控制外部 Agent 请求 session/request_permission 时的审批策略：always_allow 默认优先选择 allow_always 放行（无该选项时回退 allow_once）；allow_once 每次仅单次授权；ask 对只读自动放行、对写/删/执行在 WebUI 弹出实时审批卡片；read_only 仅放行只读并拒绝其余请求；deny 拒绝所有权限请求。"""
+    """参考 T3 Code 的四档审批模式：approval_required（需审批）在执行命令和修改文件前询问；auto_accept_edits（自动接受编辑）自动批准工作区内编辑，其他操作前询问；auto（自动）优先协商对端原生 auto 模式自动批准常规操作，不支持或上报的请求仍询问；full_access（完全访问，默认）允许执行命令和编辑无需确认。兼容 always_allow/allow/ask 及连字符别名。"""

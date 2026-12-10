@@ -114,11 +114,10 @@ Desktop 重启后桥接端口和令牌可能改变，需要更新隧道和 manif
 
 独立 Agent 支持面向多款 ACP Agent 的权限治理与传输自适应：
 
-- `acp_permission_policy`：控制外部 Agent 发起 `session/request_permission` 时的策略（默认 `always_allow`）：
-  - `always_allow`：自动放行并优先选择 `allow_always`（外部 Agent 未提供该选项时回退 `allow_once`），避免连续工具调用重复打断。
-  - `allow_once`：每次仅放行单次授权（`allow_once`），不创建外部持久授权。
-  - `ask`：对 `read`/`search`/`think` 等只读工具自动放行，对写文件、删除、移动与命令执行在 WebUI 弹出实时审批卡片（支持「仅本次允许 / 本会话始终允许 / 拒绝」并通过 `POST /api/webui/agent/permissions/respond` 响应）；对文件修改同时进行基于 `realpath` 的工作区边界校验，超出工作区或路径不可校验时显式告警且不自动继承会话宽授权；审批等待期间暂停该会话的无进展静音超时。
-  - `read_only`：仅自动放行只读工具，拒绝所有写入与执行请求。
-  - `deny`：拒绝所有权限请求。
+- `acp_permission_policy`：参考 T3 Code 的四档权限审批模式（默认 `full_access`，同时兼容历史别名 `always_allow`/`allow`/`ask` 及连字符写法）：
+  - `approval_required`（需审批）：执行命令和修改文件前询问。仅对纯只读工具（`read`/`search`/`think` 且无写/执行证据）自动单次放行；写文件、删除、移动、命令执行与其他操作均在 WebUI 弹出实时审批卡片（支持按对端提供的 `optionId` 响应，并通过 `POST /api/webui/agent/permissions/respond` 回传），审批等待期间暂停无进展静音超时。
+  - `auto_accept_edits`（自动接受编辑）：自动批准编辑，其他操作前询问。除纯只读工具外，对全部变更路径均通过 `realpath` 核验严格位于本机工作区内且无执行/终端证据的文件修改（`edit`/`delete`/`move`）自动单次放行（绝不静默提权为 `allow_always`）；工作区外编辑、远程工作区或不可校验路径、命令执行与其他操作前均询问。
+  - `auto`（自动）：支持此模式的提供方会自动批准常规操作，其他提供方仍会询问。会话建立时若外部 Agent 在 `modes` 或 `configOptions` 中公布了原生 `auto` 模式则自动切入（不支持或拒绝时静默跳过）；对端仍上报的权限请求除纯只读外均交由 WebUI 人工询问。
+  - `full_access`（完全访问，默认）：允许执行命令和编辑，无需确认。所有 `session/request_permission` 自动放行并优先选择 `allow_always`（无该选项时回退 `allow_once`）。
 - 动态模式与配置协商：自动读取外部 Agent 返回的 `modes` 与 `configOptions`（并对重复暴露的模式项去重），实时跟踪 `current_mode_update` / `config_option_update`，可在 WebUI 中通过 `POST /api/webui/agent/sessions/mode` 与 `POST /api/webui/agent/sessions/config` 动态切换会话模式、思考深度或布尔开关。
 - MCP 传输自动降级与认证提示：当外部 Agent 声明 `mcpCapabilities.http = true` 时直接挂载本机 Streamable HTTP MCP；未声明 HTTP MCP 能力的本机 ACP Agent（如仅支持 stdio MCP 的 CLI）会自动启用内置 stdio↔HTTP 桥接（`python -m src.agent.mcp_stdio_bridge`，经环境变量传递地址与令牌，不暴露在命令行参数中）；配置 `acp_remote_cwd` 的远程连接仍要求对端支持 HTTP MCP。对标准 ACP `-32000`（`auth_required`）错误会自动结合 `authMethods` 输出中文登录指引。

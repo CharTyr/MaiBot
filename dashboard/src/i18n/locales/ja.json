@@ -653,7 +653,15 @@
       "rejectAlways": "常に拒否",
       "outsideWorkspace": "ワークスペース外",
       "sessionMode": "モード",
-      "sessionControls": "セッション設定"
+      "sessionControls": "セッション設定",
+      "policyApprovalRequired": "承認が必要",
+      "policyApprovalRequiredDesc": "コマンド実行やファイル変更の前に確認します。",
+      "policyAutoAcceptEdits": "編集を自動承認",
+      "policyAutoAcceptEditsDesc": "編集を自動承認し、その他の操作は確認します。",
+      "policyAuto": "自動",
+      "policyAutoDesc": "対応プロバイダーは通常操作を自動承認し、その他は確認します。",
+      "policyFullAccess": "フルアクセス",
+      "policyFullAccessDesc": "確認なしでコマンド実行と編集を許可します。"
     },
     "setupTrial": {
       "title": "麦麦と話してみましょう",

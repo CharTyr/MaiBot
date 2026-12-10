@@ -64,6 +64,7 @@ function buildSnapshot(): AgentEventsResponse {
     pending: true,
     backend: 'acp',
     session_scope: 'per_chat',
+    permission_policy: 'auto_accept_edits',
     max_concurrent_turns: 2,
     active_turns_count: 1,
     sessions: [
@@ -232,7 +233,6 @@ function makeMockApi(): AgentApi {
       session_id: 'ext-1',
       config_id: 'thought_level',
       value: 'high',
-      config_options: [],
     }),
   }
 }
@@ -252,6 +252,9 @@ describe('AgentWorkspace', () => {
     })
     expect(screen.getByRole('tab', { name: /私聊 Beta/ })).toBeInTheDocument()
     expect(screen.getByText('chat.agent.concurrencyBadge 1/2')).toBeInTheDocument()
+    const policyBadge = screen.getByText('chat.agent.policyAutoAcceptEdits')
+    expect(policyBadge).toBeInTheDocument()
+    expect(policyBadge).toHaveAttribute('title', 'chat.agent.policyAutoAcceptEditsDesc')
     expect(screen.getByText('检索来源')).toBeInTheDocument()
     expect(screen.getByText('交叉核对')).toBeInTheDocument()
     expect(screen.getByText('web_fetch')).toBeInTheDocument()
@@ -430,5 +433,218 @@ describe('AgentWorkspace', () => {
     await waitFor(() => {
       expect(api.message).toHaveBeenCalledWith('发往当前视图的消息', '')
     })
+  })
+
+  it('keeps server-confirmed mode_id and config values instead of reverting to stale manual selections', async () => {
+    const snap = buildSnapshot()
+    snap.sessions![0].modes = {
+      current_mode_id: 'auto',
+      available_modes: [
+        { id: 'ask', name: '询问模式' },
+        { id: 'auto', name: '自动模式' },
+      ],
+    }
+    snap.sessions![0].config_options = [
+      {
+        id: 'approval_mode',
+        name: '审批模式',
+        category: 'mode',
+        type: 'select',
+        current_value: 'auto',
+        options: [
+          { value: 'ask', name: '询问' },
+          { value: 'auto', name: '自动' },
+        ],
+      },
+      {
+        id: 'thought_level',
+        name: '思考深度',
+        category: 'thought_level',
+        type: 'select',
+        current_value: 'high',
+        options: [
+          { value: 'low', name: '低' },
+          { value: 'high', name: '高' },
+        ],
+      },
+    ]
+
+    const api = makeMockApi()
+    api.events = vi.fn().mockResolvedValue(snap)
+    api.setSessionMode = vi.fn().mockResolvedValue({
+      updated: true,
+      scope_key: 'chat_a',
+      chat_id: 'chat_a',
+      chat_name: '群聊 Alpha',
+      session_id: 'ext-1',
+      mode_id: 'auto',
+    })
+    api.setSessionConfig = vi
+      .fn()
+      .mockResolvedValueOnce({
+        updated: true,
+        scope_key: 'chat_a',
+        chat_id: 'chat_a',
+        chat_name: '群聊 Alpha',
+        session_id: 'ext-1',
+        config_id: 'approval_mode',
+        value: 'auto',
+      })
+      .mockResolvedValueOnce({
+        updated: true,
+        scope_key: 'chat_a',
+        chat_id: 'chat_a',
+        chat_name: '群聊 Alpha',
+        session_id: 'ext-1',
+        config_id: 'thought_level',
+        value: 'high',
+        config_options: [
+          ...snap.sessions![0].config_options!.slice(0, 1),
+          {
+            ...snap.sessions![0].config_options![1],
+            current_value: 'high',
+          },
+        ],
+      })
+
+    render(<AgentWorkspace api={api} titleKey="sidebar.menu.agent" />)
+    await waitFor(() => {
+      expect(screen.getByRole('tab', { name: /群聊 Alpha/ })).toBeInTheDocument()
+    })
+    fireEvent.click(screen.getByRole('tab', { name: /群聊 Alpha/ }))
+
+    const modeSelect = screen.getByLabelText('chat.agent.sessionMode') as HTMLSelectElement
+    expect(modeSelect.value).toBe('auto')
+    fireEvent.change(modeSelect, { target: { value: 'ask' } })
+    await waitFor(() => {
+      expect(api.setSessionMode).toHaveBeenCalledWith('chat_a', 'ask')
+    })
+    await waitFor(() => {
+      expect((screen.getByLabelText('chat.agent.sessionMode') as HTMLSelectElement).value).toBe(
+        'auto'
+      )
+    })
+
+    const approvalSelect = screen.getByLabelText('审批模式') as HTMLSelectElement
+    expect(approvalSelect.value).toBe('auto')
+    fireEvent.change(approvalSelect, { target: { value: 'ask' } })
+    await waitFor(() => {
+      expect(api.setSessionConfig).toHaveBeenCalledWith('chat_a', 'approval_mode', 'ask')
+    })
+    await waitFor(() => {
+      expect((screen.getByLabelText('审批模式') as HTMLSelectElement).value).toBe('auto')
+    })
+
+    const thoughtSelect = screen.getByLabelText('思考深度') as HTMLSelectElement
+    fireEvent.change(thoughtSelect, { target: { value: 'low' } })
+    await waitFor(() => {
+      expect(api.setSessionConfig).toHaveBeenCalledWith('chat_a', 'thought_level', 'low')
+    })
+    await waitFor(() => {
+      expect((screen.getByLabelText('思考深度') as HTMLSelectElement).value).toBe('high')
+    })
+  })
+
+  it('removes dropped config options and clears controls when server returns explicit empty config_options', async () => {
+    const snap = buildSnapshot()
+    snap.sessions![0].modes = {
+      current_mode_id: 'code',
+      available_modes: [
+        { id: 'code', name: '编码模式' },
+        { id: 'plan', name: '规划模式' },
+      ],
+    }
+    snap.sessions![0].config_options = [
+      {
+        id: 'model',
+        name: '模型',
+        category: 'model',
+        type: 'select',
+        current_value: 'pro',
+        options: [
+          { value: 'pro', name: 'Pro' },
+          { value: 'mini', name: 'Mini' },
+        ],
+      },
+      {
+        id: 'thought_level',
+        name: '思考深度',
+        category: 'thought_level',
+        type: 'select',
+        current_value: 'high',
+        options: [
+          { value: 'low', name: '低' },
+          { value: 'high', name: '高' },
+        ],
+      },
+    ]
+
+    const api = makeMockApi()
+    api.events = vi.fn().mockResolvedValue(snap)
+    api.setSessionConfig = vi
+      .fn()
+      .mockResolvedValueOnce({
+        updated: true,
+        scope_key: 'chat_a',
+        chat_id: 'chat_a',
+        chat_name: '群聊 Alpha',
+        session_id: 'ext-1',
+        config_id: 'model',
+        value: 'mini',
+        config_options: [
+          {
+            ...snap.sessions![0].config_options![0],
+            current_value: 'mini',
+          },
+        ],
+      })
+      .mockResolvedValueOnce({
+        updated: true,
+        scope_key: 'chat_a',
+        chat_id: 'chat_a',
+        chat_name: '群聊 Alpha',
+        session_id: 'ext-1',
+        config_id: 'model',
+        value: 'pro',
+        config_options: [],
+      })
+    api.setSessionMode = vi.fn().mockResolvedValue({
+      updated: true,
+      scope_key: 'chat_a',
+      chat_id: 'chat_a',
+      chat_name: '群聊 Alpha',
+      session_id: 'ext-1',
+      mode_id: 'plan',
+      config_options: [],
+    })
+
+    render(<AgentWorkspace api={api} titleKey="sidebar.menu.agent" />)
+    await waitFor(() => {
+      expect(screen.getByRole('tab', { name: /群聊 Alpha/ })).toBeInTheDocument()
+    })
+    fireEvent.click(screen.getByRole('tab', { name: /群聊 Alpha/ }))
+    expect(screen.getByLabelText('思考深度')).toBeInTheDocument()
+
+    // 1. 切换模型后后端返回只含 [model] 的全量列表，thought_level 必须消失
+    fireEvent.change(screen.getByLabelText('模型'), { target: { value: 'mini' } })
+    await waitFor(() => {
+      expect(screen.queryByLabelText('思考深度')).not.toBeInTheDocument()
+    })
+    expect((screen.getByLabelText('模型') as HTMLSelectElement).value).toBe('mini')
+
+    // 2. 后端返回显式空数组 [] 时必须清空全部配置项控件
+    fireEvent.change(screen.getByLabelText('模型'), { target: { value: 'pro' } })
+    await waitFor(() => {
+      expect(screen.queryByLabelText('模型')).not.toBeInTheDocument()
+    })
+
+    // 3. 模式切换回执带显式 [] 同样保持清空
+    fireEvent.change(screen.getByLabelText('chat.agent.sessionMode'), { target: { value: 'plan' } })
+    await waitFor(() => {
+      expect((screen.getByLabelText('chat.agent.sessionMode') as HTMLSelectElement).value).toBe(
+        'plan'
+      )
+    })
+    expect(screen.queryByLabelText('模型')).not.toBeInTheDocument()
   })
 })

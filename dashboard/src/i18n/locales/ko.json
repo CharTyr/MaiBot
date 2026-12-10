@@ -770,7 +770,15 @@
       "rejectAlways": "항상 거부",
       "outsideWorkspace": "워크스페이스 외부",
       "sessionMode": "모드",
-      "sessionControls": "세션 설정"
+      "sessionControls": "세션 설정",
+      "policyApprovalRequired": "승인 필요",
+      "policyApprovalRequiredDesc": "명령 실행 및 파일 수정 전에 확인합니다.",
+      "policyAutoAcceptEdits": "편집 자동 수락",
+      "policyAutoAcceptEditsDesc": "편집은 자동 승인하고 기타 작업 전에 확인합니다.",
+      "policyAuto": "자동",
+      "policyAutoDesc": "지원하는 제공자는 일반 작업을 자동 승인하며, 그 외에는 확인합니다.",
+      "policyFullAccess": "전체 액세스",
+      "policyFullAccessDesc": "확인 없이 명령 실행 및 편집을 허용합니다."
     }
   },
   "layout": {

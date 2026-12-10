@@ -7,11 +7,15 @@ import {
   Clock3,
   ListChecks,
   Loader2,
+  Lock,
   MessageSquare,
   Pause,
+  PenLine,
   Play,
   RotateCcw,
   Send,
+  ShieldCheck,
+  ShieldOff,
   Square,
   Wrench,
 } from 'lucide-react'
@@ -39,6 +43,7 @@ import {
   type AgentEvent,
   type AgentPendingPermission,
   type AgentPermissionDecision,
+  type AgentPermissionPolicy,
   type AgentPlanEntry,
   type AgentSessionSummary,
   type AgentTaskSummary,
@@ -105,6 +110,42 @@ function formatElapsed(seconds: number | null): string {
   const mins = Math.floor(seconds / 60)
   const rem = Math.round(seconds % 60)
   return `${mins}m${rem}s`
+}
+
+const VALID_PERMISSION_POLICIES = new Set<AgentPermissionPolicy>([
+  'approval_required',
+  'auto_accept_edits',
+  'auto',
+  'full_access',
+])
+
+function permissionPolicyMeta(policy: AgentPermissionPolicy, t: (key: string) => string) {
+  if (policy === 'approval_required') {
+    return {
+      Icon: Lock,
+      label: t('chat.agent.policyApprovalRequired'),
+      description: t('chat.agent.policyApprovalRequiredDesc'),
+    }
+  }
+  if (policy === 'auto_accept_edits') {
+    return {
+      Icon: PenLine,
+      label: t('chat.agent.policyAutoAcceptEdits'),
+      description: t('chat.agent.policyAutoAcceptEditsDesc'),
+    }
+  }
+  if (policy === 'auto') {
+    return {
+      Icon: ShieldCheck,
+      label: t('chat.agent.policyAuto'),
+      description: t('chat.agent.policyAutoDesc'),
+    }
+  }
+  return {
+    Icon: ShieldOff,
+    label: t('chat.agent.policyFullAccess'),
+    description: t('chat.agent.policyFullAccessDesc'),
+  }
 }
 
 function resolveScopeLabel(
@@ -283,6 +324,7 @@ function AgentHistory({
   const [queuedTasks, setQueuedTasks] = useState<AgentTaskSummary[]>([])
   const [pendingPermissions, setPendingPermissions] = useState<AgentPendingPermission[]>([])
   const [sessionScope, setSessionScope] = useState<'per_chat' | 'shared'>('per_chat')
+  const [permissionPolicy, setPermissionPolicy] = useState<AgentPermissionPolicy | null>(null)
   const [maxConcurrent, setMaxConcurrent] = useState(1)
   const [activeTurnsCount, setActiveTurnsCount] = useState(0)
   const [error, setError] = useState('')
@@ -336,6 +378,12 @@ function AgentHistory({
           if (result.queued_tasks) setQueuedTasks(result.queued_tasks)
           if (result.pending_permissions) setPendingPermissions(result.pending_permissions)
           if (result.session_scope) setSessionScope(result.session_scope)
+          if (
+            result.permission_policy &&
+            VALID_PERMISSION_POLICIES.has(result.permission_policy)
+          ) {
+            setPermissionPolicy(result.permission_policy)
+          }
           if (typeof result.max_concurrent_turns === 'number') {
             setMaxConcurrent(result.max_concurrent_turns)
           }
@@ -538,12 +586,20 @@ function AgentHistory({
     setActionBusy(true)
     try {
       const result = await api.setSessionMode(scopeKey, modeId)
+      const effectiveModeId = result.mode_id || modeId
       onUpdateSessions((current) =>
         current.map((session) =>
           session.scope_key === scopeKey &&
-          session.modes &&
           (!result.session_id || session.external_session_id === result.session_id)
-            ? { ...session, modes: { ...session.modes, current_mode_id: modeId } }
+            ? {
+                ...session,
+                ...(session.modes
+                  ? { modes: { ...session.modes, current_mode_id: effectiveModeId } }
+                  : {}),
+                ...(Array.isArray(result.config_options)
+                  ? { config_options: result.config_options }
+                  : {}),
+              }
             : session
         )
       )
@@ -563,17 +619,23 @@ function AgentHistory({
     setActionBusy(true)
     try {
       const result = await api.setSessionConfig(scopeKey, configId, value)
+      const effectiveValue = result.value ?? value
       onUpdateSessions((current) =>
         current.map((session) => {
           if (session.scope_key !== scopeKey) return session
           if (result.session_id && session.external_session_id !== result.session_id) return session
-          if (result.config_options && result.config_options.length > 0) {
-            return { ...session, config_options: result.config_options }
+          const nextModes =
+            result.mode_id && session.modes
+              ? { ...session.modes, current_mode_id: result.mode_id }
+              : session.modes
+          if (Array.isArray(result.config_options)) {
+            return { ...session, modes: nextModes, config_options: result.config_options }
           }
           return {
             ...session,
+            modes: nextModes,
             config_options: (session.config_options ?? []).map((opt) =>
-              opt.id === configId ? { ...opt, current_value: value } : opt
+              opt.id === configId ? { ...opt, current_value: effectiveValue } : opt
             ),
           }
         })
@@ -600,6 +662,20 @@ function AgentHistory({
             ? t('chat.agent.scopePerChat')
             : t('chat.agent.scopeShared')}
         </Badge>
+        {permissionPolicy && (() => {
+          const { Icon, label, description } = permissionPolicyMeta(permissionPolicy, t)
+          return (
+            <Badge
+              variant="outline"
+              title={description}
+              data-permission-policy={permissionPolicy}
+              className="gap-1"
+            >
+              <Icon aria-hidden="true" className="size-3" />
+              {label}
+            </Badge>
+          )
+        })()}
         {(maxConcurrent > 1 || activeTurnsCount > 0) && (
           <Badge variant="outline" className="tabular-nums">
             {t('chat.agent.concurrencyBadge', {

@@ -622,6 +622,7 @@ class AgentService:
             "error": "" if is_scoped else self.error,
             "agent_state": agent.state if agent is not None else "stopped",
             "session_scope": self.config.session_scope,
+            "permission_policy": self.config.acp_permission_policy,
             "max_concurrent_turns": agent.effective_max_concurrent_turns
             if agent is not None
             else self.config.max_concurrent_turns,

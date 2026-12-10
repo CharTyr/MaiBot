@@ -1046,7 +1046,7 @@ async def test_unacked_cancel_clears_persisted_sid_and_rejects_late_permissions(
         session_scope="per_chat",
         max_concurrent_turns=2,
         acp_timeout=0.08,
-        acp_permission_policy="ask",
+        acp_permission_policy="approval_required",
     )
     service = _make_service(tmp_path, monkeypatch, cfg, chat_names={"chat_a": "失控群", "chat_b": "健康群"})
 

@@ -725,6 +725,42 @@ class AgentTaskTracker:
         scope.config_options = normalized
         return [dict(item) for item in normalized]
 
+    def session_config_options(self, scope_key: str) -> List[Dict[str, Any]]:
+        scope = self._scopes.get(scope_key)
+        if scope is None:
+            return []
+        return [dict(item) for item in scope.config_options]
+
+    def session_mode_metadata(self, scope_key: str) -> Dict[str, Any]:
+        """导出当前作用域已记录的 modes 与 configOptions（ACP 协议字段名格式），供会话恢复期模式核验使用。"""
+        scope = self._scopes.get(scope_key)
+        if scope is None:
+            return {}
+        payload: Dict[str, Any] = {}
+        if scope.modes is not None:
+            payload["modes"] = {
+                "currentModeId": scope.modes.get("current_mode_id", ""),
+                "availableModes": list(scope.modes.get("available_modes", [])),
+            }
+        if scope.config_options:
+            payload["configOptions"] = [
+                {
+                    "id": opt.get("id", ""),
+                    "category": opt.get("category", ""),
+                    "type": opt.get("type", "select"),
+                    "currentValue": opt.get("current_value", ""),
+                    "options": list(opt.get("options", [])),
+                }
+                for opt in scope.config_options
+            ]
+        return payload
+
+    def clear_session_controls(self, scope_key: str) -> None:
+        scope = self._scopes.get(scope_key)
+        if scope is not None:
+            scope.modes = None
+            scope.config_options = []
+
     def update_config_option_value(self, scope_key: str, config_id: str, value: Union[str, bool]) -> bool:
         scope = self._scopes.get(scope_key)
         if scope is None:

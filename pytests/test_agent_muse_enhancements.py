@@ -185,7 +185,15 @@ async def test_acp_agent_dedups_relayed_resource_links_and_handles_defer_mcp_and
             self.open_calls: List[Optional[str]] = []
             self.failure: Optional[Exception] = None
 
-        async def open_session(self, cwd: str, mount: Any, session_id: Optional[str], timeout: float) -> Dict[str, Any]:
+        async def open_session(
+            self,
+            cwd: str,
+            mount: Any,
+            session_id: Optional[str],
+            timeout: float,
+            *,
+            resume_method: str = "resume",
+        ) -> Dict[str, Any]:
             self.open_calls.append(session_id)
             if session_id and self.fail_resume_once:
                 self.fail_resume_once = False
@@ -193,6 +201,9 @@ async def test_acp_agent_dedups_relayed_resource_links_and_handles_defer_mcp_and
             return {"sessionId": session_id or "ext-fresh-1"}
 
         async def select_model(self, cfg: Any, session: Any, sid: str) -> None:
+            return None
+
+        async def close(self, timeout: float = 1.0) -> None:
             return None
 
         async def request(self, method: str, params: Dict[str, Any], timeout: Optional[float] = None) -> Dict[str, Any]:
@@ -239,7 +250,8 @@ async def test_acp_agent_dedups_relayed_resource_links_and_handles_defer_mcp_and
     # Case A: session/resume failure falls back to session/new + [DEFER_MCP] skips host delivery
     conn_defer = _FakeConn("[DEFER_MCP]\n正在后台抓取贴吧，稍后通过 MCP 回传。", fail_resume_once=True)
     agent.connection = conn_defer  # type: ignore[assignment]
-    agent.capabilities = {"sessionCapabilities": {"resume": {}}}
+    agent.capabilities = {"mcpCapabilities": {"http": True}, "sessionCapabilities": {"resume": {}}}
+    agent._mount = {"type": "http", "name": "maibot", "url": "http://127.0.0.1/mcp"}
     agent._remote_cwd = str(ws)
     agent.backend_state["sessions"] = {"chat-defer": {"session_id": "stale-sess-1"}}
 

@@ -2,7 +2,7 @@
 
 from collections import deque
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Set
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 import asyncio
 import contextlib
@@ -906,6 +906,10 @@ class ACPConnection:
         self._win_job: Optional[_WindowsProcessJob] = None
         self._closing: bool = False
         self._write_timeout: float = 30.0
+        self._inbound_seq: int = 0
+        self._active_update_seq: int = 0
+        self._pending_response_seq: Dict[int, int] = {}
+        self._pending_response_hooks: Dict[int, Callable[[int, Any], None]] = {}
 
     async def initialize(
         self,
@@ -961,7 +965,7 @@ class ACPConnection:
             logger.info("外部 Agent 未声明 HTTP MCP 能力，将自动启用本机 stdio↔HTTP MCP 桥接挂载麦麦工具")
         return self.capabilities
 
-    async def open_session(
+    async def open_session_with_seq(
         self,
         cwd: str,
         mount: Optional[Dict[str, Any]],
@@ -969,7 +973,8 @@ class ACPConnection:
         timeout: Optional[float],
         *,
         resume_method: str = "resume",
-    ) -> Dict[str, Any]:
+        on_response: Optional[Callable[[int, Any], None]] = None,
+    ) -> Tuple[Dict[str, Any], int]:
         effective_mount = (
             build_mcp_server_mount(self.capabilities, mount, remote_cwd=self._remote_cwd_configured)
             if mount is not None and mount.get("type") == "http"
@@ -984,16 +989,41 @@ class ACPConnection:
             method = "session/load" if resume_method == "load" else "session/resume"
         else:
             method = "session/new"
-        return await self.request(method, params, timeout)
+        if (
+            type(self).request is ACPConnection.request
+            and getattr(self.request, "__func__", None) is ACPConnection.request
+        ):
+            return await self.request_with_seq(method, params, timeout, on_response=on_response)
+        return await self.request(method, params, timeout), 0
 
-    async def select_model(
+    async def open_session(
+        self,
+        cwd: str,
+        mount: Optional[Dict[str, Any]],
+        session_id: Optional[str],
+        timeout: Optional[float],
+        *,
+        resume_method: str = "resume",
+    ) -> Dict[str, Any]:
+        result, _resp_seq = await self.open_session_with_seq(
+            cwd,
+            mount,
+            session_id,
+            timeout,
+            resume_method=resume_method,
+        )
+        return result
+
+    async def select_model_with_seq(
         self,
         config: AgentConfig,
         session: Dict[str, Any],
         session_id: str,
-    ) -> Optional[Dict[str, Any]]:
+        *,
+        on_response: Optional[Callable[[int, Any], None]] = None,
+    ) -> Tuple[Optional[Dict[str, Any]], int]:
         if not config.acp_model:
-            return None
+            return None, 0
         config_options = session.get("configOptions") or []
         model_option = next(
             (
@@ -1005,16 +1035,33 @@ class ACPConnection:
         )
         if model_option is None or not isinstance(model_option.get("id"), str):
             raise ValueError("外部 Agent 未提供 model 配置选项")
-        result = await self.request(
-            "session/set_config_option",
-            {
-                "sessionId": session_id,
-                "configId": model_option["id"],
-                "value": config.acp_model,
-            },
-            config.acp_timeout,
-        )
-        return result if isinstance(result, dict) else None
+        req_params = {
+            "sessionId": session_id,
+            "configId": model_option["id"],
+            "value": config.acp_model,
+        }
+        if (
+            type(self).request is ACPConnection.request
+            and getattr(self.request, "__func__", None) is ACPConnection.request
+        ):
+            result, resp_seq = await self.request_with_seq(
+                "session/set_config_option",
+                req_params,
+                config.acp_timeout,
+                on_response=on_response,
+            )
+            return (result if isinstance(result, dict) else None), resp_seq
+        result = await self.request("session/set_config_option", req_params, config.acp_timeout)
+        return (result if isinstance(result, dict) else None), 0
+
+    async def select_model(
+        self,
+        config: AgentConfig,
+        session: Dict[str, Any],
+        session_id: str,
+    ) -> Optional[Dict[str, Any]]:
+        result, _resp_seq = await self.select_model_with_seq(config, session, session_id)
+        return result
 
     async def start(self, command: str, args: List[str], cwd: str, env: Dict[str, str]) -> None:
         process_env = {**os.environ, **env}
@@ -1168,11 +1215,20 @@ class ACPConnection:
             self._fail_transport(err)
             raise err from None
 
-    async def request(self, method: str, params: Dict[str, Any], timeout: Optional[float] = None) -> Any:
+    async def request_with_seq(
+        self,
+        method: str,
+        params: Dict[str, Any],
+        timeout: Optional[float] = None,
+        *,
+        on_response: Optional[Callable[[int, Any], None]] = None,
+    ) -> Tuple[Any, int]:
         self._sequence += 1
         request_id = self._sequence
         future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
         self._pending[request_id] = future
+        if on_response is not None:
+            self._pending_response_hooks[request_id] = on_response
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout if timeout is not None else None
         try:
@@ -1186,11 +1242,19 @@ class ACPConnection:
                 timeout=send_timeout,
             )
             if deadline is None:
-                return await future
-            remaining = max(0.0, deadline - loop.time())
-            return await asyncio.wait_for(future, remaining)
+                result = await future
+            else:
+                remaining = max(0.0, deadline - loop.time())
+                result = await asyncio.wait_for(future, remaining)
+            return result, self._pending_response_seq.pop(request_id, 0)
         finally:
             self._pending.pop(request_id, None)
+            self._pending_response_seq.pop(request_id, None)
+            self._pending_response_hooks.pop(request_id, None)
+
+    async def request(self, method: str, params: Dict[str, Any], timeout: Optional[float] = None) -> Any:
+        result, _resp_seq = await self.request_with_seq(method, params, timeout)
+        return result
 
     async def notify(self, method: str, params: Dict[str, Any], *, timeout: Optional[float] = None) -> None:
         await self.send({"jsonrpc": "2.0", "method": method, "params": params}, timeout=timeout)
@@ -1269,9 +1333,15 @@ class ACPConnection:
                     raise ValueError("ACP stdout 包含非协议输出，请使用 ACP/stdio 模式并将日志写入 stderr") from exc
                 if message.get("jsonrpc") != "2.0":
                     raise ValueError("ACP stdout 必须仅包含 JSON-RPC 2.0 消息")
+                self._inbound_seq += 1
+                msg_seq = self._inbound_seq
                 if "method" in message:
                     if message["method"] == "session/update":
-                        await self.update(message["params"])
+                        self._active_update_seq = msg_seq
+                        try:
+                            await self.update(message["params"])
+                        finally:
+                            self._active_update_seq = 0
                     elif "id" in message:
                         # 收到权限请求当下即同步捕获回合令牌守卫，杜绝 create_task 调度间隙回合已切换。
                         captured_guard: Optional[Callable[[Dict[str, Any]], bool]] = None
@@ -1289,11 +1359,19 @@ class ACPConnection:
                         self._server_tasks.add(req_task)
                         req_task.add_done_callback(self._server_tasks.discard)
                 elif message.get("id") in self._pending:
-                    future = self._pending[message["id"]]
+                    req_id = message["id"]
+                    future = self._pending[req_id]
+                    hook = self._pending_response_hooks.pop(req_id, None)
                     if not future.done():
+                        self._pending_response_seq[req_id] = msg_seq
                         if "error" in message:
                             future.set_exception(ACPRequestError(message["error"], auth_methods=self.auth_methods))
                         else:
+                            if hook is not None:
+                                try:
+                                    hook(msg_seq, message["result"])
+                                except Exception:
+                                    logger.warning("ACP 响应同步回调执行异常: req_id=%s", req_id, exc_info=True)
                             future.set_result(message["result"])
             raise ConnectionError("ACP 连接已关闭\n" + "\n".join(self._errors))
         except asyncio.CancelledError:
