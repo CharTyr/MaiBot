@@ -79,7 +79,7 @@ Desktop 重启后桥接端口和令牌可能改变，需要更新隧道和 manif
 
 - 日志中的 `ACP stderr:` 实时显示外部进程诊断，连接超时也附带最近 20 行 stderr。先检查 SSH 认证、端口转发、dsh 模型凭据及远端目录。
 - ACP stdout 只能包含 JSON-RPC 协议行，启动脚本的调试信息应输出到 stderr；SSH 不要分配伪终端。
-- Agent 的单轮错误会在 WebUI 展示，并通知发起传话的聊天；后续新请求仍可执行。断线、超时或连接配置错误会暂停，修复后可发送新请求或在 WebUI 恢复；不会自动重发执行结果未知的任务。
+- Agent 的单轮错误或单轮超时（`acp_turn_timeout` / `acp_idle_timeout`）会在 WebUI 展示，中止当前回合后通知发起传话的聊天，不暂停全局队列，后续新请求仍可执行。断线、握手/连接超时或连接配置错误会暂停全局队列，修复后可发送新请求或在 WebUI 恢复；不会自动重发执行结果未知的任务。
 - MCP 工具服务保留独立 Bearer 认证和 Host 校验。修改 MCP 监听地址不是建立远程连接的必要条件。
 
 ## 回复、身份与暂停
@@ -98,8 +98,8 @@ Desktop 重启后桥接端口和令牌可能改变，需要更新隧道和 manif
 
 独立 Agent 支持按聊天流隔离外部 ACP 会话并追踪每个任务的实时进度：
 
-- `session_scope`：默认 `per_chat`，为每个真实聊天流维护独立的外部 ACP 会话，避免不同群聊与私聊串味；设为 `shared` 时恢复全局共享单会话。`dsh_desktop` 始终使用桌面单会话。
-- `max_chat_sessions`：`per_chat` 模式下最多同时保活的外部 ACP 会话数（默认 `8`），超出时按 LRU 自动关闭最旧的空闲会话，不会驱逐正在运行中的会话。
+- `session_scope`：默认 `per_chat`，为每个真实聊天流维护独立的外部 ACP 会话，避免不同群聊与私聊串味；设为 `shared` 时恢复全局共享单会话（从旧版本升级且需继续沿用原有顶层共享 `session_id` 时，将 `session_scope` 设为 `shared` 即可恢复续接）。`dsh_desktop` 始终使用桌面单会话。
+- `max_chat_sessions`：`per_chat` 模式下最多同时保活的外部 ACP 会话数（默认 `8`），超出时按 LRU 自动关闭最旧的空闲会话（对端声明 `session/close` 时先确认远端关闭，失败且无其他并发回合时自动回收连接），不会驱逐正在运行中的会话。
 - `max_concurrent_turns`：`per_chat` 模式下允许不同聊天流同时执行的 ACP 回合上限（默认 `1` 保持向后兼容，可按外部 Agent 承载能力调高至 `2`–`16`），消除单个长任务阻塞其他聊天的队头阻塞；同一聊天流内的请求始终严格串行。
 - `acp_turn_timeout`：单轮 `session/prompt` 的最长执行时间（默认 `600` 秒，`0` 表示不限制）。超时后通过标准 ACP `session/cancel` 中止该会话当前回合、向来源聊天回报失败，不暂停全局队列。
 - `acp_idle_timeout`：单轮执行期间允许连续无真实进展（正文、思考、工具调用、计划变更）的最长静音时间（默认 `0` 关闭，可按需设为 `180`–`300` 秒）；元数据与心跳事件不会重置该计时器。
@@ -107,7 +107,7 @@ Desktop 重启后桥接端口和令牌可能改变，需要更新隧道和 manif
 
 任务观测与单点生命周期控制：
 
-- 普通聊天调用 `agent_status` 时仅返回自身聊天的在途任务、排队位置、已耗时、最近工具活动以及外部 Agent 通过 ACP `sessionUpdate = "plan"` 上报的计划步骤，不暴露其他聊天信息。
+- 普通聊天调用 `agent_status` 时仅返回自身聊天的在途任务、本聊天排队序号、已耗时与最近工具活动，不暴露其他聊天信息；`per_chat` 模式下同时返回自身会话的 ACP 计划步骤，`shared` / `dsh_desktop` 模式下共享会话的计划与思考仅在 WebUI Dashboard 展示。
 - 聊天侧和 WebUI 均支持按任务或按会话精准取消（`agent_cancel` / `POST /api/webui/agent/cancel`）以及重置单个聊天流的外部 ACP 会话（`agent_reset_session` / `POST /api/webui/agent/sessions/reset`），不影响其他并发聊天的运行。
 
 ## 权限审批、动态会话控制与跨 Agent 协议兼容

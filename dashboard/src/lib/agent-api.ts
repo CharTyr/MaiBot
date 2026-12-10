@@ -12,6 +12,8 @@ export interface AgentUsageSummary {
   output_tokens?: number
   cached_read_tokens?: number
   thought_tokens?: number
+  context_used?: number
+  context_size?: number
 }
 
 export type AgentPermissionDecision =
@@ -133,6 +135,10 @@ export interface AgentEventsResponse {
   error: string
   pending: boolean
   backend: string
+  history_generation?: string
+  history_base_index?: number
+  history_next_index?: number
+  history_reset?: boolean
   session_scope?: 'per_chat' | 'shared'
   max_concurrent_turns?: number
   active_turns_count?: number
@@ -146,8 +152,11 @@ export interface AgentEventsResponse {
 const root = '/api/webui/agent'
 
 export const agentApi = {
-  events: (after: number, signal: AbortSignal) =>
-    backendApi.get<AgentEventsResponse>(`${root}/events`, { query: { after }, signal }),
+  events: (after: number, signal: AbortSignal, generation?: string) =>
+    backendApi.get<AgentEventsResponse>(`${root}/events`, {
+      query: generation ? { after, generation } : { after },
+      signal,
+    }),
   message: (text: string, scopeKey = '') =>
     backendApi.post<{
       id: string
@@ -169,6 +178,8 @@ export const agentApi = {
   cancel: (params: { taskId?: string; scopeKey?: string }, signal?: AbortSignal) =>
     backendApi.post<{
       cancelled: boolean
+      acknowledged?: boolean
+      session_detached?: boolean
       stage: string
       task_id: string
       scope_key: string
@@ -195,17 +206,21 @@ export const agentApi = {
   respondPermission: (
     requestId: string,
     decision: AgentPermissionDecision,
+    optionId = '',
     signal?: AbortSignal
   ) =>
     backendApi.post<{
       resolved: boolean
       request_id: string
       decision: AgentPermissionDecision
+      option_id?: string
       scope_key: string
       chat_id: string
       chat_name: string
     }>(`${root}/permissions/respond`, {
-      body: { request_id: requestId, decision },
+      body: optionId
+        ? { request_id: requestId, decision, option_id: optionId }
+        : { request_id: requestId, decision },
       signal,
     }),
   setSessionMode: (scopeKey: string, modeId: string, signal?: AbortSignal) =>

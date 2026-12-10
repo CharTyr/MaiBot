@@ -275,13 +275,13 @@ describe('AgentWorkspace', () => {
     expect(screen.getByText('verified').tagName).toBe('CODE')
     expect(screen.queryByText('拉取资料')).not.toBeInTheDocument()
 
-    // 校验实时权限审批卡片（含超出工作区警示）与审批按钮
+    // 校验实时权限审批卡片（含超出工作区警示、外部选项原标签与精确 option_id 回传）
     expect(screen.getByText('修改 /etc/hosts')).toBeInTheDocument()
     expect(screen.getByText('chat.agent.outsideWorkspace')).toBeInTheDocument()
-    const allowOnceBtn = screen.getByRole('button', { name: 'chat.agent.allowOnce' })
+    const allowOnceBtn = screen.getByRole('button', { name: /chat\.agent\.allowOnce.*Allow once/ })
     fireEvent.click(allowOnceBtn)
     await waitFor(() => {
-      expect(api.respondPermission).toHaveBeenCalledWith('perm-1', 'allow_once')
+      expect(api.respondPermission).toHaveBeenCalledWith('perm-1', 'allow_once', 'opt-allow')
     })
 
     // 校验动态会话模式与配置项控件
@@ -307,6 +307,128 @@ describe('AgentWorkspace', () => {
     fireEvent.click(resetButton)
     await waitFor(() => {
       expect(api.resetSession).toHaveBeenCalledWith('chat_a')
+    })
+  })
+
+  it('renders multiple peer options by optionId, hides unavailable allows, and shows accurate cancel notice', async () => {
+    const snap = buildSnapshot()
+    snap.pending_permissions = [
+      {
+        ...snap.pending_permissions![0],
+        request_id: 'perm-always-multi',
+        options: [
+          { option_id: 'opt-always-ls', kind: 'allow_always', name: "Always allow 'ls'" },
+          { option_id: 'opt-always-dir', kind: 'allow_always', name: 'Always allow in workspace' },
+          { option_id: 'opt-reject-all', kind: 'reject_always', name: 'Always deny' },
+        ],
+      },
+      {
+        ...snap.pending_permissions![0],
+        request_id: 'perm-empty-options',
+        title: '空选项请求',
+        options: [],
+      },
+    ]
+    snap.history_generation = 'gen-2'
+    snap.history_reset = true
+    snap.history_base_index = 1005
+    snap.history_next_index = 1007
+    snap.events = [
+      {
+        ...snap.events[0],
+        index: 1005,
+        id: 'ev-high-1005',
+      },
+    ]
+    const api = makeMockApi()
+    api.events = vi.fn().mockResolvedValue(snap)
+    api.cancel = vi.fn().mockResolvedValue({
+      cancelled: true,
+      acknowledged: false,
+      session_detached: false,
+      stage: 'running',
+      task_id: 'task-a',
+      scope_key: 'chat_a',
+      chat_id: 'chat_a',
+      chat_name: '群聊 Alpha',
+    })
+
+    render(<AgentWorkspace api={api} titleKey="sidebar.menu.agent" />)
+
+    await waitFor(() => {
+      expect(screen.getByText('修改 /etc/hosts')).toBeInTheDocument()
+    })
+    expect(screen.queryByRole('button', { name: /chat\.agent\.allowOnce/ })).not.toBeInTheDocument()
+    expect(
+      screen.getByRole('button', { name: /chat\.agent\.allowAlways.*Always allow 'ls'/ })
+    ).toBeInTheDocument()
+    expect(
+      screen.getByRole('button', { name: /chat\.agent\.rejectAlways.*Always deny/ })
+    ).toBeInTheDocument()
+    // 即使外部 Agent 仅提供持久拒绝 reject_always，也必须保留非持久拒绝（取消本次）按钮。
+    const multiCard = document.querySelector('[data-agent-permission="perm-always-multi"]')
+    expect(multiCard).not.toBeNull()
+    const nonPersistentDenyBtn = Array.from(multiCard!.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'chat.agent.rejectOnce'
+    )
+    expect(nonPersistentDenyBtn).toBeDefined()
+    const secondScopeBtn = screen.getByRole('button', {
+      name: /chat\.agent\.allowAlways.*Always allow in workspace/,
+    })
+    fireEvent.click(secondScopeBtn)
+    await waitFor(() => {
+      expect(api.respondPermission).toHaveBeenCalledWith(
+        'perm-always-multi',
+        'allow_always',
+        'opt-always-dir'
+      )
+    })
+
+    // 点击取消并收到 acknowledged: false 且 session_detached: false 时，显示“原会话绑定已保留”独立提示。
+    fireEvent.click(screen.getByRole('button', { name: 'chat.agent.cancelTask 群聊 Alpha' }))
+    await waitFor(() => {
+      expect(screen.getByText(/原会话绑定已保留/)).toBeInTheDocument()
+    })
+  })
+
+  it('resets send target scope when the selected session tab disappears on a subsequent poll', async () => {
+    const firstSnap = buildSnapshot()
+    const secondSnap = buildSnapshot()
+    // 模拟另一窗口重置了 chat_a，下次轮询 sessions 中不再包含 chat_a。
+    secondSnap.sessions = (secondSnap.sessions ?? []).filter((s) => s.scope_key !== 'chat_a')
+    secondSnap.active_tasks = []
+    secondSnap.pending_permissions = []
+
+    const api = makeMockApi()
+    let pollCount = 0
+    api.events = vi.fn().mockImplementation(async () => {
+      pollCount += 1
+      return pollCount === 1 ? firstSnap : secondSnap
+    })
+
+    render(<AgentWorkspace api={api} titleKey="sidebar.menu.agent" />)
+    await waitFor(() => {
+      expect(screen.getByRole('tab', { name: /群聊 Alpha/ })).toBeInTheDocument()
+    })
+    fireEvent.click(screen.getByRole('tab', { name: /群聊 Alpha/ }))
+    expect(screen.getByRole('tab', { name: /群聊 Alpha/ })).toHaveAttribute('aria-selected', 'true')
+
+    // 等待下次轮询移除 chat_a，标签页切回“全部会话”后发送表单必须提交空目标 scope（直连），绝不发往已消失的 chat_a。
+    await waitFor(
+      () => {
+        expect(screen.queryByRole('tab', { name: /群聊 Alpha/ })).not.toBeInTheDocument()
+      },
+      { timeout: 3000 }
+    )
+    expect(screen.getByRole('tab', { name: 'chat.agent.allSessions' })).toHaveAttribute(
+      'aria-selected',
+      'true'
+    )
+    const input = screen.getByRole('textbox')
+    fireEvent.change(input, { target: { value: '发往当前视图的消息' } })
+    fireEvent.submit(input.closest('form')!)
+    await waitFor(() => {
+      expect(api.message).toHaveBeenCalledWith('发往当前视图的消息', '')
     })
   })
 })

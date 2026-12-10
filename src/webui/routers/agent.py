@@ -7,6 +7,7 @@ import asyncio
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
+from src.agent.acp import ACPWriteTimeoutError
 from src.agent.service import agent_service
 from src.agent.tracker import DIRECT_SCOPE_KEY, SHARED_SCOPE_KEY
 from src.chat.message_receive.chat_manager import chat_manager
@@ -36,6 +37,7 @@ class AgentMessage(BaseModel):
 class AgentPermissionResponseRequest(BaseModel):
     request_id: str
     decision: Literal["allow_once", "allow_always", "reject_once", "reject_always"]
+    option_id: str = ""
 
 
 class AgentSessionModeRequest(BaseModel):
@@ -105,7 +107,11 @@ async def respond_permission(request: AgentPermissionResponseRequest) -> Dict[st
         raise HTTPException(status_code=409, detail="Agent 未启动，请先启用 agent.enabled。")
     try:
         return await run_on_main_loop(
-            agent_service.respond_permission(request_id=request.request_id, decision=request.decision)
+            agent_service.respond_permission(
+                request_id=request.request_id,
+                decision=request.decision,
+                option_id=request.option_id,
+            )
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -123,6 +129,10 @@ async def set_session_mode(request: AgentSessionModeRequest) -> Dict[str, Any]:
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except (asyncio.TimeoutError, ACPWriteTimeoutError) as exc:
+        raise HTTPException(status_code=504, detail="外部 Agent 模式切换响应超时。") from exc
+    except ConnectionError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
@@ -143,12 +153,16 @@ async def set_session_config(request: AgentSessionConfigRequest) -> Dict[str, An
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except (asyncio.TimeoutError, ACPWriteTimeoutError) as exc:
+        raise HTTPException(status_code=504, detail="外部 Agent 配置项切换响应超时。") from exc
+    except ConnectionError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
 @router.get("/events")
-async def events(after: int = 0) -> Dict[str, Any]:
+async def events(after: int = 0, generation: str = "") -> Dict[str, Any]:
     if after < 0:
         raise HTTPException(status_code=422, detail="after 不能为负数")
 
@@ -161,6 +175,10 @@ async def events(after: int = 0) -> Dict[str, Any]:
                 "error": agent_service.error,
                 "pending": False,
                 "backend": "acp",
+                "history_generation": "",
+                "history_base_index": 0,
+                "history_next_index": 0,
+                "history_reset": False,
                 "session_scope": agent_service.config.session_scope,
                 "max_concurrent_turns": agent_service.config.max_concurrent_turns,
                 "active_turns_count": 0,
@@ -171,9 +189,11 @@ async def events(after: int = 0) -> Dict[str, Any]:
                 "pending_permissions": [],
             }
         agent = agent_service.require_agent()
-        # 先取队列，再读已提交记录；输入即使此时被消费，也只会重复而不会漏掉，前端按 ID 合并。
+        # 先取队列，再读原子历史快照；输入即使此时被消费，也只会重复而不会漏掉，前端按 ID 合并。
         queued = _decorate_event_chat_names([{"index": -1, **record} for record in agent.inbox])
-        raw_events = await asyncio.to_thread(agent.history.events, after)
+        raw_events, base_idx, next_idx, history_reset, history_generation = await asyncio.to_thread(
+            agent.history.snapshot_events, after, client_generation=generation
+        )
         tracked = agent.tracker.snapshot(
             inbox=agent.inbox,
             scope_resolver=agent.scope_key_for,
@@ -186,6 +206,10 @@ async def events(after: int = 0) -> Dict[str, Any]:
             "backend": agent.backend,
             "pending": agent.pending is not None,
             "queued": queued,
+            "history_generation": history_generation,
+            "history_base_index": base_idx,
+            "history_next_index": next_idx,
+            "history_reset": history_reset,
             "session_scope": agent_service.config.session_scope,
             "max_concurrent_turns": agent.effective_max_concurrent_turns,
             "active_turns_count": len(agent_service._active_turns),

@@ -7,6 +7,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Set
 import asyncio
 import contextlib
 import json
+import math
 import os
 import re
 import shutil
@@ -19,37 +20,434 @@ from .config import AgentConfig
 from .mcp_stdio_bridge import ENV_BRIDGE_TOKEN, ENV_BRIDGE_URL
 from .policy import pick_permission_option
 
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
 logger = get_logger("agent.acp")
 
-_STDERR_PAIRING_URL_RE = re.compile(r"https?://[^\s]*/pair#[^\s]*", re.IGNORECASE)
-_STDERR_SIGN_IN_URL_RE = re.compile(r"https?://accounts\.google\.com[^\s]*", re.IGNORECASE)
+_MAX_STDERR_LINE_CHARS = 4096
+_MAX_STDERR_JSON_PARSE_CHARS = 65536
+_SECRET_KEY_ALT = (
+    r"x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token"
+    r"|client[_-]?secret|secret|password|passwd|token"
+)
+_SENSITIVE_JSON_KEY_RE = re.compile(rf"^(?:authorization|{_SECRET_KEY_ALT})$", re.IGNORECASE)
+_STDERR_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 _STDERR_BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._\-+=/]+", re.IGNORECASE)
 _STDERR_BASIC_AUTH_RE = re.compile(r"\bAuthorization:\s*Basic\s+\S+", re.IGNORECASE)
-_STDERR_API_KEY_RE = re.compile(r"\bx-api-key:\s*\S+", re.IGNORECASE)
+_STDERR_API_KEY_RE = re.compile(r'\bx-api-key:\s*[^\s"\']+', re.IGNORECASE)
+_STDERR_ESCAPED_D_SECRET_RE = re.compile(
+    rf'(?i)((?:\\")?(?:{_SECRET_KEY_ALT})(?:\\")?\s*[:=]\s*\\")((?:\\\\|\\[^"\\]|[^"\\])*)(\\"|"|$)'
+)
+_STDERR_ESCAPED_S_SECRET_RE = re.compile(
+    rf"(?i)((?:\\')?(?:{_SECRET_KEY_ALT})(?:\\')?\s*[:=]\s*\\')((?:\\\\|\\[^'\\]|[^'\\])*)(\\'|'|$)"
+)
+_STDERR_QUOTED_D_SECRET_RE = re.compile(rf'(?i)("?(?:{_SECRET_KEY_ALT})"?\s*[:=]\s*")((?:\\.|[^"\\])*)(?:"|$)')
+_STDERR_QUOTED_S_SECRET_RE = re.compile(rf"(?i)('?(?:{_SECRET_KEY_ALT})'?\s*[:=]\s*')((?:\\.|[^'\\])*)(?:'|$)")
+_STDERR_UNQUOTED_SECRET_RE = re.compile(rf'(?i)(["\']?(?:{_SECRET_KEY_ALT})["\']?\s*[:=]\s*)([^\s"\',;}}{{&]+)')
+_STDERR_STRUCTURED_KEY_PREFIX_RE = re.compile(
+    rf'(?i)(?:\\"|["\'])?\s*(?:authorization|{_SECRET_KEY_ALT})\s*(?:\\"|["\'])?\s*[:=]\s*(?=[{{\[])'
+)
+_STDERR_ANY_QUOTED_KEY_RE = re.compile(
+    r'(?:"((?:\\.|[^"\\])*)"|\'((?:\\.|[^\'\\])*)\'|\\"((?:\\\\.|[^"\\])*)\\")\s*[:=]\s*'
+)
+_MAX_STDERR_CONTAINER_DEPTH = 64
+_STDERR_READ_CHUNK_BYTES = 65536
+_MAX_STDERR_RAW_LINE_BYTES = 256 * 1024
+_STDERR_REDACTED_TRUNCATED_STRUCTURED = "[redacted stderr line: truncated structured credential]"
+_STDERR_OVERSIZED_LINE_NOTICE = "[redacted stderr line: oversized line discarded]"
+_STDERR_FIELD_DELIMITERS = frozenset(" \t\r\n,;]})&")
+_STDERR_SENSITIVE_HINT_RE = re.compile(rf"(?i)(?:authorization|{_SECRET_KEY_ALT})")
+_MAX_EMBEDDED_JSON_DECODES = 64
 _STDERR_SECRET_TOKEN_RE = re.compile(
     r"\b(?:sk-[A-Za-z0-9][A-Za-z0-9_-]{7,}|ghp_[A-Za-z0-9]+|xox[a-zA-Z]-[A-Za-z0-9-]+)\b"
+)
+_SENSITIVE_QUERY_KEYS = frozenset(
+    {
+        "token",
+        "access_token",
+        "refresh_token",
+        "auth_token",
+        "api_key",
+        "apikey",
+        "key",
+        "secret",
+        "client_secret",
+        "password",
+        "passwd",
+        "auth",
+        "sig",
+        "signature",
+    }
 )
 
 ACP_AUTH_REQUIRED_CODE = -32000
 
 
-def sanitize_acp_stderr(text: str, *, home_dir: Optional[str] = None) -> str:
-    """对外展示或记录 ACP stderr 前清理控制字符、脱敏令牌并折叠用户主目录。"""
-    cleaned = text.replace("\x00", "")
-    homes = [
-        value
-        for value in (os.environ.get("HOME"), os.environ.get("USERPROFILE"), home_dir or str(Path.home()))
-        if isinstance(value, str) and len(value) > 1
-    ]
-    for home in dict.fromkeys(homes):
+def _redact_stderr_url(match: re.Match[str]) -> str:
+    raw_url = match.group(0)
+    lowered = raw_url.lower()
+    if "/pair#" in lowered:
+        return "[pairing-url]"
+    if lowered.startswith(("https://accounts.google.com", "http://accounts.google.com")):
+        return "[sign-in-url]"
+    if "?" not in raw_url and "@" not in raw_url:
+        return raw_url
+    try:
+        parts = urlsplit(raw_url)
+    except ValueError:
+        return raw_url
+    netloc = parts.netloc
+    if "@" in netloc:
+        _userinfo, host = netloc.rsplit("@", 1)
+        netloc = f"[redacted]@{host}"
+    query = parts.query
+    if query:
+        pairs = parse_qsl(query, keep_blank_values=True)
+        changed = False
+        sanitized_pairs = []
+        for k, v in pairs:
+            if k.lower() in _SENSITIVE_QUERY_KEYS:
+                sanitized_pairs.append((k, "[redacted]"))
+                changed = True
+            else:
+                sanitized_pairs.append((k, v))
+        if changed:
+            query = urlencode(sanitized_pairs)
+    if netloc == parts.netloc and query == parts.query:
+        return raw_url
+    return urlunsplit((parts.scheme, netloc, parts.path, query, parts.fragment))
+
+
+def _decode_json_key_token(raw_token: str, *, escaped_outer: bool = False) -> Optional[str]:
+    """解码 JSON 键名（支持 \\uXXXX 转义与外层转义字符串），失败返回 None。"""
+    candidate = raw_token
+    if escaped_outer:
+        try:
+            candidate = json.loads(f'"{raw_token}"')
+        except ValueError:
+            return None
+    try:
+        decoded = json.loads(f'"{candidate}"')
+    except ValueError:
+        return candidate
+    return decoded if isinstance(decoded, str) else None
+
+
+def _scan_balanced_structured_value(text: str, start: int) -> Optional[int]:
+    """线性扫描以 '{' 或 '[' 开头的值边界；遇到截断、嵌套模糊转义或括号失配时返回 None 触发 fail-closed。"""
+    n = len(text)
+    if start >= n or text[start] not in "{[":
+        return None
+    # 优先使用标准 RFC 8259 解析器精确界定合法 JSON 对象/数组边界（彻底兼容任意嵌套引号与 \\u 转义）。
+    try:
+        _obj, end_idx = json.JSONDecoder().raw_decode(text, start)
+        return end_idx
+    except ValueError:
+        pass
+    stack: List[str] = []
+    in_quote: Optional[str] = None
+    in_escaped_quote = False
+    i = start
+    while i < n:
+        ch = text[i]
+        if in_escaped_quote:
+            if ch == "\\":
+                # 统计连续反斜杠；若紧跟引号且反斜杠数 >= 2（如 \\" 或 \\\"），说明存在多层转义嵌套，直接 fail-closed。
+                bs_end = i
+                while bs_end < n and text[bs_end] == "\\":
+                    bs_end += 1
+                bs_count = bs_end - i
+                if bs_end < n and text[bs_end] == '"':
+                    if bs_count == 1:
+                        in_escaped_quote = False
+                        i = bs_end + 1
+                        continue
+                    return None
+                i = bs_end + (1 if bs_count % 2 == 1 and bs_end < n else 0)
+                continue
+            if ch == '"':
+                return None
+            i += 1
+            continue
+        if in_quote is not None:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == in_quote:
+                in_quote = None
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n and text[i + 1] == '"':
+            in_escaped_quote = True
+            i += 2
+            continue
+        if ch in ('"', "'"):
+            in_quote = ch
+            i += 1
+            continue
+        if ch == "{":
+            stack.append("}")
+        elif ch == "[":
+            stack.append("]")
+        elif ch in ("}", "]"):
+            if not stack or stack[-1] != ch:
+                return None
+            stack.pop()
+            if not stack:
+                return i + 1
+        i += 1
+    return None
+
+
+def _sanitize_embedded_json_values(text: str, homes: Sequence[str], *, json_depth: int) -> str:
+    """在带日志前缀（如 'INFO {...}' 或 'payload=\"{...}\"'）的文本中用 raw_decode 规范化脱敏完整 JSON 片段与嵌套 JSON 字符串。"""
+    if json_depth >= 3 or ("{" not in text and "[" not in text):
+        return text
+    decoder = json.JSONDecoder()
+    out: List[str] = []
+    cursor = 0
+    n = len(text)
+    attempts = 0
+    while cursor < n and attempts < _MAX_EMBEDDED_JSON_DECODES:
+        brace = text.find("{", cursor)
+        bracket = text.find("[", cursor)
+        quote = text.find('"', cursor)
+        candidates = [idx for idx in (brace, bracket, quote) if idx != -1]
+        if not candidates:
+            break
+        pos = min(candidates)
+        if text[pos] == '"':
+            # 仅在独立值位置（前导为开头/空白/=/:/,/(/[/）且内部含 JSON 括号时尝试解码嵌入的 JSON 字符串字面量。
+            if pos > 0 and text[pos - 1] not in " \t=:([,":
+                out.append(text[cursor : pos + 1])
+                cursor = pos + 1
+                continue
+            attempts += 1
+            try:
+                parsed_str, end_idx = decoder.raw_decode(text, pos)
+            except ValueError:
+                out.append(text[cursor : pos + 1])
+                cursor = pos + 1
+                continue
+            if isinstance(parsed_str, str) and ("{" in parsed_str or "[" in parsed_str):
+                sanitized_inner = _sanitize_stderr_fragment(parsed_str, homes, json_depth=json_depth + 1)
+                out.append(text[cursor:pos])
+                out.append(json.dumps(sanitized_inner, ensure_ascii=False))
+                cursor = end_idx
+                continue
+            out.append(text[cursor:end_idx])
+            cursor = end_idx
+            continue
+        attempts += 1
+        try:
+            parsed, end_idx = decoder.raw_decode(text, pos)
+        except ValueError:
+            out.append(text[cursor : pos + 1])
+            cursor = pos + 1
+            continue
+        if isinstance(parsed, (dict, list)):
+            sanitized_obj = _sanitize_stderr_json_value(parsed, homes, json_depth=json_depth + 1)
+            out.append(text[cursor:pos])
+            out.append(json.dumps(sanitized_obj, ensure_ascii=False))
+            cursor = end_idx
+        else:
+            out.append(text[cursor:end_idx])
+            cursor = end_idx
+    if cursor < n:
+        tail = text[cursor:]
+        if attempts >= _MAX_EMBEDDED_JSON_DECODES and ("{" in tail or "[" in tail):
+            # 达到解析上限且尾部仍存在未校验结构片段：fail-closed 丢弃整行。
+            return _STDERR_REDACTED_TRUNCATED_STRUCTURED
+        out.append(tail)
+    return "".join(out)
+
+
+def _redact_structured_secret_values(text: str) -> str:
+    """在回退文本分支解码并规范化 JSON 键名（含首尾空白与 \\uXXXX 转义），整段遮盖敏感值；边界不明确时丢弃整行。"""
+    out: List[str] = []
+    cursor = 0
+    n = len(text)
+    decoder = json.JSONDecoder()
+    while cursor < n:
+        m_quoted = _STDERR_ANY_QUOTED_KEY_RE.search(text, cursor)
+        m_raw = _STDERR_STRUCTURED_KEY_PREFIX_RE.search(text, cursor)
+        if m_quoted is None and m_raw is None:
+            out.append(text[cursor:])
+            break
+        use_quoted = m_quoted is not None and (m_raw is None or m_quoted.start() <= m_raw.start())
+        if use_quoted and m_quoted is not None:
+            raw_d, raw_s, raw_esc = m_quoted.group(1), m_quoted.group(2), m_quoted.group(3)
+            if raw_d is not None:
+                decoded_key = _decode_json_key_token(raw_d)
+            elif raw_s is not None:
+                decoded_key = raw_s
+            else:
+                decoded_key = _decode_json_key_token(raw_esc or "", escaped_outer=True)
+            if decoded_key is None or not _SENSITIVE_JSON_KEY_RE.match(decoded_key.strip()):
+                out.append(text[cursor : m_quoted.end()])
+                cursor = m_quoted.end()
+                continue
+            val_start = m_quoted.end()
+            if val_start >= n:
+                return _STDERR_REDACTED_TRUNCATED_STRUCTURED
+            first_ch = text[val_start]
+            if first_ch in "{[":
+                val_end = _scan_balanced_structured_value(text, val_start)
+                if val_end is None:
+                    return _STDERR_REDACTED_TRUNCATED_STRUCTURED
+                out.append(text[cursor:val_start])
+                out.append('"[redacted]"')
+                cursor = val_end
+                continue
+            # 对带首尾空白或 \uXXXX 转义的敏感键后的非对象值同样按 JSON 边界或安全回退遮盖；
+            # 仅当 raw_decode 终点确为合法字段边界时才接受，避免 '123abcsecret' 只遮盖数字前缀 '123'。
+            decoded_end: Optional[int] = None
+            try:
+                _val, candidate_end = decoder.raw_decode(text, val_start)
+                if candidate_end == n or text[candidate_end] in _STDERR_FIELD_DELIMITERS:
+                    decoded_end = candidate_end
+            except ValueError:
+                decoded_end = None
+            if decoded_end is not None:
+                out.append(text[cursor:val_start])
+                out.append('"[redacted]"')
+                cursor = decoded_end
+                continue
+            if first_ch in ('"', "'") or (first_ch == "\\" and val_start + 1 < n and text[val_start + 1] == '"'):
+                return _STDERR_REDACTED_TRUNCATED_STRUCTURED
+            scalar_m = re.match(r"[^\s\"',;}{&]+", text[val_start:])
+            if scalar_m is None:
+                return _STDERR_REDACTED_TRUNCATED_STRUCTURED
+            out.append(text[cursor:val_start])
+            out.append('"[redacted]"')
+            cursor = val_start + scalar_m.end()
+            continue
+        assert m_raw is not None
+        val_start = m_raw.end()
+        val_end = _scan_balanced_structured_value(text, val_start)
+        if val_end is None:
+            return _STDERR_REDACTED_TRUNCATED_STRUCTURED
+        out.append(text[cursor:val_start])
+        out.append('"[redacted]"')
+        cursor = val_end
+    return "".join(out)
+
+
+def _sanitize_stderr_fragment(
+    text: str,
+    homes: Sequence[str],
+    *,
+    json_depth: int = 0,
+    skip_top_level_json: bool = False,
+) -> str:
+    cleaned = text
+    for home in homes:
         cleaned = cleaned.replace(home, "~")
-    cleaned = _STDERR_PAIRING_URL_RE.sub("[pairing-url]", cleaned)
-    cleaned = _STDERR_SIGN_IN_URL_RE.sub("[sign-in-url]", cleaned)
+    stripped = cleaned.lstrip()
+    if (
+        not skip_top_level_json
+        and json_depth < 3
+        and len(stripped) <= _MAX_STDERR_JSON_PARSE_CHARS
+        and stripped.startswith(("{", "["))
+    ):
+        try:
+            parsed = json.loads(cleaned)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, (dict, list)):
+            sanitized_obj = _sanitize_stderr_json_value(parsed, homes, json_depth=json_depth + 1)
+            return json.dumps(sanitized_obj, ensure_ascii=False)
+    if json_depth >= 3 and ("{" in cleaned or "[" in cleaned):
+        if (
+            _STDERR_SENSITIVE_HINT_RE.search(cleaned)
+            or _STDERR_ANY_QUOTED_KEY_RE.search(cleaned)
+            or _STDERR_STRUCTURED_KEY_PREFIX_RE.search(cleaned)
+        ):
+            # 达到嵌套 JSON 递归上限且仍包含结构化/潜在敏感内容：fail-closed 整体遮盖该片段。
+            return "[redacted]"
+    cleaned = _sanitize_embedded_json_values(cleaned, homes, json_depth=json_depth)
+    if cleaned == _STDERR_REDACTED_TRUNCATED_STRUCTURED:
+        return cleaned
+    cleaned = _redact_structured_secret_values(cleaned)
+    if cleaned == _STDERR_REDACTED_TRUNCATED_STRUCTURED:
+        return cleaned
+    cleaned = _STDERR_URL_RE.sub(_redact_stderr_url, cleaned)
+    cleaned = _STDERR_ESCAPED_D_SECRET_RE.sub(r"\1[redacted]\3", cleaned)
+    cleaned = _STDERR_ESCAPED_S_SECRET_RE.sub(r"\1[redacted]\3", cleaned)
+    cleaned = _STDERR_QUOTED_D_SECRET_RE.sub(r'\1[redacted]"', cleaned)
+    cleaned = _STDERR_QUOTED_S_SECRET_RE.sub(r"\1[redacted]'", cleaned)
     cleaned = _STDERR_BEARER_RE.sub("Bearer [redacted]", cleaned)
     cleaned = _STDERR_BASIC_AUTH_RE.sub("Authorization: Basic [redacted]", cleaned)
     cleaned = _STDERR_API_KEY_RE.sub("x-api-key: [redacted]", cleaned)
+    cleaned = _STDERR_UNQUOTED_SECRET_RE.sub(r"\1[redacted]", cleaned)
     cleaned = _STDERR_SECRET_TOKEN_RE.sub("[redacted]", cleaned)
     return cleaned
+
+
+def _sanitize_stderr_json_value(
+    value: Any,
+    homes: Sequence[str],
+    *,
+    json_depth: int,
+    container_depth: int = 0,
+) -> Any:
+    if container_depth >= _MAX_STDERR_CONTAINER_DEPTH:
+        return "[redacted]"
+    if isinstance(value, dict):
+        result: Dict[str, Any] = {}
+        for key, item in value.items():
+            if isinstance(key, str) and _SENSITIVE_JSON_KEY_RE.match(key.strip()):
+                result[key] = "[redacted]"
+            else:
+                result[key] = _sanitize_stderr_json_value(
+                    item,
+                    homes,
+                    json_depth=json_depth,
+                    container_depth=container_depth + 1,
+                )
+        return result
+    if isinstance(value, list):
+        return [
+            _sanitize_stderr_json_value(
+                item,
+                homes,
+                json_depth=json_depth,
+                container_depth=container_depth + 1,
+            )
+            for item in value
+        ]
+    if isinstance(value, str):
+        return _sanitize_stderr_fragment(value, homes, json_depth=json_depth)
+    return value
+
+
+def sanitize_acp_stderr(text: str, *, home_dir: Optional[str] = None) -> str:
+    """对外展示或记录 ACP stderr 前限长、清理控制字符、线性扫描脱敏令牌（含 JSON 转义与嵌套 JSON）并折叠主目录。"""
+    try:
+        cleaned = text.replace("\x00", "")
+        homes = list(
+            dict.fromkeys(
+                value
+                for value in (os.environ.get("HOME"), os.environ.get("USERPROFILE"), home_dir or str(Path.home()))
+                if isinstance(value, str) and len(value) > 1
+            )
+        )
+        stripped = cleaned.lstrip()
+        if len(stripped) <= _MAX_STDERR_JSON_PARSE_CHARS and stripped.startswith(("{", "[")):
+            try:
+                parsed = json.loads(cleaned)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, (dict, list)):
+                sanitized = json.dumps(_sanitize_stderr_json_value(parsed, homes, json_depth=1), ensure_ascii=False)
+                if len(sanitized) > _MAX_STDERR_LINE_CHARS:
+                    return sanitized[:_MAX_STDERR_LINE_CHARS] + "… [truncated]"
+                return sanitized
+        if len(cleaned) > _MAX_STDERR_LINE_CHARS:
+            cleaned = cleaned[:_MAX_STDERR_LINE_CHARS] + "… [truncated]"
+        return _sanitize_stderr_fragment(cleaned, homes, json_depth=0, skip_top_level_json=True)
+    except RecursionError:
+        return _STDERR_REDACTED_TRUNCATED_STRUCTURED
 
 
 def resolve_resume_method(capabilities: Dict[str, Any]) -> Optional[str]:
@@ -177,6 +575,298 @@ def desktop_manifest(config: AgentConfig) -> Path:
     ).absolute()
 
 
+class ACPWriteTimeoutError(ConnectionError):
+    """ACP stdin 写入或 drain 超时，与对端断线 EOF 区分以便 HTTP 路由精确映射 504。"""
+
+
+_WIN_CREATE_SUSPENDED = 0x00000004
+_WIN_PROCESS_SET_QUOTA = 0x0100
+_WIN_PROCESS_TERMINATE = 0x0001
+_WIN_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+_WIN_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+_WIN_TH32CS_SNAPTHREAD = 0x00000004
+_WIN_THREAD_SUSPEND_RESUME = 0x0002
+_WIN_RESUME_THREAD_FAILED = 0xFFFFFFFF
+
+
+def _configure_win32_kernel32(kernel32: Any) -> Any:
+    """为 64 位安全的 Win32 Job / 进程 / 线程 API 显式声明 argtypes 与 restype，避免 HANDLE 截断为 c_int。"""
+    import ctypes
+
+    if sys.platform == "win32":
+        from ctypes import wintypes
+
+        handle_t: Any = wintypes.HANDLE
+        dword_t: Any = wintypes.DWORD
+        bool_t: Any = wintypes.BOOL
+        uint_t: Any = wintypes.UINT
+        lpvoid_t: Any = wintypes.LPVOID
+        lpcwstr_t: Any = wintypes.LPCWSTR
+    else:
+        handle_t = ctypes.c_void_p
+        dword_t = ctypes.c_uint32
+        bool_t = ctypes.c_int
+        uint_t = ctypes.c_uint
+        lpvoid_t = ctypes.c_void_p
+        lpcwstr_t = ctypes.c_wchar_p
+
+    kernel32.CreateJobObjectW.argtypes = [lpvoid_t, lpcwstr_t]
+    kernel32.CreateJobObjectW.restype = handle_t
+
+    kernel32.SetInformationJobObject.argtypes = [handle_t, ctypes.c_int, lpvoid_t, dword_t]
+    kernel32.SetInformationJobObject.restype = bool_t
+
+    kernel32.OpenProcess.argtypes = [dword_t, bool_t, dword_t]
+    kernel32.OpenProcess.restype = handle_t
+
+    kernel32.AssignProcessToJobObject.argtypes = [handle_t, handle_t]
+    kernel32.AssignProcessToJobObject.restype = bool_t
+
+    kernel32.TerminateJobObject.argtypes = [handle_t, uint_t]
+    kernel32.TerminateJobObject.restype = bool_t
+
+    kernel32.TerminateProcess.argtypes = [handle_t, uint_t]
+    kernel32.TerminateProcess.restype = bool_t
+
+    kernel32.CloseHandle.argtypes = [handle_t]
+    kernel32.CloseHandle.restype = bool_t
+
+    kernel32.CreateToolhelp32Snapshot.argtypes = [dword_t, dword_t]
+    kernel32.CreateToolhelp32Snapshot.restype = handle_t
+
+    kernel32.Thread32First.argtypes = [handle_t, lpvoid_t]
+    kernel32.Thread32First.restype = bool_t
+
+    kernel32.Thread32Next.argtypes = [handle_t, lpvoid_t]
+    kernel32.Thread32Next.restype = bool_t
+
+    kernel32.OpenThread.argtypes = [dword_t, bool_t, dword_t]
+    kernel32.OpenThread.restype = handle_t
+
+    kernel32.ResumeThread.argtypes = [handle_t]
+    kernel32.ResumeThread.restype = dword_t
+    return kernel32
+
+
+class _WindowsProcessJob:
+    """Windows Job Object 封装（CREATE_SUSPENDED 启动后先入组再恢复主线程，杜绝启动竞态并原子清理整棵进程树）。"""
+
+    def __init__(self, *, kernel32_loader: Optional[Callable[[], Any]] = None) -> None:
+        self._handle: Optional[int] = None
+        self._kernel32: Any = None
+        self._kernel32_loader = kernel32_loader
+
+    def _load_kernel32(self) -> Optional[Any]:
+        if self._kernel32 is not None:
+            return self._kernel32
+        if self._kernel32_loader is not None:
+            self._kernel32 = _configure_win32_kernel32(self._kernel32_loader())
+            return self._kernel32
+        if sys.platform != "win32":
+            return None
+        import ctypes
+
+        self._kernel32 = _configure_win32_kernel32(ctypes.WinDLL("kernel32", use_last_error=True))
+        return self._kernel32
+
+    @staticmethod
+    def _is_invalid_handle(handle: Any) -> bool:
+        import ctypes
+
+        invalid_value = ctypes.c_void_p(-1).value
+        return not handle or handle == invalid_value
+
+    def create(self) -> bool:
+        if self._handle is not None:
+            return True
+        kernel32 = self._load_kernel32()
+        if kernel32 is None:
+            return False
+        try:
+            import ctypes
+
+            job_handle = kernel32.CreateJobObjectW(None, None)
+            if not job_handle:
+                return False
+
+            class _IoCounters(ctypes.Structure):
+                _fields_ = [
+                    (name, ctypes.c_uint64)
+                    for name in (
+                        "ReadOperationCount",
+                        "WriteOperationCount",
+                        "OtherOperationCount",
+                        "ReadTransferCount",
+                        "WriteTransferCount",
+                        "OtherTransferCount",
+                    )
+                ]
+
+            class _BasicLimitInfo(ctypes.Structure):
+                _fields_ = [
+                    ("PerProcessUserTimeLimit", ctypes.c_int64),
+                    ("PerJobUserTimeLimit", ctypes.c_int64),
+                    ("LimitFlags", ctypes.c_uint32),
+                    ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t),
+                    ("ActiveProcessLimit", ctypes.c_uint32),
+                    ("Affinity", ctypes.c_size_t),
+                    ("PriorityClass", ctypes.c_uint32),
+                    ("SchedulingClass", ctypes.c_uint32),
+                ]
+
+            class _ExtendedLimitInfo(ctypes.Structure):
+                _fields_ = [
+                    ("BasicLimitInformation", _BasicLimitInfo),
+                    ("IoInfo", _IoCounters),
+                    ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t),
+                ]
+
+            info = _ExtendedLimitInfo()
+            info.BasicLimitInformation.LimitFlags = _WIN_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            ok = kernel32.SetInformationJobObject(
+                ctypes.c_void_p(job_handle),
+                _WIN_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                ctypes.byref(info),
+                ctypes.sizeof(info),
+            )
+            if not ok:
+                if not kernel32.CloseHandle(ctypes.c_void_p(job_handle)):
+                    logger.warning("配置 Job 失败后关闭 Windows Job 句柄亦失败")
+                return False
+            self._handle = int(job_handle)
+            return True
+        except Exception:
+            logger.debug("创建 Windows Job Object 失败，将回退 taskkill", exc_info=True)
+            self.close()
+            return False
+
+    def attach(self, pid: int) -> bool:
+        if self._handle is None and not self.create():
+            return False
+        kernel32 = self._load_kernel32()
+        if kernel32 is None or self._handle is None:
+            return False
+        try:
+            import ctypes
+
+            proc_handle = kernel32.OpenProcess(_WIN_PROCESS_SET_QUOTA | _WIN_PROCESS_TERMINATE, False, pid)
+            if not proc_handle:
+                return False
+            try:
+                assigned = bool(
+                    kernel32.AssignProcessToJobObject(ctypes.c_void_p(self._handle), ctypes.c_void_p(proc_handle))
+                )
+            finally:
+                if not kernel32.CloseHandle(ctypes.c_void_p(proc_handle)):
+                    logger.warning("关闭 Windows 进程句柄失败: pid=%s", pid)
+            return assigned
+        except Exception:
+            logger.debug("绑定 Windows Job Object 失败，将回退 taskkill", exc_info=True)
+            return False
+
+    def resume_process_threads(self, pid: int) -> bool:
+        """恢复 CREATE_SUSPENDED 启动的目标进程主线程；确保至少找到并成功恢复一条线程。"""
+        kernel32 = self._load_kernel32()
+        if kernel32 is None:
+            return False
+        try:
+            import ctypes
+
+            class _ThreadEntry32(ctypes.Structure):
+                _fields_ = [
+                    ("dwSize", ctypes.c_uint32),
+                    ("cntUsage", ctypes.c_uint32),
+                    ("th32ThreadID", ctypes.c_uint32),
+                    ("th32OwnerProcessID", ctypes.c_uint32),
+                    ("tpBasePri", ctypes.c_int32),
+                    ("tpDeltaPri", ctypes.c_int32),
+                    ("dwFlags", ctypes.c_uint32),
+                ]
+
+            snap = kernel32.CreateToolhelp32Snapshot(_WIN_TH32CS_SNAPTHREAD, 0)
+            if self._is_invalid_handle(snap):
+                return False
+            resumed_any = False
+            failed_any = False
+            try:
+                entry = _ThreadEntry32()
+                entry.dwSize = ctypes.sizeof(_ThreadEntry32)
+                has_entry = bool(kernel32.Thread32First(ctypes.c_void_p(snap), ctypes.byref(entry)))
+                while has_entry:
+                    if entry.th32OwnerProcessID == pid:
+                        thread_handle = kernel32.OpenThread(_WIN_THREAD_SUSPEND_RESUME, False, entry.th32ThreadID)
+                        if not thread_handle:
+                            failed_any = True
+                        else:
+                            try:
+                                prev_count = kernel32.ResumeThread(ctypes.c_void_p(thread_handle))
+                                if prev_count == _WIN_RESUME_THREAD_FAILED:
+                                    failed_any = True
+                                else:
+                                    resumed_any = True
+                            finally:
+                                if not kernel32.CloseHandle(ctypes.c_void_p(thread_handle)):
+                                    logger.warning("关闭 Windows 线程句柄失败: tid=%s", entry.th32ThreadID)
+                    entry.dwSize = ctypes.sizeof(_ThreadEntry32)
+                    has_entry = bool(kernel32.Thread32Next(ctypes.c_void_p(snap), ctypes.byref(entry)))
+            finally:
+                if not kernel32.CloseHandle(ctypes.c_void_p(snap)):
+                    logger.warning("关闭 Windows 线程快照句柄失败: pid=%s", pid)
+            return resumed_any and not failed_any
+        except Exception:
+            logger.warning("恢复挂起的 Windows ACP 子进程线程失败: pid=%s", pid, exc_info=True)
+            return False
+
+    def terminate_process(self, pid: int) -> bool:
+        """极端回退：当挂起子进程既无法绑定也无法恢复时直接终止，防止遗留挂起僵尸进程。"""
+        kernel32 = self._load_kernel32()
+        if kernel32 is None:
+            return False
+        try:
+            import ctypes
+
+            proc_handle = kernel32.OpenProcess(_WIN_PROCESS_TERMINATE, False, pid)
+            if not proc_handle:
+                return False
+            try:
+                return bool(kernel32.TerminateProcess(ctypes.c_void_p(proc_handle), 1))
+            finally:
+                if not kernel32.CloseHandle(ctypes.c_void_p(proc_handle)):
+                    logger.warning("终止后关闭 Windows 进程句柄失败: pid=%s", pid)
+        except Exception:
+            logger.warning("终止挂起的 Windows ACP 子进程失败: pid=%s", pid, exc_info=True)
+            return False
+
+    def close(self) -> bool:
+        handle = self._handle
+        if handle is None:
+            return True
+        self._handle = None
+        kernel32 = self._load_kernel32()
+        if kernel32 is None:
+            return False
+        try:
+            import ctypes
+
+            get_last_error = getattr(ctypes, "get_last_error", None)
+            terminated = bool(kernel32.TerminateJobObject(ctypes.c_void_p(handle), 1))
+            if not terminated:
+                err_code = get_last_error() if callable(get_last_error) else 0
+                logger.warning("终止 Windows Job Object 进程树失败: error=%s", err_code)
+            closed = bool(kernel32.CloseHandle(ctypes.c_void_p(handle)))
+            if not closed:
+                err_code = get_last_error() if callable(get_last_error) else 0
+                logger.warning("关闭 Windows Job Object 句柄失败: error=%s", err_code)
+            return terminated and closed
+        except Exception:
+            logger.warning("关闭 Windows Job Object 异常，将回退 taskkill", exc_info=True)
+            return False
+
+
 class ACPRequestError(RuntimeError):
     """对端已返回请求错误，与断线或超时导致的结果未知区分。"""
 
@@ -195,6 +885,8 @@ class ACPConnection:
     ) -> None:
         self.update = update
         self.permission_handler = permission_handler
+        self.permission_can_send: Optional[Callable[[Dict[str, Any], Dict[str, Any]], bool]] = None
+        self.permission_guard: Optional[Callable[[Dict[str, Any]], Callable[[Dict[str, Any]], bool]]] = None
         self.process: Optional[asyncio.subprocess.Process] = None
         self.stdout: Optional[asyncio.StreamReader] = None
         self.stdin: Optional[asyncio.StreamWriter] = None
@@ -209,6 +901,11 @@ class ACPConnection:
         self.capabilities: Dict[str, Any] = {}
         self.auth_methods: List[Dict[str, Any]] = []
         self._remote_cwd_configured: str = ""
+        self._process_pid: Optional[int] = None
+        self._process_pgid: Optional[int] = None
+        self._win_job: Optional[_WindowsProcessJob] = None
+        self._closing: bool = False
+        self._write_timeout: float = 30.0
 
     async def initialize(
         self,
@@ -221,6 +918,8 @@ class ACPConnection:
     ) -> Dict[str, Any]:
         """两种 ACP 使用方共用连接选择和握手，业务状态由各自保存。"""
         self._remote_cwd_configured = config.acp_remote_cwd
+        raw_timeout = float(config.acp_timeout)
+        self._write_timeout = max(1.0, raw_timeout) if math.isfinite(raw_timeout) and raw_timeout > 0 else 30.0
         if config.connection == "dsh_desktop":
             await self.connect_desktop(desktop_manifest(config), config.acp_timeout)
         else:
@@ -236,7 +935,12 @@ class ACPConnection:
             {
                 "protocolVersion": 1,
                 "clientInfo": {"name": client_name, "version": "1"},
-                "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False},
+                "clientCapabilities": {
+                    "fs": {"readTextFile": False, "writeTextFile": False},
+                    "terminal": False,
+                    "plan": {},
+                    "session": {"configOptions": {"boolean": {}}},
+                },
             },
             config.acp_timeout,
         )
@@ -246,9 +950,10 @@ class ACPConnection:
         self.auth_methods = (
             [item for item in raw_auth_methods if isinstance(item, dict)] if isinstance(raw_auth_methods, list) else []
         )
-        capabilities = initialized["agentCapabilities"]
+        capabilities = initialized.get("agentCapabilities")
         self.capabilities = capabilities if isinstance(capabilities, dict) else {}
-        if require_http_mcp and not self.capabilities.get("mcpCapabilities", {}).get("http", False):
+        mcp_caps = self.capabilities.get("mcpCapabilities")
+        if require_http_mcp and not (isinstance(mcp_caps, dict) and mcp_caps.get("http") is True):
             if config.acp_remote_cwd:
                 raise ValueError(
                     "外部 Agent 未声明 HTTP MCP 能力，且已配置远程工作目录，无法使用本机 stdio MCP 桥接挂载麦麦工具"
@@ -261,13 +966,13 @@ class ACPConnection:
         cwd: str,
         mount: Optional[Dict[str, Any]],
         session_id: Optional[str],
-        timeout: float,
+        timeout: Optional[float],
         *,
         resume_method: str = "resume",
     ) -> Dict[str, Any]:
         effective_mount = (
             build_mcp_server_mount(self.capabilities, mount, remote_cwd=self._remote_cwd_configured)
-            if mount is not None and self.capabilities and mount.get("type") == "http"
+            if mount is not None and mount.get("type") == "http"
             else mount
         )
         params: Dict[str, Any] = {
@@ -317,17 +1022,45 @@ class ACPConnection:
         if executable is None:
             raise FileNotFoundError(f"找不到 ACP 启动程序：{command}")
         if os.name == "nt":
-            self.process = await asyncio.create_subprocess_exec(
-                executable,
-                *args,
-                cwd=cwd,
-                env=process_env,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                limit=16 * 1024 * 1024,
-                creationflags=subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP,
+            win_job: Optional[_WindowsProcessJob] = None
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
+                subprocess, "CREATE_NEW_PROCESS_GROUP", 0
             )
+            candidate_job = _WindowsProcessJob()
+            if candidate_job.create():
+                win_job = candidate_job
+                creationflags |= _WIN_CREATE_SUSPENDED
+            try:
+                self.process = await asyncio.create_subprocess_exec(
+                    executable,
+                    *args,
+                    cwd=cwd,
+                    env=process_env,
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    limit=16 * 1024 * 1024,
+                    creationflags=creationflags,
+                )
+                self._process_pid = self.process.pid
+                self._process_pgid = None
+                if win_job is not None and self._process_pid is not None:
+                    attached = win_job.attach(self._process_pid)
+                    if attached:
+                        if win_job.resume_process_threads(self._process_pid):
+                            self._win_job = win_job
+                        else:
+                            win_job.close()
+                            raise OSError(f"无法恢复已挂起的 ACP 子进程主线程: pid={self._process_pid}")
+                    else:
+                        win_job.close()
+                        if not win_job.resume_process_threads(self._process_pid):
+                            win_job.terminate_process(self._process_pid)
+                            raise OSError(f"无法恢复未绑定 Job 的 ACP 子进程主线程: pid={self._process_pid}")
+            except BaseException:
+                if win_job is not None and self._win_job is None:
+                    win_job.close()
+                raise
         else:
             self.process = await asyncio.create_subprocess_exec(
                 executable,
@@ -340,6 +1073,8 @@ class ACPConnection:
                 limit=16 * 1024 * 1024,
                 start_new_session=True,
             )
+            self._process_pid = self.process.pid
+            self._process_pgid = self.process.pid
         self.stdout, self.stdin = self.process.stdout, self.process.stdin
         self._reader = asyncio.create_task(self._read_loop(), name="agent.acp.read")
         self._stderr = asyncio.create_task(self._read_errors(), name="agent.acp.stderr")
@@ -388,37 +1123,141 @@ class ACPConnection:
         self.stdout, self.stdin = reader, writer
         self._reader = asyncio.create_task(self._read_loop(), name="agent.acp.desktop.read")
 
-    async def send(self, payload: Dict[str, Any]) -> None:
-        if self.stdin is None:
-            raise RuntimeError("ACP 连接未启动")
+    def _fail_transport(self, exc: Exception) -> None:
+        if self.failure is None:
+            self.failure = exc
+        if self.stdin is not None:
+            with contextlib.suppress(Exception):
+                self.stdin.close()
+        for future in list(self._pending.values()):
+            if not future.done():
+                future.set_exception(self.failure)
+
+    async def send(
+        self,
+        payload: Dict[str, Any],
+        *,
+        timeout: Optional[float] = None,
+        before_write: Optional[Callable[[], Optional[Dict[str, Any]]]] = None,
+    ) -> None:
+        if self.stdin is None or self._closing:
+            raise RuntimeError("ACP 连接未启动或正在关闭")
         if self.failure is not None:
             raise self.failure
-        data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
-        async with self._write_lock:
-            self.stdin.write(data)
-            await self.stdin.drain()
+
+        async def _write_locked() -> None:
+            async with self._write_lock:
+                if self.stdin is None or self._closing:
+                    raise RuntimeError("ACP 连接未启动或正在关闭")
+                if self.failure is not None:
+                    raise self.failure
+                effective_payload = before_write() if before_write is not None else payload
+                if effective_payload is None:
+                    return
+                data = (json.dumps(effective_payload, ensure_ascii=False) + "\n").encode("utf-8")
+                self.stdin.write(data)
+                await self.stdin.drain()
+
+        effective_timeout = self._write_timeout if timeout is None else timeout
+        if not math.isfinite(effective_timeout) or effective_timeout <= 0:
+            effective_timeout = self._write_timeout
+        try:
+            await asyncio.wait_for(_write_locked(), effective_timeout)
+        except asyncio.TimeoutError:
+            err = ACPWriteTimeoutError("ACP stdin 写入超时，对端可能已停止读取管道")
+            self._fail_transport(err)
+            raise err from None
 
     async def request(self, method: str, params: Dict[str, Any], timeout: Optional[float] = None) -> Any:
         self._sequence += 1
         request_id = self._sequence
         future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
         self._pending[request_id] = future
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout if timeout is not None else None
         try:
-            await self.send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
-            return await (asyncio.wait_for(future, timeout) if timeout is not None else future)
+            send_timeout = (
+                min(self._write_timeout, max(0.05, deadline - loop.time()))
+                if deadline is not None
+                else self._write_timeout
+            )
+            await self.send(
+                {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params},
+                timeout=send_timeout,
+            )
+            if deadline is None:
+                return await future
+            remaining = max(0.0, deadline - loop.time())
+            return await asyncio.wait_for(future, remaining)
         finally:
             self._pending.pop(request_id, None)
 
-    async def notify(self, method: str, params: Dict[str, Any]) -> None:
-        await self.send({"jsonrpc": "2.0", "method": method, "params": params})
+    async def notify(self, method: str, params: Dict[str, Any], *, timeout: Optional[float] = None) -> None:
+        await self.send({"jsonrpc": "2.0", "method": method, "params": params}, timeout=timeout)
+
+    def _record_stderr_line(self, raw_line: bytes) -> None:
+        try:
+            text = sanitize_acp_stderr(raw_line.decode("utf-8", errors="replace").rstrip())
+        except Exception:
+            text = _STDERR_REDACTED_TRUNCATED_STRUCTURED
+        if text:
+            self._errors.append(text)
+            logger.warning("ACP stderr: %s", text)
+
+    def _record_oversized_stderr_line(self) -> None:
+        self._errors.append(_STDERR_OVERSIZED_LINE_NOTICE)
+        logger.warning("ACP stderr: %s", _STDERR_OVERSIZED_LINE_NOTICE)
 
     async def _read_errors(self) -> None:
         assert self.process is not None and self.process.stderr is not None
-        while line := await self.process.stderr.readline():
-            text = sanitize_acp_stderr(line.decode("utf-8", errors="replace").rstrip())
-            if text:
-                self._errors.append(text)
-                logger.warning("ACP stderr: %s", text)
+        stderr = self.process.stderr
+        buf = bytearray()
+        dropping_oversized = False
+        try:
+            # 按块读取并自行分行：避免单条超限（如 >16 MiB）日志触发 StreamReader.readline() 的 ValueError，
+            # 同时在读取层直接丢弃超限整行（含尾部潜在凭据）并继续排空后续日志。
+            while chunk := await stderr.read(_STDERR_READ_CHUNK_BYTES):
+                pos = 0
+                total = len(chunk)
+                while pos < total:
+                    nl = chunk.find(b"\n", pos)
+                    if dropping_oversized:
+                        if nl == -1:
+                            pos = total
+                        else:
+                            self._record_oversized_stderr_line()
+                            dropping_oversized = False
+                            pos = nl + 1
+                        continue
+                    if nl == -1:
+                        remaining = total - pos
+                        if len(buf) + remaining > _MAX_STDERR_RAW_LINE_BYTES:
+                            buf.clear()
+                            dropping_oversized = True
+                        else:
+                            buf.extend(chunk[pos:total])
+                        pos = total
+                        continue
+                    seg_len = nl - pos
+                    if len(buf) + seg_len > _MAX_STDERR_RAW_LINE_BYTES:
+                        buf.clear()
+                        self._record_oversized_stderr_line()
+                    elif buf:
+                        buf.extend(chunk[pos:nl])
+                        self._record_stderr_line(bytes(buf))
+                        buf.clear()
+                    else:
+                        self._record_stderr_line(chunk[pos:nl])
+                    pos = nl + 1
+            if dropping_oversized:
+                self._record_oversized_stderr_line()
+            elif buf:
+                self._record_stderr_line(bytes(buf))
+                buf.clear()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("ACP stderr 读取任务异常中止", exc_info=True)
 
     async def _read_loop(self) -> None:
         assert self.stdout is not None
@@ -434,9 +1273,17 @@ class ACPConnection:
                     if message["method"] == "session/update":
                         await self.update(message["params"])
                     elif "id" in message:
+                        # 收到权限请求当下即同步捕获回合令牌守卫，杜绝 create_task 调度间隙回合已切换。
+                        captured_guard: Optional[Callable[[Dict[str, Any]], bool]] = None
+                        if (
+                            message["method"] == "session/request_permission"
+                            and self.permission_guard is not None
+                            and isinstance(message.get("params"), dict)
+                        ):
+                            captured_guard = self.permission_guard(message["params"])
                         # 服务端请求（尤其是人工审批权限）必须异步派发，防止阻塞读循环导致并发会话卡死。
                         req_task = asyncio.create_task(
-                            self._server_request(message),
+                            self._server_request(message, permission_guard=captured_guard),
                             name=f"agent.acp.server.{message['id']}",
                         )
                         self._server_tasks.add(req_task)
@@ -460,74 +1307,141 @@ class ACPConnection:
                 if not future.done():
                     future.set_exception(self.failure or ConnectionError("ACP 连接已关闭"))
 
-    async def _server_request(self, message: Dict[str, Any]) -> None:
+    async def _server_request(
+        self,
+        message: Dict[str, Any],
+        *,
+        permission_guard: Optional[Callable[[Dict[str, Any]], bool]] = None,
+    ) -> None:
         response: Dict[str, Any] = {"jsonrpc": "2.0", "id": message["id"]}
+        before_write: Optional[Callable[[], Optional[Dict[str, Any]]]] = None
         if message["method"] == "session/request_permission":
             params = message.get("params") or {}
+            if permission_guard is None and self.permission_guard is not None and isinstance(params, dict):
+                permission_guard = self.permission_guard(params)
             if self.permission_handler is not None:
                 try:
                     response["result"] = await self.permission_handler(params)
                 except asyncio.CancelledError:
-                    response["result"] = {"outcome": {"outcome": "cancelled"}}
-                    with contextlib.suppress(Exception):
-                        await self.send(response)
+                    if not self._closing and self.failure is None:
+                        response["result"] = {"outcome": {"outcome": "cancelled"}}
+                        with contextlib.suppress(Exception):
+                            await self.send(response, timeout=1.0)
                     return
                 except Exception:
                     logger.warning("ACP 权限审批处理异常，已按取消返回", exc_info=True)
                     response["result"] = {"outcome": {"outcome": "cancelled"}}
+                can_send = self.permission_can_send
+                if permission_guard is not None or (can_send is not None and isinstance(params, dict)):
+
+                    def _guarded_payload() -> Dict[str, Any]:
+                        allowed = (
+                            permission_guard(response["result"])
+                            if permission_guard is not None
+                            else bool(can_send is None or can_send(params, response["result"]))
+                        )
+                        if not allowed:
+                            return {
+                                "jsonrpc": "2.0",
+                                "id": message["id"],
+                                "result": {"outcome": {"outcome": "cancelled"}},
+                            }
+                        return response
+
+                    before_write = _guarded_payload
             else:
-                # 默认兼容路径：优先选择 allow_always 放行，无该选项时自动回退 allow_once。
+                # 无审批处理器时（例如外接 Planner）严格保持单次授权语义，不创建外部持久授权。
                 raw_options = params.get("options") if isinstance(params, dict) else []
                 options = [opt for opt in raw_options if isinstance(opt, dict)] if isinstance(raw_options, list) else []
-                response["result"] = pick_permission_option(options, "allow_always")
+                response["result"] = pick_permission_option(options, "allow_once")
         else:
             response["error"] = {"code": -32601, "message": "客户端未提供此能力：" + str(message["method"])}
-        with contextlib.suppress(ConnectionError, RuntimeError):
-            await self.send(response)
+        with contextlib.suppress(ConnectionError, RuntimeError, TimeoutError):
+            if (
+                before_write is not None
+                and type(self).send is ACPConnection.send
+                and getattr(self.send, "__func__", None) is ACPConnection.send
+            ):
+                await self.send(response, timeout=2.0, before_write=before_write)
+            else:
+                payload_to_send = before_write() if before_write is not None else response
+                if payload_to_send is not None:
+                    await self.send(payload_to_send, timeout=2.0)
 
     async def close(self, timeout: float) -> None:
+        self._closing = True
         for req_task in list(self._server_tasks):
             req_task.cancel()
-        if self._server_tasks:
-            await asyncio.gather(*list(self._server_tasks), return_exceptions=True)
-            self._server_tasks.clear()
+        # 先关闭写入管道以立即打断潜在的写背压阻塞并向子进程发送 EOF，再限时等待服务端请求任务退出。
         if self.stdin is not None:
-            self.stdin.close()
+            with contextlib.suppress(Exception):
+                self.stdin.close()
             if self.process is None:
-                await self.stdin.wait_closed()
-        if self.process is not None and self.process.returncode is None:
-            try:
-                await asyncio.wait_for(self.process.wait(), timeout)
-            except asyncio.TimeoutError:
-                if os.name == "nt":
-                    with contextlib.suppress(OSError):
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(self.stdin.wait_closed(), min(max(timeout, 0.2), 1.0))
+        if self._server_tasks:
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(
+                    asyncio.gather(*list(self._server_tasks), return_exceptions=True),
+                    min(max(timeout, 0.2), 1.0),
+                )
+            self._server_tasks.clear()
+        if self.process is not None:
+            if self.process.returncode is None:
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(self.process.wait(), timeout)
+            if os.name == "nt":
+                job_cleaned = False
+                if self._win_job is not None:
+                    # 先终止 Job 进程树再关闭句柄并校验返回值；若任一步失败立即回退 taskkill。
+                    job_cleaned = self._win_job.close()
+                    self._win_job = None
+                if not job_cleaned and self._process_pid is not None:
+                    with contextlib.suppress(OSError, asyncio.TimeoutError):
                         killer = await asyncio.create_subprocess_exec(
                             "taskkill",
                             "/PID",
-                            str(self.process.pid),
+                            str(self._process_pid),
                             "/T",
                             "/F",
                             stdout=asyncio.subprocess.DEVNULL,
                             stderr=asyncio.subprocess.DEVNULL,
-                            creationflags=subprocess.CREATE_NO_WINDOW,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                         )
-                        await killer.wait()
-                else:
-                    import signal
+                        rc = await asyncio.wait_for(killer.wait(), min(max(timeout, 2.0), 5.0))
+                        if rc not in (0, 128):
+                            logger.warning("taskkill 清理 ACP 进程树返回非零状态: pid=%s rc=%s", self._process_pid, rc)
+            elif self._process_pgid is not None:
+                import signal
 
+                pgid = self._process_pgid
+                group_alive = False
+                try:
+                    # 无论父进程是否已提前退出，均按启动时记录的进程组清理可能残留的 MCP 后代进程。
+                    os.killpg(pgid, signal.SIGTERM)
+                    group_alive = True
+                except ProcessLookupError:
+                    group_alive = False
+                except (PermissionError, OSError):
+                    group_alive = False
+                if group_alive:
+                    if self.process.returncode is None:
+                        with contextlib.suppress(asyncio.TimeoutError):
+                            await asyncio.wait_for(self.process.wait(), min(max(timeout, 0.1), 1.5))
+                    else:
+                        # 父进程已退但子进程组仍在，短暂宽限后再检查组是否清空。
+                        await asyncio.sleep(min(max(timeout, 0.05), 0.3))
                     with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-                        os.killpg(os.getpgid(self.process.pid), signal.SIGTERM)
-                    try:
-                        await asyncio.wait_for(self.process.wait(), min(timeout, 1.5))
-                    except asyncio.TimeoutError:
-                        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-                            os.killpg(os.getpgid(self.process.pid), signal.SIGKILL)
+                        os.killpg(pgid, signal.SIGKILL)
+            if self.process.returncode is None:
                 with contextlib.suppress(asyncio.TimeoutError):
                     await asyncio.wait_for(self.process.wait(), max(timeout, 2.0))
         for task in (self._reader, self._stderr):
             if task is not None:
                 task.cancel()
                 try:
-                    await task
-                except asyncio.CancelledError:
+                    await asyncio.wait_for(task, min(max(timeout, 0.2), 1.0))
+                except (asyncio.CancelledError, asyncio.TimeoutError):
                     pass
+                except Exception:
+                    logger.warning("ACP 后台读取任务关闭时返回异常", exc_info=True)

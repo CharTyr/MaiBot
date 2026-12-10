@@ -6,7 +6,7 @@
 """
 
 from concurrent.futures import Future, ThreadPoolExecutor
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Set
 from urllib import error as urllib_error
 from urllib import request as urllib_request
 
@@ -20,6 +20,7 @@ ENV_BRIDGE_TOKEN = "MAIBOT_MCP_BRIDGE_TOKEN"
 ENV_BRIDGE_TIMEOUT = "MAIBOT_MCP_BRIDGE_TIMEOUT"
 
 _MAX_CONCURRENT_REQUESTS = 8
+_QUEUE_MULTIPLIER = 4
 # 显式使用空 ProxyHandler，避免 HTTP_PROXY / ALL_PROXY / 系统代理劫持 127.0.0.1 本机 MCP 回连。
 _NO_PROXY_OPENER = urllib_request.build_opener(urllib_request.ProxyHandler({}))
 
@@ -68,8 +69,8 @@ def forward_jsonrpc_message(
     if not stripped:
         return []
     try:
-        parsed = json.loads(stripped)
-    except json.JSONDecodeError as exc:
+        parsed = json.loads(stripped.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         return [_make_jsonrpc_error(None, f"无效的 JSON-RPC 请求：{exc}", code=-32700)]
 
     has_id = isinstance(parsed, dict) and "id" in parsed and parsed["id"] is not None
@@ -91,7 +92,10 @@ def forward_jsonrpc_message(
     except urllib_error.HTTPError as exc:
         if not has_id:
             return []
-        detail = exc.read().decode("utf-8", errors="replace").strip()
+        try:
+            detail = exc.read().decode("utf-8", errors="replace").strip()
+        except Exception:
+            detail = ""
         summary = f"MCP HTTP 桥接返回状态 {exc.code}" + (f"：{detail[:300]}" if detail else "")
         return [_make_jsonrpc_error(request_id, summary)]
     except Exception as exc:
@@ -115,14 +119,16 @@ def run_bridge(
     stdout_buffer: Optional[Any] = None,
     max_workers: int = _MAX_CONCURRENT_REQUESTS,
 ) -> int:
-    """主循环：持续从 stdin 读取 NDJSON 并并发转发到麦麦本机 MCP HTTP 服务。"""
+    """主循环：持续从 stdin 读取 NDJSON 并受限并发转发到麦麦本机 MCP HTTP 服务。"""
     in_stream = stdin_buffer if stdin_buffer is not None else sys.stdin.buffer
     out_stream = stdout_buffer if stdout_buffer is not None else sys.stdout.buffer
+    workers = max(1, max_workers)
     write_lock = threading.Lock()
-    inflight: List[Future[None]] = []
+    inflight_lock = threading.Lock()
+    inflight: Set[Future[None]] = set()
+    slots = threading.BoundedSemaphore(workers * _QUEUE_MULTIPLIER)
 
-    def dispatch_one(line_bytes: bytes) -> None:
-        responses = forward_jsonrpc_message(line_bytes, url=url, token=token, timeout=timeout)
+    def _write_payloads(responses: Sequence[bytes]) -> None:
         if not responses:
             return
         with write_lock:
@@ -133,15 +139,53 @@ def run_bridge(
                 out_stream.write(single_line + b"\n")
             out_stream.flush()
 
-    with ThreadPoolExecutor(max_workers=max(1, max_workers), thread_name_prefix="maibot-mcp-bridge") as pool:
+    def dispatch_one(line_bytes: bytes) -> None:
+        try:
+            responses = forward_jsonrpc_message(line_bytes, url=url, token=token, timeout=timeout)
+            _write_payloads(responses)
+        except Exception as exc:
+            # 兜底捕获未预期异常，尽量按 JSON-RPC 请求语义返回错误，避免异常滞留在 Future 中静默丢失。
+            req_id: Any = None
+            has_id = False
+            try:
+                parsed = json.loads(line_bytes.decode("utf-8"))
+                if isinstance(parsed, dict) and "id" in parsed and parsed["id"] is not None:
+                    has_id = True
+                    req_id = parsed["id"]
+            except Exception:
+                pass
+            if has_id:
+                try:
+                    _write_payloads([_make_jsonrpc_error(req_id, f"MCP stdio 桥接内部异常：{exc}")])
+                except Exception:
+                    pass
+        finally:
+            slots.release()
+
+    pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="maibot-mcp-bridge")
+    try:
         for raw_line in in_stream:
             if not raw_line:
                 break
             if not raw_line.strip():
                 continue
-            inflight.append(pool.submit(dispatch_one, raw_line))
-        for future in inflight:
-            future.result()
+            slots.acquire()
+            try:
+                fut = pool.submit(dispatch_one, raw_line)
+            except Exception:
+                slots.release()
+                raise
+            with inflight_lock:
+                inflight.add(fut)
+
+            def _cleanup(done: Future[None]) -> None:
+                with inflight_lock:
+                    inflight.discard(done)
+
+            fut.add_done_callback(_cleanup)
+    finally:
+        # stdin 到达 EOF 后取消尚未开始执行的排队任务，仅等待已在途请求结束。
+        pool.shutdown(wait=True, cancel_futures=True)
     return 0
 
 

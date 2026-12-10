@@ -90,7 +90,7 @@ def parse_plan_markdown(markdown: str) -> List[Dict[str, Any]]:
 
 
 def normalize_usage_payload(raw_usage: Any) -> Optional[Dict[str, int]]:
-    """归一化 ACP usage_update 载荷（兼容 camelCase 与 snake_case 字段）。"""
+    """归一化 ACP usage_update 载荷（兼容累计 token 统计与 ACP v1 上下文窗口 used/size 字段）。"""
     if not isinstance(raw_usage, dict):
         return None
     nested = raw_usage.get("usage")
@@ -101,13 +101,22 @@ def normalize_usage_payload(raw_usage: Any) -> Optional[Dict[str, int]]:
         "output_tokens": ("outputTokens", "output_tokens"),
         "cached_read_tokens": ("cachedReadTokens", "cached_read_tokens"),
         "thought_tokens": ("thoughtTokens", "thought_tokens"),
+        "context_used": ("used", "contextUsed", "context_used"),
+        "context_size": ("size", "contextSize", "context_size"),
     }
     out: Dict[str, int] = {}
     for target_key, candidates in mapping.items():
-        for cand in candidates:
-            val = source.get(cand)
-            if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
-                out[target_key] = val
+        for container in (source, raw_usage):
+            if not isinstance(container, dict):
+                continue
+            matched = False
+            for cand in candidates:
+                val = container.get(cand)
+                if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+                    out[target_key] = val
+                    matched = True
+                    break
+            if matched:
                 break
     if "total_tokens" not in out and ("input_tokens" in out or "output_tokens" in out):
         out["total_tokens"] = out.get("input_tokens", 0) + out.get("output_tokens", 0)
@@ -302,13 +311,14 @@ class PendingPermissionRecord:
         *,
         chat_name_resolver: Callable[[str], str],
         now: float,
+        redact_shared_session: bool = False,
     ) -> Dict[str, Any]:
         return {
             "request_id": self.request_id,
             "scope_key": self.scope_key,
             "chat_id": self.chat_id,
             "chat_name": chat_name_resolver(self.chat_id) if self.chat_id else "",
-            "session_id": self.session_id,
+            "session_id": "" if (redact_shared_session and self.scope_key == SHARED_SCOPE_KEY) else self.session_id,
             "tool_call_id": self.tool_call_id,
             "tool_kind": self.tool_kind,
             "title": self.title,
@@ -336,6 +346,7 @@ class AgentTaskRecord:
     active_tool: Optional[str] = None
     last_tool: Optional[str] = None
     tool_calls_count: int = 0
+    seen_tool_call_ids: Set[str] = field(default_factory=set)
     error: str = ""
 
     def to_dict(
@@ -344,11 +355,15 @@ class AgentTaskRecord:
         chat_name_resolver: Callable[[str], str],
         now: float,
         queue_position: Optional[int] = None,
+        redact_shared_session: bool = False,
     ) -> Dict[str, Any]:
         elapsed_sec: Optional[float] = None
         if self.started_at is not None:
             end_ts = self.finished_at if self.finished_at is not None else now
             elapsed_sec = round(max(0.0, end_ts - self.started_at), 1)
+        external_sid = (
+            None if (redact_shared_session and self.scope_key == SHARED_SCOPE_KEY) else self.external_session_id
+        )
         payload: Dict[str, Any] = {
             "task_id": self.task_id,
             "scope_key": self.scope_key,
@@ -360,7 +375,7 @@ class AgentTaskRecord:
             "started_at": self.started_at,
             "finished_at": self.finished_at,
             "elapsed_sec": elapsed_sec,
-            "external_session_id": self.external_session_id,
+            "external_session_id": external_sid,
             "active_tool": self.active_tool,
             "last_tool": self.last_tool,
             "tool_calls_count": self.tool_calls_count,
@@ -383,6 +398,7 @@ class ScopeRuntimeState:
     active_tool: Optional[str] = None
     last_tool: Optional[str] = None
     plan: List[Dict[str, Any]] = field(default_factory=list)
+    plans_by_id: Dict[str, List[Dict[str, Any]]] = field(default_factory=dict)
     last_thought: str = ""
     usage: Optional[Dict[str, int]] = None
     modes: Optional[Dict[str, Any]] = None
@@ -517,6 +533,7 @@ class AgentTaskTracker:
         scope.last_thought = ""
         scope.usage = None
         scope.plan = []
+        scope.plans_by_id = {}
         for task_id in task_ids:
             record = self._tasks.get(task_id)
             if record is None:
@@ -558,7 +575,14 @@ class AgentTaskTracker:
         scope.usage = normalized
         return dict(normalized)
 
-    def note_tool_update(self, scope_key: str, *, title: str, status: str) -> None:
+    def note_tool_update(
+        self,
+        scope_key: str,
+        *,
+        title: str,
+        status: str,
+        call_id: str = "",
+    ) -> None:
         now = time.time()
         scope = self._ensure_scope(scope_key)
         scope.last_activity_at = now
@@ -572,27 +596,66 @@ class AgentTaskTracker:
                 continue
             record.active_tool = title if is_active else None
             record.last_tool = title
-            if status == "pending":
+            if call_id:
+                if call_id not in record.seen_tool_call_ids:
+                    record.seen_tool_call_ids.add(call_id)
+                    record.tool_calls_count += 1
+            elif status == "pending":
                 record.tool_calls_count += 1
 
-    def update_plan(self, scope_key: str, raw_entries: Sequence[Any]) -> Optional[List[Dict[str, Any]]]:
-        """更新指定会话的 ACP 原生计划步骤；内容未变化时返回 None 以避免刷屏。"""
+    @staticmethod
+    def _rebuild_scope_plan(scope: ScopeRuntimeState) -> List[Dict[str, Any]]:
+        merged: List[Dict[str, Any]] = []
+        for entries in scope.plans_by_id.values():
+            merged.extend(dict(entry) for entry in entries)
+        return merged
+
+    def update_plan(
+        self,
+        scope_key: str,
+        raw_entries: Sequence[Any],
+        *,
+        plan_id: Optional[str] = None,
+    ) -> Optional[List[Dict[str, Any]]]:
+        """更新指定会话的 ACP 原生计划步骤（按 planId 隔离）；内容未变化时返回 None 以避免刷屏或误续看门狗。"""
         normalized = normalize_plan_entries(raw_entries)
         scope = self._ensure_scope(scope_key)
-        scope.last_activity_at = time.time()
-        if scope.plan == normalized:
+        effective_id = plan_id.strip() if isinstance(plan_id, str) and plan_id.strip() else "default"
+        if scope.plans_by_id.get(effective_id) == normalized:
             return None
-        scope.plan = normalized
-        return [dict(entry) for entry in normalized]
+        if normalized:
+            scope.plans_by_id[effective_id] = normalized
+        else:
+            scope.plans_by_id.pop(effective_id, None)
+        merged = self._rebuild_scope_plan(scope)
+        if scope.plan == merged:
+            return None
+        scope.plan = merged
+        scope.last_activity_at = time.time()
+        return [dict(entry) for entry in merged]
 
-    def update_plan_markdown(self, scope_key: str, markdown: str) -> Optional[List[Dict[str, Any]]]:
-        return self.update_plan(scope_key, parse_plan_markdown(markdown))
+    def update_plan_markdown(
+        self,
+        scope_key: str,
+        markdown: str,
+        *,
+        plan_id: Optional[str] = None,
+    ) -> Optional[List[Dict[str, Any]]]:
+        return self.update_plan(scope_key, parse_plan_markdown(markdown), plan_id=plan_id)
 
-    def clear_plan(self, scope_key: str) -> bool:
+    def clear_plan(self, scope_key: str, *, plan_id: Optional[str] = None) -> bool:
         scope = self._scopes.get(scope_key)
-        if scope is None or not scope.plan:
+        if scope is None or (not scope.plan and not scope.plans_by_id):
             return False
-        scope.plan = []
+        if isinstance(plan_id, str) and plan_id.strip():
+            cleaned = plan_id.strip()
+            if cleaned not in scope.plans_by_id:
+                return False
+            scope.plans_by_id.pop(cleaned, None)
+            scope.plan = self._rebuild_scope_plan(scope)
+        else:
+            scope.plans_by_id.clear()
+            scope.plan = []
         scope.last_activity_at = time.time()
         return True
 
@@ -693,7 +756,8 @@ class AgentTaskTracker:
         for opt in options:
             if not isinstance(opt, dict):
                 continue
-            opt_id = str(opt.get("optionId") or "").strip()
+            raw_opt_id = opt.get("optionId")
+            opt_id = raw_opt_id if isinstance(raw_opt_id, str) else ""
             kind = str(opt.get("kind") or "").strip()
             name = str(opt.get("name") or kind or opt_id).strip()
             if opt_id and kind:
@@ -767,18 +831,19 @@ class AgentTaskTracker:
     ) -> Dict[str, Any]:
         """生成状态快照；传入 chat_id 时仅暴露该聊天自己的任务与会话，避免跨聊信息泄露。"""
         now = time.time()
-        queued_positions: Dict[str, int] = {}
+        is_scoped = chat_id is not None
         queued_per_scope: Dict[str, int] = {}
         queued_tasks: List[Dict[str, Any]] = []
+        own_queue_pos = 0
 
         for position, record in enumerate(inbox, start=1):
             task_id = str(record.get("id", ""))
             origin = str(record.get("reply_to", ""))
             scope_key = scope_resolver(origin)
-            queued_positions[task_id] = position
             queued_per_scope[scope_key] = queued_per_scope.get(scope_key, 0) + 1
-            if chat_id is not None and origin != chat_id:
+            if is_scoped and origin != chat_id:
                 continue
+            own_queue_pos += 1
             tracked = self._tasks.get(task_id)
             if tracked is None:
                 tracked = AgentTaskRecord(
@@ -792,7 +857,8 @@ class AgentTaskTracker:
                 tracked.to_dict(
                     chat_name_resolver=chat_name_resolver,
                     now=now,
-                    queue_position=position,
+                    queue_position=own_queue_pos if is_scoped else position,
+                    redact_shared_session=is_scoped,
                 )
             )
 
@@ -800,9 +866,15 @@ class AgentTaskTracker:
         for task in self._tasks.values():
             if task.status != "running":
                 continue
-            if chat_id is not None and task.chat_id != chat_id:
+            if is_scoped and task.chat_id != chat_id:
                 continue
-            active_tasks.append(task.to_dict(chat_name_resolver=chat_name_resolver, now=now))
+            active_tasks.append(
+                task.to_dict(
+                    chat_name_resolver=chat_name_resolver,
+                    now=now,
+                    redact_shared_session=is_scoped,
+                )
+            )
         active_tasks.sort(key=lambda item: item["started_at"] or 0.0)
 
         recent_tasks: List[Dict[str, Any]] = []
@@ -810,15 +882,25 @@ class AgentTaskTracker:
             task = self._tasks.get(task_id)
             if task is None or task.status in {"queued", "running"}:
                 continue
-            if chat_id is not None and task.chat_id != chat_id:
+            if is_scoped and task.chat_id != chat_id:
                 continue
-            recent_tasks.append(task.to_dict(chat_name_resolver=chat_name_resolver, now=now))
+            recent_tasks.append(
+                task.to_dict(
+                    chat_name_resolver=chat_name_resolver,
+                    now=now,
+                    redact_shared_session=is_scoped,
+                )
+            )
             if len(recent_tasks) >= recent_limit:
                 break
 
         sessions: List[Dict[str, Any]] = []
         for scope_key, scope in self._scopes.items():
-            if chat_id is not None:
+            if is_scoped:
+                # 共享会话（shared 模式与 dsh_desktop）承载多个聊天的计划、思考、在途任务和错误，
+                # 普通聊天只能查看按发起聊天过滤后的任务列表，不得读取共享会话详情。
+                if scope_key == SHARED_SCOPE_KEY:
+                    continue
                 target_scope = scope_resolver(chat_id)
                 if scope_key != target_scope and scope.chat_id != chat_id:
                     continue
@@ -840,9 +922,15 @@ class AgentTaskTracker:
 
         pending_permissions: List[Dict[str, Any]] = []
         for perm in sorted(self._pending_permissions.values(), key=lambda item: item.created_at):
-            if chat_id is not None and perm.chat_id != chat_id:
+            if is_scoped and perm.chat_id != chat_id:
                 continue
-            pending_permissions.append(perm.to_dict(chat_name_resolver=chat_name_resolver, now=now))
+            pending_permissions.append(
+                perm.to_dict(
+                    chat_name_resolver=chat_name_resolver,
+                    now=now,
+                    redact_shared_session=is_scoped,
+                )
+            )
 
         return {
             "active_tasks": active_tasks,
@@ -850,5 +938,5 @@ class AgentTaskTracker:
             "recent_tasks": recent_tasks,
             "sessions": sessions,
             "pending_permissions": pending_permissions,
-            "total_queued_count": len(inbox),
+            "total_queued_count": len(queued_tasks) if is_scoped else len(inbox),
         }

@@ -45,9 +45,9 @@ def is_session_allowed(service: "AgentService", session: Any) -> bool:
     users, groups = service.config.allow_users, service.config.allow_groups
     if not users and not groups:
         return True
-    platform = getattr(session, "platform", None)
-    group_id = getattr(session, "group_id", None)
-    user_id = getattr(session, "user_id", None)
+    platform = str(getattr(session, "platform", None) or "")
+    group_id = str(getattr(session, "group_id", None) or "")
+    user_id = str(getattr(session, "user_id", None) or "")
     if group_id:
         scoped = build_scoped_user_id(platform, group_id)
         return bool(scoped) and scoped in normalize_operator_permissions(groups)
@@ -419,23 +419,37 @@ async def tell(
         )
         _notify_agent_relay(agent, target, file_refs=file_list, image_refs=image_list)
     else:
-        task_text = text if agent.host_delivers_reply else relay_text
+        task_text = text if getattr(agent, "host_delivers_reply", False) else relay_text
         if file_attachments:
             task_id = await agent.enqueue(task_text, media, reply_to=caller, files=file_attachments)
         else:
             task_id = await agent.enqueue(task_text, media, reply_to=caller)
         scope_key = agent.scope_key_for(caller) if hasattr(agent, "scope_key_for") else ""
-        active_turns = getattr(service, "_active_turns", {})
+        # 按当前 task_id 精确计算本聊天排队序号；若在 save() 等待期间已被调度器领取，如实回报已离队。
+        own_queue_position = 0
+        pos_counter = 0
+        for rec in getattr(agent, "inbox", ()):
+            if rec.get("reply_to") == caller:
+                pos_counter += 1
+                if rec.get("id") == task_id:
+                    own_queue_position = pos_counter
+                    break
+        still_queued = own_queue_position > 0
+        if getattr(agent, "uses_per_chat_sessions", False):
+            own_active = bool(scope_key and scope_key in getattr(service, "_active_turns", {}))
+        else:
+            pending_turns = getattr(agent, "pending_turns", {})
+            pending_shared = pending_turns.get(scope_key) if isinstance(pending_turns, dict) else None
+            own_active = bool(pending_shared is not None and pending_shared.get("chat_id") == caller)
         receipt = {
             "task_id": task_id,
-            "queued": True,
+            "queued": still_queued,
             "paused": service.paused,
             "scope_key": scope_key,
-            "queue_position": len(getattr(agent, "inbox", ())),
-            "active_in_scope": bool(scope_key and scope_key in active_turns),
+            "queue_position": own_queue_position,
+            "active_in_scope": own_active,
         }
         if service.paused:
-            receipt["error"] = service.error
             receipt["notice"] = "Agent 已暂停，消息仅入队；请在 WebUI 恢复后执行。"
     response: Dict[str, Any] = {
         "delivered": True,

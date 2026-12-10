@@ -650,6 +650,7 @@
       "allowOnce": "今回のみ許可",
       "allowAlways": "このセッションで常に許可",
       "rejectOnce": "拒否",
+      "rejectAlways": "常に拒否",
       "outsideWorkspace": "ワークスペース外",
       "sessionMode": "モード",
       "sessionControls": "セッション設定"

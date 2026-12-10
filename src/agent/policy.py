@@ -14,6 +14,30 @@ ChangedPaths = Union[List[str], Literal["unknown"]]
 READ_TOOL_KINDS = frozenset({"read", "search", "think"})
 MUTATION_TOOL_KINDS = frozenset({"edit", "delete", "move"})
 RAW_INPUT_PATH_KEYS = ("path", "filePath", "file_path")
+_WRITE_OR_EXEC_RAW_INPUT_KEYS = frozenset(
+    {
+        "command",
+        "cmd",
+        "script",
+        "shell",
+        "new_text",
+        "newText",
+        "new_string",
+        "newString",
+        "content",
+        "contents",
+        "diff",
+        "patch",
+        "edits",
+        "writes",
+        "old_path",
+        "oldPath",
+        "destination",
+        "dest",
+        "target_path",
+        "targetPath",
+    }
+)
 MAX_CHANGED_PATHS = 256
 
 _URL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
@@ -134,27 +158,18 @@ def _resolve_permission_path(raw_path: str, cwd: Optional[str]) -> Optional[str]
 
 
 def canonical_path_for_containment(raw_path: str, cwd: Optional[str]) -> Optional[Path]:
-    """逐级向上寻找最近已存在祖先并解析真实符号链接，防止通过 symlink + '..' 逃逸工作区。"""
+    """按真实文件系统语义逐级解析符号链接与 '..'，防止 symlink + '..' 逃逸工作区。"""
     joined = _resolve_permission_path(raw_path, cwd)
     if joined is None:
         return None
-    candidate = os.path.normpath(joined)
-    missing_suffix: List[str] = []
-
-    while True:
-        try:
-            # 只有已存在的节点才能用 realpath 解析符号链接；未创建的新文件路径保留后缀再拼回。
-            os.lstat(candidate)
-            real_base = os.path.realpath(candidate)
-            return Path(os.path.normpath(os.path.join(real_base, *missing_suffix)))
-        except FileNotFoundError:
-            parent = os.path.dirname(candidate)
-            if parent == candidate:
-                return None
-            missing_suffix.insert(0, os.path.basename(candidate))
-            candidate = parent
-        except OSError:
-            return None
+    try:
+        # 绝不能在 realpath 前先 normpath，否则 'link_outside/../secret' 会先被纯词法折叠为工作区内路径。
+        resolved = os.path.realpath(joined)
+    except OSError:
+        return None
+    if not resolved:
+        return None
+    return Path(resolved)
 
 
 def is_within_workspace(
@@ -207,6 +222,34 @@ def permission_grant_key(tool_call: Dict[str, Any], *, subject: Optional[Dict[st
     return f"{kind}:{normalized_name}" if normalized_name else kind
 
 
+def has_write_or_exec_evidence(
+    tool_call: Dict[str, Any],
+    subject: Optional[Dict[str, Any]],
+    effective_paths: ChangedPaths,
+) -> bool:
+    """检测看似 read/search 的请求是否暗含写文件、diff 或命令执行/终端证据。"""
+    if isinstance(subject, dict) and subject.get("type") == "command":
+        return True
+    if effective_paths == "unknown":
+        return True
+    content = tool_call.get("content")
+    if isinstance(content, list):
+        for entry in content:
+            if not isinstance(entry, dict):
+                return True
+            # ACP v1 中 content.type == 'terminal' 代表命令执行终端，必须视为执行证据，不能按纯只读放行。
+            if entry.get("type") != "content":
+                return True
+    elif content is not None:
+        return True
+    raw_input = tool_call.get("rawInput")
+    if isinstance(raw_input, dict):
+        for key, value in raw_input.items():
+            if key in _WRITE_OR_EXEC_RAW_INPUT_KEYS and value is not None:
+                return True
+    return False
+
+
 def evaluate_permission_policy(
     policy: PermissionPolicyMode,
     tool_call: Dict[str, Any],
@@ -215,52 +258,54 @@ def evaluate_permission_policy(
     changed_paths: Optional[ChangedPaths] = None,
     cwd: Optional[str] = None,
     extra_roots: Sequence[str] = (),
-    session_grants: Optional[Set[str]] = None,
-    session_denials: Optional[Set[str]] = None,
+    remote_workspace: bool = False,
+    has_prior_write_exec: bool = False,
 ) -> Tuple[PermissionDisposition, Optional[bool]]:
-    """根据配置的权限策略、工作区边界与会话授权缓存决定放行、询问或拒绝。
+    """根据配置的权限策略与工作区边界决定放行、询问或拒绝。
 
+    外部 Agent 的持久授权（allow_always / reject_always）由对端按其实际授权范围维护，
+    客户端不再按工具名做宽泛缓存自动放行，避免单条命令授权扩大到同类工具的其他高危操作。
     返回 (disposition, within_workspace)，其中 within_workspace 仅在涉及文件路径时为布尔值，否则为 None。
     """
     kind = resolve_tool_kind(tool_call, subject=subject)
     effective_paths = changed_paths if changed_paths is not None else extract_changed_paths(tool_call)
     within_ws: Optional[bool] = None
     if effective_paths == "unknown" or (isinstance(effective_paths, list) and len(effective_paths) > 0):
-        within_ws = is_within_workspace(effective_paths, cwd, extra_roots)
+        # 远程工作区无法通过本机文件系统验证符号链接与边界，一律按未知/未校验 fail-closed 处理。
+        within_ws = False if remote_workspace else is_within_workspace(effective_paths, cwd, extra_roots)
 
     if policy == "deny":
         return "deny", within_ws
     if policy in {"always_allow", "allow_once"}:
         return "allow", within_ws
 
-    grant_key = permission_grant_key(tool_call, subject=subject)
-    if session_denials and grant_key in session_denials:
-        return "deny", within_ws
-
-    if kind in READ_TOOL_KINDS:
+    if (
+        kind in READ_TOOL_KINDS
+        and not has_prior_write_exec
+        and not has_write_or_exec_evidence(tool_call, subject, effective_paths)
+    ):
         return "allow", within_ws
 
     if policy == "read_only":
         return "deny", within_ws
 
-    # policy == "ask"
-    if session_grants and grant_key in session_grants:
-        # 对写/删/移类文件操作，若已知路径超出工作区或路径不可校验，则不自动继承会话宽授权。
-        if kind in MUTATION_TOOL_KINDS and within_ws is False:
-            return "ask", within_ws
-        return "allow", within_ws
+    # policy == "ask"：所有非纯只读操作均交由 WebUI 人工审批，持久授权范围交由外部 Agent 自行裁剪。
     return "ask", within_ws
 
 
-def pick_permission_option(
+def select_permission_option(
     options: Sequence[Dict[str, Any]],
     decision: PermissionDecision,
-) -> Dict[str, Any]:
-    """根据决策意图在 ACP options 中挑选最佳 optionId；无匹配选项时按协议返回 cancelled。"""
+) -> Tuple[Dict[str, Any], Optional[str]]:
+    """根据决策意图在 ACP options 中挑选最佳 optionId 并返回 (response, matched_kind)。
+
+    单次决策（allow_once / reject_once）严格不提权为持久授权（allow_always / reject_always）；
+    持久决策在缺少对应选项时允许安全降级为单次选项。
+    """
     preference_order: Dict[PermissionDecision, Tuple[str, ...]] = {
-        "allow_once": ("allow_once", "allow_always"),
+        "allow_once": ("allow_once",),
         "allow_always": ("allow_always", "allow_once"),
-        "reject_once": ("reject_once", "reject_always"),
+        "reject_once": ("reject_once",),
         "reject_always": ("reject_always", "reject_once"),
     }
     preferred_kinds = preference_order[decision]
@@ -269,8 +314,17 @@ def pick_permission_option(
             if not isinstance(opt, dict):
                 continue
             if opt.get("kind") == target_kind and isinstance(opt.get("optionId"), str) and opt["optionId"]:
-                return {"outcome": {"outcome": "selected", "optionId": opt["optionId"]}}
-    return {"outcome": {"outcome": "cancelled"}}
+                return {"outcome": {"outcome": "selected", "optionId": opt["optionId"]}}, target_kind
+    return {"outcome": {"outcome": "cancelled"}}, None
+
+
+def pick_permission_option(
+    options: Sequence[Dict[str, Any]],
+    decision: PermissionDecision,
+) -> Dict[str, Any]:
+    """根据决策意图在 ACP options 中挑选最佳 optionId；无匹配选项时按协议返回 cancelled。"""
+    response, _matched = select_permission_option(options, decision)
+    return response
 
 
 def auto_allow_decision(policy: PermissionPolicyMode) -> PermissionDecision:

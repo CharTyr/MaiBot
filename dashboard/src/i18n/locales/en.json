@@ -650,6 +650,7 @@
       "allowOnce": "Allow Once",
       "allowAlways": "Always Allow",
       "rejectOnce": "Deny",
+      "rejectAlways": "Always Deny",
       "outsideWorkspace": "Outside workspace",
       "sessionMode": "Mode",
       "sessionControls": "Session Controls"

@@ -3,6 +3,7 @@
 from contextlib import AsyncExitStack, suppress
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Union
+from uuid import uuid4
 
 import asyncio
 import json
@@ -17,7 +18,7 @@ from src.common.prompt_i18n import load_prompt
 from src.common.runtime_loop import run_on_main_loop
 from src.config.config import config_manager, global_config
 
-from .acp_agent import AcpAgent, AgentTurnError
+from .acp_agent import AcpAgent, AgentCapacityDeferredError, AgentTurnError
 from .config import AgentConfig
 from .mcp_server import ToolMCPServer, read_mcp_bearer
 from .policy import PermissionDecision
@@ -54,7 +55,11 @@ class AgentService:
         self._lifecycle_lock = asyncio.Lock()
         self._wake = asyncio.Event()
         self._active_turns: Dict[str, asyncio.Task[None]] = {}
+        self._active_turn_tokens: Dict[str, str] = {}
+        self._active_turn_batches: Dict[str, List[str]] = {}
+        self._active_turn_chats: Dict[str, Set[str]] = {}
         self._cancelled_scopes: Set[str] = set()
+        self._resetting_scopes: Dict[str, int] = {}
         self._state_lock = asyncio.Lock()
         self._settings: Optional[Dict[str, Any]] = None
 
@@ -188,13 +193,49 @@ class AgentService:
             self._mcp_listener_error = str(exc) or type(exc).__name__
             logger.error("常驻 Agent MCP 启动失败，ACP 调度不受影响：%s", self._mcp_listener_error)
 
+    def _cleanup_finished_turn(
+        self,
+        agent: Optional[AcpAgent],
+        scope_key: str,
+        turn_task: asyncio.Task[None],
+        turn_token: Optional[str],
+    ) -> None:
+        released = False
+        if self._active_turns.get(scope_key) is turn_task:
+            self._active_turns.pop(scope_key, None)
+            if self._active_turn_tokens.get(scope_key) == turn_token:
+                self._active_turn_tokens.pop(scope_key, None)
+                self._active_turn_batches.pop(scope_key, None)
+                self._active_turn_chats.pop(scope_key, None)
+            self._cancelled_scopes.discard(scope_key)
+            released = True
+        if agent is not None:
+            agent.clear_scope_turn(scope_key, turn_token)
+        if released:
+            # 回合协程尚未进入 try/finally 即被取消时，必须显式唤醒调度器释放并发槽位。
+            self._wake.set()
+
     async def _cancel_all_turns(self) -> None:
-        active = list(self._active_turns.values())
-        for turn_task in active:
-            if turn_task is not asyncio.current_task():
+        current = asyncio.current_task()
+        agent = self.agent
+        active_items = [
+            (scope_key, turn_task, self._active_turn_tokens.get(scope_key))
+            for scope_key, turn_task in list(self._active_turns.items())
+        ]
+        for scope_key, turn_task, _turn_token in active_items:
+            if turn_task is current:
+                continue
+            if agent is not None:
+                agent.mark_scope_cancelling(scope_key)
+            if scope_key not in self._cancelled_scopes:
+                self._cancelled_scopes.add(scope_key)
                 turn_task.cancel()
-        if active:
-            await asyncio.gather(*active, return_exceptions=True)
+        active_tasks = [task for _, task, _ in active_items if task is not current]
+        if active_tasks:
+            await asyncio.gather(*active_tasks, return_exceptions=True)
+        for scope_key, turn_task, turn_token in active_items:
+            if turn_task is not current and turn_task.done():
+                self._cleanup_finished_turn(agent, scope_key, turn_task, turn_token)
 
     async def stop(self) -> None:
         self._closing = True
@@ -213,7 +254,11 @@ class AgentService:
             self._mcp_listener = None
             self._mcp_listener_error = ""
             self._active_turns.clear()
+            self._active_turn_tokens.clear()
+            self._active_turn_batches.clear()
+            self._active_turn_chats.clear()
             self._cancelled_scopes.clear()
+            self._resetting_scopes.clear()
             self._task = None
             self._settings = None
             self._closing = False
@@ -246,25 +291,44 @@ class AgentService:
 
         return await asyncio.to_thread(render)
 
-    async def _execute_scope_turn(self, agent: AcpAgent, scope_key: str, batch: List[Dict[str, Any]]) -> None:
+    async def _execute_scope_turn(
+        self,
+        agent: AcpAgent,
+        scope_key: str,
+        batch: List[Dict[str, Any]],
+        *,
+        turn_token: Optional[str] = None,
+    ) -> None:
+        resolved_token = turn_token or self._active_turn_tokens.get(scope_key) or uuid4().hex
+        self._active_turn_tokens[scope_key] = resolved_token
+        if scope_key not in self._active_turn_batches:
+            self._active_turn_batches[scope_key] = [str(rec.get("id") or "") for rec in batch if rec.get("id")]
+            self._active_turn_chats[scope_key] = {str(rec.get("reply_to") or "") for rec in batch}
+        if hasattr(agent, "register_scope_turn"):
+            agent.register_scope_turn(scope_key, resolved_token)
         try:
             await agent.run_batch(scope_key, batch)
             self.error = ""
             await self.persist()
+        except AgentCapacityDeferredError:
+            # 远端会话容量因并发竞态暂时满额：批次尚未从 inbox 认领，静默留队等待空闲名额，绝不暂停全局队列。
+            logger.debug("ACP 会话容量暂满，任务保留在队列等待空闲名额: scope=%s", scope_key)
         except asyncio.CancelledError:
             # 单会话主动取消或全局暂停均已由 run_batch 发送 session/cancel 并完成收口。
             if scope_key not in self._cancelled_scopes and not self.paused and not self._closing:
                 raise
             await self.persist()
         except AgentTurnError as exc:
-            self.error = str(exc)
+            turn_error = str(exc)
+            self.error = turn_error
             logger.exception("Agent 本轮执行失败，等待后续请求，不重发原任务")
             await self.persist()
             from .messaging import report_failure
 
             for target, task_ids in exc.reply_targets.items():
                 try:
-                    await report_failure(self, target, task_ids, self.error)
+                    # 必须使用本轮局部错误文本，防止并发其他聊天在 persist() 期间覆写 self.error 导致跨聊串发。
+                    await report_failure(self, target, task_ids, turn_error)
                 except Exception:
                     # 通知失败必须可诊断，但不能覆盖原始执行错误或阻止其他来源收到通知。
                     logger.exception("Agent 失败通知未送达：target=%s tasks=%s", target, task_ids)
@@ -274,6 +338,9 @@ class AgentService:
             await self.persist()
         finally:
             self._active_turns.pop(scope_key, None)
+            self._active_turn_tokens.pop(scope_key, None)
+            self._active_turn_batches.pop(scope_key, None)
+            self._active_turn_chats.pop(scope_key, None)
             self._cancelled_scopes.discard(scope_key)
             self._wake.set()
 
@@ -288,12 +355,20 @@ class AgentService:
 
                 max_concurrent = agent.effective_max_concurrent_turns
                 while not self.paused and len(self._active_turns) < max_concurrent:
-                    selected = agent.select_next_runnable_batch(busy_scopes=set(self._active_turns))
+                    selected = agent.select_next_runnable_batch(
+                        busy_scopes=set(self._active_turns),
+                        excluded_scopes=set(self._resetting_scopes),
+                    )
                     if selected is None:
                         break
                     scope_key, batch = selected
+                    turn_token = uuid4().hex
+                    self._active_turn_tokens[scope_key] = turn_token
+                    self._active_turn_batches[scope_key] = [str(rec.get("id") or "") for rec in batch if rec.get("id")]
+                    self._active_turn_chats[scope_key] = {str(rec.get("reply_to") or "") for rec in batch}
+                    agent.register_scope_turn(scope_key, turn_token)
                     turn_task = asyncio.create_task(
-                        self._execute_scope_turn(agent, scope_key, batch),
+                        self._execute_scope_turn(agent, scope_key, batch, turn_token=turn_token),
                         name=f"agent.turn.{scope_key[:12]}",
                     )
                     self._active_turns[scope_key] = turn_task
@@ -341,19 +416,47 @@ class AgentService:
         cleaned_scope = scope_key.strip()
 
         if cleaned_task_id:
-            queued_result = await agent.cancel_queued(cleaned_task_id, chat_id=caller_chat_id)
+            queued_result = agent.pop_queued_task(cleaned_task_id, chat_id=caller_chat_id)
             if queued_result is not None:
+                # 在任何 await save() 之前同步把独立取消的排队任务从在途批次移除，
+                # 防止写盘期间与 pause/重试交错时把同批其他任务一并误删。
+                for batch_ids in self._active_turn_batches.values():
+                    if cleaned_task_id in batch_ids:
+                        batch_ids[:] = [tid for tid in batch_ids if tid != cleaned_task_id]
+                await agent.save()
                 queued_result["chat_name"] = self.resolve_chat_name(queued_result["chat_id"])
                 return queued_result
 
+            # 仅当目标任务已由当前活动回合实际认领（running 或正在取消刷盘收口）时才复用同回合回执，
+            # 绝不把已独立取消的排队任务升级为整轮取消。
+            active_scope_for_task: Optional[str] = None
+            for active_sc, batch_ids in self._active_turn_batches.items():
+                if cleaned_task_id not in batch_ids or active_sc not in self._active_turns:
+                    continue
+                active_tok = self._active_turn_tokens.get(active_sc) or agent.current_turn_token(active_sc)
+                if cleaned_task_id in agent.turn_claimed_task_ids(active_tok):
+                    active_scope_for_task = active_sc
+                    break
+
             tracked = agent.tracker.find_task(cleaned_task_id)
-            if tracked is None:
-                raise ValueError(f"找不到任务：{cleaned_task_id}")
-            if caller_chat_id is not None and tracked.chat_id != caller_chat_id:
-                raise PermissionError("普通聊天只能取消当前聊天发起的任务。")
-            if tracked.status != "running":
-                raise ValueError(f"任务 {cleaned_task_id} 当前状态为 {tracked.status}，无法取消。")
-            target_scope = tracked.scope_key
+            if active_scope_for_task is not None and (
+                (tracked is not None and tracked.status == "running") or active_scope_for_task in self._cancelled_scopes
+            ):
+                if caller_chat_id is not None:
+                    allowed_chats = self._active_turn_chats.get(active_scope_for_task, set())
+                    if (tracked is not None and tracked.chat_id != caller_chat_id) or (
+                        tracked is None and caller_chat_id not in allowed_chats
+                    ):
+                        raise PermissionError("普通聊天只能取消当前聊天发起的任务。")
+                target_scope = active_scope_for_task
+            else:
+                if tracked is None:
+                    raise ValueError(f"找不到任务：{cleaned_task_id}")
+                if caller_chat_id is not None and tracked.chat_id != caller_chat_id:
+                    raise PermissionError("普通聊天只能取消当前聊天发起的任务。")
+                if tracked.status != "running":
+                    raise ValueError(f"任务 {cleaned_task_id} 当前状态为 {tracked.status}，无法取消。")
+                target_scope = tracked.scope_key
         else:
             if caller_chat_id is not None:
                 target_scope = agent.scope_key_for(caller_chat_id)
@@ -373,17 +476,42 @@ class AgentService:
         if turn_task is None:
             raise ValueError("目标会话当前没有运行中的任务。")
 
-        # 在全局共享会话模式下，普通聊天仅可取消由自己发起的在途任务。
+        # 在全局共享会话模式下，普通聊天仅可取消由自己发起的在途任务（兼容尚未认领及刷盘收口阶段）。
         if caller_chat_id is not None and not agent.uses_per_chat_sessions:
             pending_entry = agent.pending_turns.get(target_scope)
-            if pending_entry is None or pending_entry.get("chat_id") != caller_chat_id:
+            active_chats = self._active_turn_chats.get(target_scope, set())
+            if pending_entry is not None:
+                if pending_entry.get("chat_id") != caller_chat_id:
+                    raise PermissionError("共享会话当前执行的不是本聊天的任务，无法取消。")
+            elif caller_chat_id not in active_chats:
                 raise PermissionError("共享会话当前执行的不是本聊天的任务，无法取消。")
 
+        turn_token = (
+            self._active_turn_tokens.get(target_scope)
+            or agent.current_turn_token(target_scope)
+            or agent.last_turn_token(target_scope)
+        )
+        turn_batch_ids = list(self._active_turn_batches.get(target_scope) or ())
+        # 在调用 turn_task.cancel() 前同步标记回合取消，并同步移除本回合尚未从 inbox 认领的原批次任务（保留后来新入队任务）。
+        agent.mark_scope_cancelling(target_scope)
+        removed_unclaimed = agent.remove_unclaimed_batch(turn_batch_ids) if turn_batch_ids else []
+        already_cancelling = target_scope in self._cancelled_scopes
         self._cancelled_scopes.add(target_scope)
-        await _cancel_task(turn_task)
+        if already_cancelling:
+            # 同一回合已有取消清理在途：等待原任务收口即可，禁止二次 task.cancel() 打断清理流程。
+            await asyncio.gather(turn_task, return_exceptions=True)
+        else:
+            await _cancel_task(turn_task)
+        if turn_task.done():
+            self._cleanup_finished_turn(agent, target_scope, turn_task, turn_token)
+        if removed_unclaimed:
+            await agent.save()
+        acknowledged, session_detached = agent.read_turn_cancel_outcome(turn_token)
         chat_id = agent.chat_id_for_scope(target_scope)
         return {
             "cancelled": True,
+            "acknowledged": acknowledged,
+            "session_detached": session_detached,
             "stage": "running",
             "task_id": cleaned_task_id,
             "scope_key": target_scope,
@@ -412,23 +540,43 @@ class AgentService:
             else:
                 resolved_scope = DIRECT_SCOPE_KEY if agent.uses_per_chat_sessions else SHARED_SCOPE_KEY
 
-        turn_task = self._active_turns.get(resolved_scope)
-        if turn_task is not None:
-            self._cancelled_scopes.add(resolved_scope)
-            await _cancel_task(turn_task)
+        # 在任何 await 之前先将该会话排除出调度器，防止取消收尾期间排队任务抢先拿到旧 SID。
+        self._resetting_scopes[resolved_scope] = self._resetting_scopes.get(resolved_scope, 0) + 1
+        try:
+            turn_task = self._active_turns.get(resolved_scope)
+            if turn_task is not None:
+                turn_token = self._active_turn_tokens.get(resolved_scope) or agent.current_turn_token(resolved_scope)
+                agent.mark_scope_cancelling(resolved_scope)
+                already_cancelling = resolved_scope in self._cancelled_scopes
+                self._cancelled_scopes.add(resolved_scope)
+                if already_cancelling:
+                    await asyncio.gather(turn_task, return_exceptions=True)
+                else:
+                    await _cancel_task(turn_task)
+                if turn_task.done():
+                    self._cleanup_finished_turn(agent, resolved_scope, turn_task, turn_token)
 
-        result = await agent.reset_scope(resolved_scope)
-        result["chat_name"] = self.resolve_chat_name(result["chat_id"])
-        return result
+            result = await agent.reset_scope(resolved_scope)
+            result["chat_name"] = self.resolve_chat_name(result["chat_id"])
+            return result
+        finally:
+            remaining = self._resetting_scopes.get(resolved_scope, 1) - 1
+            if remaining <= 0:
+                self._resetting_scopes.pop(resolved_scope, None)
+            else:
+                self._resetting_scopes[resolved_scope] = remaining
+            self._wake.set()
 
     async def respond_permission(
         self,
         request_id: str,
         decision: PermissionDecision,
+        *,
+        option_id: str = "",
     ) -> Dict[str, Any]:
-        """响应一条挂起的 ACP 工具权限审批请求。"""
+        """响应一条挂起的 ACP 工具权限审批请求（支持指定精确 option_id）。"""
         agent = self.require_agent()
-        result = agent.resolve_permission(request_id, decision)
+        result = agent.resolve_permission(request_id, decision, option_id=option_id)
         result["chat_name"] = self.resolve_chat_name(result.get("chat_id", ""))
         return result
 
@@ -461,24 +609,25 @@ class AgentService:
         agent = self.agent
         listener = self._mcp_listener
         listener_ready = bool(listener and listener.task and not listener.task.done())
+        is_scoped = chat_id is not None
         base: Dict[str, Any] = {
             "enabled": self.config.enabled,
             "name": self.name,
             "agent_id": self.agent_id,
             "backend": "acp",
             "mcp_listener_ready": listener_ready,
-            "mcp_listener_error": self._mcp_listener_error,
-            "external_session_id": agent.external_session_id if agent is not None else None,
+            "mcp_listener_error": "" if is_scoped else self._mcp_listener_error,
+            "external_session_id": None if is_scoped else (agent.external_session_id if agent is not None else None),
             "paused": self.paused,
-            "error": self.error,
+            "error": "" if is_scoped else self.error,
             "agent_state": agent.state if agent is not None else "stopped",
             "session_scope": self.config.session_scope,
             "max_concurrent_turns": agent.effective_max_concurrent_turns
             if agent is not None
             else self.config.max_concurrent_turns,
             "acp_turn_timeout": self.config.acp_turn_timeout,
-            "active_turns_count": len(self._active_turns),
-            "total_queued_count": len(agent.inbox) if agent is not None else 0,
+            "active_turns_count": 0 if is_scoped else len(self._active_turns),
+            "total_queued_count": 0 if is_scoped else (len(agent.inbox) if agent is not None else 0),
         }
         if agent is None:
             base.update(active_tasks=[], queued_tasks=[], recent_tasks=[], sessions=[], pending_permissions=[])
@@ -490,6 +639,20 @@ class AgentService:
             chat_id=chat_id,
         )
         base.update(tracked)
+        if is_scoped:
+            own_sessions = tracked["sessions"]
+            own_session = own_sessions[0] if own_sessions else None
+            base["external_session_id"] = own_session["external_session_id"] if own_session is not None else None
+            base["error"] = own_session["last_error"] if own_session is not None else ""
+            base["active_turns_count"] = len(tracked["active_tasks"])
+            if own_session is not None:
+                base["agent_state"] = own_session["state"]
+            elif tracked["active_tasks"]:
+                base["agent_state"] = (
+                    "tool" if any(t.get("active_tool") for t in tracked["active_tasks"]) else "thinking"
+                )
+            else:
+                base["agent_state"] = "idle"
         return base
 
 

@@ -15,7 +15,16 @@ import {
   Square,
   Wrench,
 } from 'lucide-react'
-import { type KeyboardEvent, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  type Dispatch,
+  type KeyboardEvent,
+  type SetStateAction,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { MarkdownRenderer } from '@/components/markdown-renderer'
@@ -253,18 +262,23 @@ function stateLight(state: string, failed: boolean): LightStatus {
 function AgentHistory({
   submitted,
   api,
-  selectedScope,
+  sessions,
+  onSessionsChange,
+  onUpdateSessions,
+  effectiveScope,
   onSelectScope,
 }: {
   submitted: AgentEvent[]
   api: AgentApi
-  selectedScope: string
+  sessions: AgentSessionSummary[]
+  onSessionsChange: (sessions: AgentSessionSummary[]) => void
+  onUpdateSessions: Dispatch<SetStateAction<AgentSessionSummary[]>>
+  effectiveScope: string
   onSelectScope: (scopeKey: string) => void
 }) {
   const { t } = useTranslation()
   const [events, setEvents] = useState<AgentEvent[]>([])
   const [queued, setQueued] = useState<AgentEvent[]>([])
-  const [sessions, setSessions] = useState<AgentSessionSummary[]>([])
   const [activeTasks, setActiveTasks] = useState<AgentTaskSummary[]>([])
   const [queuedTasks, setQueuedTasks] = useState<AgentTaskSummary[]>([])
   const [pendingPermissions, setPendingPermissions] = useState<AgentPendingPermission[]>([])
@@ -272,6 +286,7 @@ function AgentHistory({
   const [maxConcurrent, setMaxConcurrent] = useState(1)
   const [activeTurnsCount, setActiveTurnsCount] = useState(0)
   const [error, setError] = useState('')
+  const [actionNotice, setActionNotice] = useState('')
   const [state, setState] = useState('idle')
   const [pending, setPending] = useState(false)
   const [actionBusy, setActionBusy] = useState(false)
@@ -281,25 +296,42 @@ function AgentHistory({
 
   useEffect(() => {
     if (follow.current && scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight
-  }, [events, queued, submitted, pending, selectedScope])
+  }, [events, queued, submitted, pending, effectiveScope])
 
   useEffect(() => {
     const abort = new AbortController()
     let after = 0
+    let generation = ''
     let timer: ReturnType<typeof setTimeout>
     const tick = async () => {
       try {
-        const result = await api.events(after, abort.signal)
+        const result = await api.events(after, abort.signal, generation || undefined)
         if (!abort.signal.aborted) {
-          if (result.events.length) {
-            setEvents((current) => [...current, ...result.events])
+          if (typeof result.history_generation === 'string' && result.history_generation) {
+            generation = result.history_generation
+          }
+          if (result.history_reset) {
+            setEvents(result.events)
+            after =
+              typeof result.history_next_index === 'number'
+                ? result.history_next_index
+                : result.events.length
+                  ? result.events[result.events.length - 1].index + 1
+                  : 0
+          } else if (result.events.length) {
+            setEvents((current) => {
+              const merged = [...current, ...result.events]
+              return merged.length > 2000 ? merged.slice(-2000) : merged
+            })
             after = result.events[result.events.length - 1].index + 1
+          } else if (typeof result.history_next_index === 'number' && result.history_next_index > after) {
+            after = result.history_next_index
           }
           setQueued(result.queued)
           setState(result.state)
           setPending(result.pending)
           setError(result.error)
-          if (result.sessions) setSessions(result.sessions)
+          if (result.sessions) onSessionsChange(result.sessions)
           if (result.active_tasks) setActiveTasks(result.active_tasks)
           if (result.queued_tasks) setQueuedTasks(result.queued_tasks)
           if (result.pending_permissions) setPendingPermissions(result.pending_permissions)
@@ -322,7 +354,7 @@ function AgentHistory({
       abort.abort()
       clearTimeout(timer)
     }
-  }, [api])
+  }, [api, onSessionsChange])
 
   const sessionMap = useMemo(() => {
     const map = new Map<string, AgentSessionSummary>()
@@ -357,8 +389,6 @@ function AgentHistory({
     return list
   }, [sessions, activeTurnsCount, state, queuedTasks.length, t])
 
-  const effectiveScope =
-    selectedScope === ALL_SCOPES || sessionMap.has(selectedScope) ? selectedScope : ALL_SCOPES
   const selectedSession = effectiveScope === ALL_SCOPES ? null : (sessionMap.get(effectiveScope) ?? null)
 
   const handleTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>, currentIndex: number) => {
@@ -453,10 +483,17 @@ function AgentHistory({
   const handleCancelTask = async (taskId: string, scopeKey?: string) => {
     setActionBusy(true)
     try {
-      await api.cancel({ taskId, scopeKey })
+      const res = await api.cancel({ taskId, scopeKey })
+      if (res.session_detached) {
+        setActionNotice('取消请求未获外部 Agent 确认，已摘除原会话绑定，后续将开启新会话。')
+      } else if (res.acknowledged === false) {
+        setActionNotice('取消请求未获远端确认（本轮可能已在取消前结束），原会话绑定已保留。')
+      } else {
+        setActionNotice('')
+      }
       setError('')
     } catch (cause) {
-      setError(String(cause))
+      setActionNotice(String(cause))
     } finally {
       setActionBusy(false)
     }
@@ -479,17 +516,19 @@ function AgentHistory({
 
   const handleRespondPermission = async (
     requestId: string,
-    decision: AgentPermissionDecision
+    decision: AgentPermissionDecision,
+    optionId?: string
   ) => {
     setActionBusy(true)
     try {
-      await api.respondPermission(requestId, decision)
+      await api.respondPermission(requestId, decision, optionId ?? '')
       setPendingPermissions((current) =>
         current.filter((item) => item.request_id !== requestId)
       )
+      setActionNotice('')
       setError('')
     } catch (cause) {
-      setError(String(cause))
+      setActionNotice(String(cause))
     } finally {
       setActionBusy(false)
     }
@@ -498,10 +537,12 @@ function AgentHistory({
   const handleChangeSessionMode = async (scopeKey: string, modeId: string) => {
     setActionBusy(true)
     try {
-      await api.setSessionMode(scopeKey, modeId)
-      setSessions((current) =>
+      const result = await api.setSessionMode(scopeKey, modeId)
+      onUpdateSessions((current) =>
         current.map((session) =>
-          session.scope_key === scopeKey && session.modes
+          session.scope_key === scopeKey &&
+          session.modes &&
+          (!result.session_id || session.external_session_id === result.session_id)
             ? { ...session, modes: { ...session.modes, current_mode_id: modeId } }
             : session
         )
@@ -522,9 +563,10 @@ function AgentHistory({
     setActionBusy(true)
     try {
       const result = await api.setSessionConfig(scopeKey, configId, value)
-      setSessions((current) =>
+      onUpdateSessions((current) =>
         current.map((session) => {
           if (session.scope_key !== scopeKey) return session
+          if (result.session_id && session.external_session_id !== result.session_id) return session
           if (result.config_options && result.config_options.length > 0) {
             return { ...session, config_options: result.config_options }
           }
@@ -666,13 +708,33 @@ function AgentHistory({
         />
       )}
 
+      {actionNotice && (
+        <div
+          role="status"
+          className="border-b border-amber-500/30 bg-amber-500/10 px-5 py-2 text-xs text-amber-800 dark:text-amber-200 flex items-center justify-between gap-2"
+        >
+          <span>{actionNotice}</span>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            className="h-6 px-2 text-xs"
+            onClick={() => setActionNotice('')}
+          >
+            ×
+          </Button>
+        </div>
+      )}
+
       {showLivePanel && (
         <div className="bg-muted/10 space-y-2 border-b px-5 py-3">
           <AgentPermissionCards
             permissions={scopedPermissions}
             disabled={actionBusy}
             resolveScopeLabel={(scopeKey, chatName) => resolveScopeLabel(scopeKey, chatName, t)}
-            onRespond={(requestId, decision) => void handleRespondPermission(requestId, decision)}
+            onRespond={(requestId, decision, optionId) =>
+              void handleRespondPermission(requestId, decision, optionId)
+            }
           />
 
                     {scopedActiveTasks.length > 0 && (
@@ -682,6 +744,14 @@ function AgentHistory({
                 const taskSession = sessions.find((item) => item.scope_key === task.scope_key)
                 const liveThought = taskSession?.last_thought?.trim()
                 const totalTokens = taskSession?.usage?.total_tokens
+                const contextUsed = taskSession?.usage?.context_used
+                const contextSize = taskSession?.usage?.context_size
+                const displayedTokens =
+                  typeof totalTokens === 'number' && totalTokens > 0
+                    ? totalTokens
+                    : typeof contextUsed === 'number' && contextUsed > 0
+                      ? contextUsed
+                      : null
                 return (
                   <li
                     key={task.task_id}
@@ -701,9 +771,13 @@ function AgentHistory({
                         {task.active_tool}
                       </Badge>
                     )}
-                    {typeof totalTokens === 'number' && totalTokens > 0 && (
+                    {displayedTokens !== null && (
                       <Badge variant="outline" className="shrink-0 tabular-nums text-[11px]">
-                        {t('chat.agent.tokensBadge', { count: totalTokens.toLocaleString() })}
+                        {typeof totalTokens === 'number' && totalTokens > 0
+                          ? t('chat.agent.tokensBadge', { count: displayedTokens.toLocaleString() })
+                          : typeof contextSize === 'number' && contextSize > 0
+                            ? `${displayedTokens.toLocaleString()} / ${contextSize.toLocaleString()}`
+                            : t('chat.agent.tokensBadge', { count: displayedTokens.toLocaleString() })}
                       </Badge>
                     )}
                     {task.elapsed_sec !== null && (
@@ -886,12 +960,32 @@ export function AgentWorkspace({ api, titleKey }: { api: AgentApi; titleKey: str
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [submitted, setSubmitted] = useState<AgentEvent[]>([])
+  const [sessions, setSessions] = useState<AgentSessionSummary[]>([])
   const [selectedScope, setSelectedScope] = useState(ALL_SCOPES)
 
+  const handleSessionsChange = useCallback((nextSessions: AgentSessionSummary[]) => {
+    setSessions(nextSessions)
+    setSelectedScope((current) =>
+      current === ALL_SCOPES || nextSessions.some((session) => session.scope_key === current)
+        ? current
+        : ALL_SCOPES
+    )
+  }, [])
+
+  const effectiveScope = useMemo(
+    () =>
+      selectedScope === ALL_SCOPES || sessions.some((session) => session.scope_key === selectedScope)
+        ? selectedScope
+        : ALL_SCOPES,
+    [selectedScope, sessions]
+  )
+
   const targetScopeForSend =
-    selectedScope === ALL_SCOPES || selectedScope === SHARED_SCOPE || selectedScope === DIRECT_SCOPE
+    effectiveScope === ALL_SCOPES ||
+    effectiveScope === SHARED_SCOPE ||
+    effectiveScope === DIRECT_SCOPE
       ? ''
-      : selectedScope
+      : effectiveScope
 
   return (
     <PageFrame className="flex h-full min-h-0 flex-col">
@@ -901,7 +995,10 @@ export function AgentWorkspace({ api, titleKey }: { api: AgentApi; titleKey: str
       <AgentHistory
         submitted={submitted}
         api={api}
-        selectedScope={selectedScope}
+        sessions={sessions}
+        onSessionsChange={handleSessionsChange}
+        onUpdateSessions={setSessions}
+        effectiveScope={effectiveScope}
         onSelectScope={setSelectedScope}
       />
       <form

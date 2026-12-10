@@ -166,13 +166,17 @@ class AgentConfig(ConfigBase):
     """留空使用外部 Agent 自身模型配置；填写时必须是其 model 配置选项公布的值，不使用本体 planner 回退。"""
 
     acp_timeout: float = Field(
-        default=60, gt=0, json_schema_extra={"label": {"zh_CN": "ACP 连接与关停超时（秒）"}, "advanced": True}
+        default=60,
+        gt=0,
+        allow_inf_nan=False,
+        json_schema_extra={"label": {"zh_CN": "ACP 连接与关停超时（秒）"}, "advanced": True},
     )
     """握手、会话恢复和取消确认的等待时间，不限制任务执行时长。"""
 
     acp_turn_timeout: float = Field(
         default=600,
         ge=0,
+        allow_inf_nan=False,
         json_schema_extra={"label": {"zh_CN": "ACP 单轮执行超时（秒）"}, "advanced": True},
     )
     """单轮 session/prompt 的最长执行时间，超时后发送 session/cancel 中止该会话本轮任务并回报原聊天；0 表示不限制。"""
@@ -180,6 +184,7 @@ class AgentConfig(ConfigBase):
     acp_idle_timeout: float = Field(
         default=0,
         ge=0,
+        allow_inf_nan=False,
         json_schema_extra={"label": {"zh_CN": "ACP 单轮无进展超时（秒）"}, "advanced": True},
     )
     """单轮执行期间允许连续无真实进展（正文、思考、工具调用、计划变更）的最长静音时间；0 表示关闭静音看门狗。"""

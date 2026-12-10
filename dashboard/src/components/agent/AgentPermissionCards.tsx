@@ -9,8 +9,15 @@ interface AgentPermissionCardsProps {
   permissions: AgentPendingPermission[]
   disabled: boolean
   resolveScopeLabel: (scopeKey: string, chatName: string) => string
-  onRespond: (requestId: string, decision: AgentPermissionDecision) => void
+  onRespond: (requestId: string, decision: AgentPermissionDecision, optionId?: string) => void
 }
+
+const VALID_DECISIONS = new Set<AgentPermissionDecision>([
+  'allow_once',
+  'allow_always',
+  'reject_once',
+  'reject_always',
+])
 
 export function AgentPermissionCards({
   permissions,
@@ -22,6 +29,13 @@ export function AgentPermissionCards({
 
   if (permissions.length === 0) return null
 
+  const decisionLabel = (kind: AgentPermissionDecision): string => {
+    if (kind === 'allow_once') return t('chat.agent.allowOnce')
+    if (kind === 'allow_always') return t('chat.agent.allowAlways')
+    if (kind === 'reject_always') return t('chat.agent.rejectAlways')
+    return t('chat.agent.rejectOnce')
+  }
+
   return (
     <div
       role="region"
@@ -30,6 +44,12 @@ export function AgentPermissionCards({
     >
       {permissions.map((perm) => {
         const label = resolveScopeLabel(perm.scope_key, perm.chat_name)
+        const supportedOptions = perm.options.filter(
+          (opt): opt is { option_id: string; kind: AgentPermissionDecision; name: string } =>
+            Boolean(opt.option_id) && VALID_DECISIONS.has(opt.kind as AgentPermissionDecision)
+        )
+        const hasNonPersistentReject = supportedOptions.some((opt) => opt.kind === 'reject_once')
+        let primaryAssigned = false
         return (
           <div
             key={perm.request_id}
@@ -64,32 +84,38 @@ export function AgentPermissionCards({
               </p>
             )}
             <div className="mt-2 flex flex-wrap items-center gap-2">
-              <Button
-                type="button"
-                size="sm"
-                disabled={disabled}
-                onClick={() => onRespond(perm.request_id, 'allow_once')}
-              >
-                {t('chat.agent.allowOnce')}
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                disabled={disabled}
-                onClick={() => onRespond(perm.request_id, 'allow_always')}
-              >
-                {t('chat.agent.allowAlways')}
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                disabled={disabled}
-                onClick={() => onRespond(perm.request_id, 'reject_once')}
-              >
-                {t('chat.agent.rejectOnce')}
-              </Button>
+              {supportedOptions.map((opt) => {
+                const isAllow = opt.kind === 'allow_once' || opt.kind === 'allow_always'
+                const usePrimary = isAllow && !primaryAssigned
+                if (usePrimary) primaryAssigned = true
+                const baseLabel = decisionLabel(opt.kind)
+                const showName = Boolean(opt.name && opt.name !== opt.kind)
+                return (
+                  <Button
+                    key={opt.option_id}
+                    type="button"
+                    size="sm"
+                    variant={usePrimary ? 'default' : 'outline'}
+                    disabled={disabled}
+                    title={opt.name || opt.kind}
+                    onClick={() => onRespond(perm.request_id, opt.kind, opt.option_id)}
+                  >
+                    {baseLabel}
+                    {showName ? ` (${opt.name})` : ''}
+                  </Button>
+                )
+              })}
+              {!hasNonPersistentReject && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={disabled}
+                  onClick={() => onRespond(perm.request_id, 'reject_once')}
+                >
+                  {t('chat.agent.rejectOnce')}
+                </Button>
+              )}
             </div>
           </div>
         )

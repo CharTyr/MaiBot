@@ -650,6 +650,7 @@
       "allowOnce": "仅本次允许",
       "allowAlways": "本会话始终允许",
       "rejectOnce": "拒绝",
+      "rejectAlways": "始终拒绝",
       "outsideWorkspace": "超出工作区",
       "sessionMode": "会话模式",
       "sessionControls": "会话运行参数"
