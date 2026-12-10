@@ -476,6 +476,20 @@ class AcpAgent:
                     rec_pol = normalize_permission_policy(rec.get("persistent_allow_policy"))
                     if rec_pol in {"approval_required", "auto_accept_edits", "auto", "full_access"}:
                         self._persisted_allow_policies[str(sk)] = rec_pol
+        session_to_scope: Dict[str, str] = {}
+        if isinstance(sessions_map, dict):
+            for sk, rec in sessions_map.items():
+                if isinstance(rec, dict):
+                    sid_val = rec.get("session_id")
+                    if isinstance(sid_val, str) and sid_val:
+                        session_to_scope[sid_val] = str(sk)
+        shared_sid = self.backend_state.get("session_id")
+        if isinstance(shared_sid, str) and shared_sid and shared_sid not in session_to_scope:
+            session_to_scope[shared_sid] = SHARED_SCOPE_KEY
+        self.history.backfill_scopes(
+            scope_resolver=self.scope_key_for,
+            session_to_scope=session_to_scope,
+        )
         self.tracker.restore_state(self.inbox, self.backend_state, self.scope_key_for)
 
     async def save(self) -> None:

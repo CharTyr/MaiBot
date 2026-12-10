@@ -1,5 +1,6 @@
 """独立 Agent 与 IM 共用的适配层：真实会话查询、白名单守卫、传话和图片/文件引用。"""
 
+from datetime import datetime
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Set
 from uuid import uuid4
 
@@ -192,6 +193,69 @@ def _notify_agent_relay(
         note(target)
 
 
+async def _record_agent_relay_history(
+    agent: Any,
+    *,
+    target: str,
+    relay_id: str,
+    text: str,
+    attachments: Sequence[Dict[str, Any]] = (),
+    file_attachments: Sequence[Dict[str, Any]] = (),
+    failed_files: Sequence[Dict[str, str]] = (),
+) -> None:
+    """将 Agent 通过 agent_talk 主动回传的正文与附件摘要记录到历史流，方便在独立 Agent 页完整查看。"""
+    history: Any = getattr(agent, "history", None)
+    append: Any = getattr(history, "append", None)
+    if not callable(append):
+        return
+    try:
+        scope_resolver = getattr(agent, "scope_key_for", None)
+        scope_key = str(scope_resolver(target)) if callable(scope_resolver) else target
+        open_sessions = getattr(agent, "_open_sessions", None)
+        logical_turn_id = ""
+        if isinstance(open_sessions, dict):
+            raw_sid = open_sessions.get(scope_key)
+            if isinstance(raw_sid, str) and raw_sid:
+                logical_turn_id = raw_sid
+        if not logical_turn_id:
+            logical_turn_id = f"relay:{relay_id}"
+        target_name = chat_manager.get_session_name(target) or target
+        item: Dict[str, Any] = {
+            "item_type": "AssistantMessageItem",
+            "display_kind": "agent_relay",
+            "relay_id": relay_id,
+            "relay_target": target,
+            "relay_target_name": target_name,
+            "parts": [{"type": "text", "text": text}] if text else [],
+            "meta": {"logical_turn_id": logical_turn_id},
+        }
+        if attachments:
+            item["relay_images"] = [
+                {k: att[k] for k in ("name", "ref", "source", "mime_type", "size") if k in att}
+                for att in attachments
+                if isinstance(att, dict)
+            ]
+        if file_attachments:
+            item["relay_files"] = [
+                {k: f[k] for k in ("file_ref", "name", "mime_type", "size") if k in f}
+                for f in file_attachments
+                if isinstance(f, dict)
+            ]
+        if failed_files:
+            item["relay_failed_files"] = [dict(item_f) for item_f in failed_files]
+        record: Dict[str, Any] = {
+            "id": f"relay-{relay_id}",
+            "time": datetime.now().astimezone().isoformat(),
+            "kind": "step",
+            "scope_key": scope_key,
+            "chat_id": target,
+            "items": [item],
+        }
+        await history.append(record)
+    except Exception:  # noqa: BLE001
+        logger.warning("记录 agent_talk 历史事件失败: relay=%s target=%s", relay_id, target, exc_info=True)
+
+
 async def _deliver_async_inbound_relay(
     *,
     service: "AgentService",
@@ -306,6 +370,16 @@ async def _deliver_async_inbound_relay(
             len(failed),
             receipt.get("task_id", ""),
         )
+        if service.agent is not None:
+            await _record_agent_relay_history(
+                service.agent,
+                target=target,
+                relay_id=relay_id,
+                text=text,
+                attachments=resolved_attachments,
+                file_attachments=registered,
+                failed_files=failed,
+            )
     except Exception:  # noqa: BLE001
         logger.exception("MCP 后台附件投递至 Planner 失败: relay=%s target=%s", relay_id, target)
 
@@ -418,6 +492,14 @@ async def tell(
             source_kind=service.relay_kind, text=relay_text, reason=service.name + "传话", images=media
         )
         _notify_agent_relay(agent, target, file_refs=file_list, image_refs=image_list)
+        await _record_agent_relay_history(
+            agent,
+            target=target,
+            relay_id=relay_id,
+            text=text,
+            attachments=attachments,
+            file_attachments=file_attachments,
+        )
     else:
         task_text = text if getattr(agent, "host_delivers_reply", False) else relay_text
         if file_attachments:
