@@ -6,6 +6,61 @@ export interface AgentPlanEntry {
   priority?: string
 }
 
+export interface AgentUsageSummary {
+  total_tokens?: number
+  input_tokens?: number
+  output_tokens?: number
+  cached_read_tokens?: number
+  thought_tokens?: number
+}
+
+export type AgentPermissionDecision =
+  | 'allow_once'
+  | 'allow_always'
+  | 'reject_once'
+  | 'reject_always'
+
+export interface AgentPendingPermission {
+  request_id: string
+  scope_key: string
+  chat_id: string
+  chat_name: string
+  session_id: string
+  tool_call_id: string
+  tool_kind: string
+  title: string
+  detail: string
+  changed_paths: string[]
+  paths_unknown: boolean
+  within_workspace: boolean | null
+  options: Array<{ option_id: string; kind: string; name: string }>
+  created_at: number
+  waiting_sec: number
+}
+
+export interface AgentSessionModeState {
+  current_mode_id: string
+  available_modes: Array<{
+    id: string
+    name: string
+    description?: string
+  }>
+}
+
+export interface AgentConfigOption {
+  id: string
+  name: string
+  description?: string
+  category?: string
+  type: 'select' | 'boolean'
+  current_value: string | boolean
+  options?: Array<{
+    value: string
+    name: string
+    description?: string
+  }>
+}
+
 export interface AgentTaskSummary {
   task_id: string
   scope_key: string
@@ -39,6 +94,10 @@ export interface AgentSessionSummary {
   active_tool: string | null
   last_tool: string | null
   plan: AgentPlanEntry[]
+  last_thought?: string
+  usage?: AgentUsageSummary | null
+  modes?: AgentSessionModeState | null
+  config_options?: AgentConfigOption[]
   stop_reason: string | null
   last_error: string
 }
@@ -81,6 +140,7 @@ export interface AgentEventsResponse {
   active_tasks?: AgentTaskSummary[]
   queued_tasks?: AgentTaskSummary[]
   recent_tasks?: AgentTaskSummary[]
+  pending_permissions?: AgentPendingPermission[]
 }
 
 const root = '/api/webui/agent'
@@ -130,6 +190,53 @@ export const agentApi = {
       previous_session_id: string | null
     }>(`${root}/sessions/reset`, {
       body: { scope_key: scopeKey },
+      signal,
+    }),
+  respondPermission: (
+    requestId: string,
+    decision: AgentPermissionDecision,
+    signal?: AbortSignal
+  ) =>
+    backendApi.post<{
+      resolved: boolean
+      request_id: string
+      decision: AgentPermissionDecision
+      scope_key: string
+      chat_id: string
+      chat_name: string
+    }>(`${root}/permissions/respond`, {
+      body: { request_id: requestId, decision },
+      signal,
+    }),
+  setSessionMode: (scopeKey: string, modeId: string, signal?: AbortSignal) =>
+    backendApi.post<{
+      updated: boolean
+      scope_key: string
+      chat_id: string
+      chat_name: string
+      session_id: string
+      mode_id: string
+    }>(`${root}/sessions/mode`, {
+      body: { scope_key: scopeKey, mode_id: modeId },
+      signal,
+    }),
+  setSessionConfig: (
+    scopeKey: string,
+    configId: string,
+    value: string | boolean,
+    signal?: AbortSignal
+  ) =>
+    backendApi.post<{
+      updated: boolean
+      scope_key: string
+      chat_id: string
+      chat_name: string
+      session_id: string
+      config_id: string
+      value: string | boolean
+      config_options: AgentConfigOption[]
+    }>(`${root}/sessions/config`, {
+      body: { scope_key: scopeKey, config_id: configId, value },
       signal,
     }),
 }

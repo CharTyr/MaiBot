@@ -1,6 +1,6 @@
 """外接 Agent 状态、多会话观测、消息和队列控制。"""
 
-from typing import Any, Dict, List, Literal
+from typing import Any, Dict, List, Literal, Union
 
 import asyncio
 
@@ -31,6 +31,22 @@ class AgentSessionResetRequest(BaseModel):
 class AgentMessage(BaseModel):
     text: str
     scope_key: str = ""
+
+
+class AgentPermissionResponseRequest(BaseModel):
+    request_id: str
+    decision: Literal["allow_once", "allow_always", "reject_once", "reject_always"]
+
+
+class AgentSessionModeRequest(BaseModel):
+    scope_key: str = ""
+    mode_id: str
+
+
+class AgentSessionConfigRequest(BaseModel):
+    scope_key: str = ""
+    config_id: str
+    value: Union[str, bool]
 
 
 def _decorate_event_chat_names(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -83,6 +99,54 @@ async def reset_session(request: AgentSessionResetRequest) -> Dict[str, Any]:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
 
 
+@router.post("/permissions/respond")
+async def respond_permission(request: AgentPermissionResponseRequest) -> Dict[str, Any]:
+    if agent_service.agent is None:
+        raise HTTPException(status_code=409, detail="Agent 未启动，请先启用 agent.enabled。")
+    try:
+        return await run_on_main_loop(
+            agent_service.respond_permission(request_id=request.request_id, decision=request.decision)
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/sessions/mode")
+async def set_session_mode(request: AgentSessionModeRequest) -> Dict[str, Any]:
+    if agent_service.agent is None:
+        raise HTTPException(status_code=409, detail="Agent 未启动，请先启用 agent.enabled。")
+    if not request.mode_id.strip():
+        raise HTTPException(status_code=422, detail="mode_id 不能为空")
+    try:
+        return await run_on_main_loop(
+            agent_service.set_session_mode(scope_key=request.scope_key, mode_id=request.mode_id.strip())
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@router.post("/sessions/config")
+async def set_session_config(request: AgentSessionConfigRequest) -> Dict[str, Any]:
+    if agent_service.agent is None:
+        raise HTTPException(status_code=409, detail="Agent 未启动，请先启用 agent.enabled。")
+    if not request.config_id.strip():
+        raise HTTPException(status_code=422, detail="config_id 不能为空")
+    try:
+        return await run_on_main_loop(
+            agent_service.set_session_config(
+                scope_key=request.scope_key,
+                config_id=request.config_id.strip(),
+                value=request.value,
+            )
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
 @router.get("/events")
 async def events(after: int = 0) -> Dict[str, Any]:
     if after < 0:
@@ -104,6 +168,7 @@ async def events(after: int = 0) -> Dict[str, Any]:
                 "active_tasks": [],
                 "queued_tasks": [],
                 "recent_tasks": [],
+                "pending_permissions": [],
             }
         agent = agent_service.require_agent()
         # 先取队列，再读已提交记录；输入即使此时被消费，也只会重复而不会漏掉，前端按 ID 合并。
@@ -128,6 +193,7 @@ async def events(after: int = 0) -> Dict[str, Any]:
             "active_tasks": tracked["active_tasks"],
             "queued_tasks": tracked["queued_tasks"],
             "recent_tasks": tracked["recent_tasks"],
+            "pending_permissions": tracked["pending_permissions"],
         }
 
     return await run_on_main_loop(snapshot())

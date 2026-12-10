@@ -655,3 +655,234 @@ def test_webui_agent_router_endpoints(tmp_path: Path, monkeypatch: pytest.Monkey
     assert res_reset.status_code == 200
     assert res_reset.json()["reset"] is True
     assert SHARED_SCOPE_KEY == "__shared__"
+
+
+@pytest.mark.asyncio
+async def test_session_load_replays_silently_without_duplicating_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """仅声明 loadSession 的外部 Agent 通过 session/load 恢复，回放期内屏蔽历史消息重复入账。"""
+    from src.agent.acp import resolve_resume_method
+
+    assert resolve_resume_method({"sessionCapabilities": {"resume": {}}, "loadSession": True}) == "resume"
+    assert resolve_resume_method({"loadSession": True}) == "load"
+    assert resolve_resume_method({}) is None
+
+    service = _make_service(tmp_path, monkeypatch, AgentConfig(enabled=True, session_scope="per_chat"))
+    agent = AcpAgent(service)
+    service.agent = agent
+    agent.backend_state["sessions"] = {"chat_load": {"session_id": "sess-load-1"}}
+
+    opened_methods: List[str] = []
+
+    class _LoadOnlyConn:
+        failure: Optional[Exception] = None
+
+        async def open_session(
+            self,
+            cwd: str,
+            mount: Dict[str, Any],
+            session_id: Optional[str],
+            timeout: float,
+            *,
+            resume_method: str = "resume",
+        ) -> Dict[str, Any]:
+            opened_methods.append(resume_method)
+            # 模拟 session/load 期间对端回放历史消息与最新计划
+            await agent._update(
+                {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "旧历史回放正文"},
+                    },
+                }
+            )
+            await agent._update(
+                {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "plan_update",
+                        "plan": {"type": "markdown", "content": "- [x] 已完成步骤\n- [ ] 待办步骤"},
+                    },
+                }
+            )
+            return {"modes": {"currentModeId": "default", "availableModes": []}}
+
+        async def select_model(self, cfg: Any, session: Any, sid: str) -> None:
+            return None
+
+    agent.connection = _LoadOnlyConn()  # type: ignore[assignment]
+    agent._mount = {"type": "http", "url": "http://127.0.0.1:1/mcp"}
+    agent._remote_cwd = str(service.workspace)
+    agent.capabilities = {"loadSession": True}
+
+    sid = await agent.connect("chat_load")
+    assert sid == "sess-load-1"
+    assert opened_methods == ["load"]
+    # 历史正文被回放闸门屏蔽，不写入 rollout
+    assert agent.history.events(0) == []
+    # 计划状态仍被静默恢复
+    snap = agent.tracker.snapshot(
+        inbox=agent.inbox,
+        scope_resolver=agent.scope_key_for,
+        chat_name_resolver=lambda cid: cid,
+    )
+    assert len(snap["sessions"][0]["plan"]) == 2
+    assert snap["sessions"][0]["plan"][0]["status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_idle_watchdog_resets_on_activity_and_ignores_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """活跃度看门狗仅在收到真实进展事件时重置，纯 usage_update 静音超过阈值会触发取消。"""
+    service = _make_service(
+        tmp_path,
+        monkeypatch,
+        AgentConfig(enabled=True, session_scope="per_chat", acp_turn_timeout=5.0, acp_idle_timeout=0.08),
+    )
+    agent = AcpAgent(service)
+    service.agent = agent
+
+    cancelled_sids: List[str] = []
+
+    class _SilentMetaConn:
+        failure: Optional[Exception] = None
+
+        async def open_session(
+            self, cwd: str, mount: Any, session_id: Optional[str], timeout: float, **kw: Any
+        ) -> Dict[str, Any]:
+            return {"sessionId": "sess-idle-1"}
+
+        async def select_model(self, cfg: Any, session: Any, sid: str) -> None:
+            return None
+
+        async def notify(self, method: str, params: Dict[str, Any]) -> None:
+            if method == "session/cancel":
+                cancelled_sids.append(params["sessionId"])
+
+        async def request(self, method: str, params: Dict[str, Any], timeout: Optional[float] = None) -> Dict[str, Any]:
+            assert method == "session/prompt"
+            sid = params["sessionId"]
+            # 先发 1 次真实思考进展（重置一次），随后只发 usage_update（不应重置静音计时）
+            await asyncio.sleep(0.04)
+            await agent._update(
+                {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "agent_thought_chunk",
+                        "content": {"type": "text", "text": "正在检索…"},
+                    },
+                }
+            )
+            for _ in range(5):
+                await asyncio.sleep(0.03)
+                await agent._update(
+                    {
+                        "sessionId": sid,
+                        "update": {"sessionUpdate": "usage_update", "usage": {"totalTokens": 1234}},
+                    }
+                )
+            return {"stopReason": "end_turn"}
+
+        async def close(self, timeout: float) -> None:
+            return None
+
+    agent.connection = _SilentMetaConn()  # type: ignore[assignment]
+    agent._mount = {"type": "http", "url": "http://127.0.0.1:1/mcp"}
+    agent._remote_cwd = str(service.workspace)
+    agent.capabilities = {"sessionCapabilities": {"resume": {}}}
+
+    task_id = await agent.enqueue("慢任务", reply_to="chat_idle")
+    with pytest.raises(Exception, match="连续无真实进展"):
+        await agent.run_batch("chat_idle", list(agent.inbox))
+    assert cancelled_sids == ["sess-idle-1"]
+    rec = agent.tracker.find_task(task_id)
+    assert rec is not None and rec.status == "timed_out"
+
+
+@pytest.mark.asyncio
+async def test_acp_v1_plan_thought_usage_tool_truncation_and_stderr_redaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证 plan_update/plan_removed、agent_thought、usage_update、超大工具输出截断与 stderr 脱敏。"""
+    from src.agent.acp import sanitize_acp_stderr
+
+    redacted = sanitize_acp_stderr(
+        "Authorization: Bearer abc123.def_456 sk-secretkey99999 /home/alice/project",
+        home_dir="/home/alice",
+    )
+    assert "abc123" not in redacted
+    assert "sk-secretkey99999" not in redacted
+    assert "Bearer [redacted]" in redacted
+    assert "~/project" in redacted
+
+    service = _make_service(tmp_path, monkeypatch, AgentConfig(enabled=True, session_scope="per_chat"))
+    agent = AcpAgent(service)
+    service.agent = agent
+    agent._session_to_scope["ext-v1"] = "chat_v1"
+    agent.tracker.mark_running("chat_v1", "chat_v1", ["t-v1"], "ext-v1")
+
+    await agent._update(
+        {
+            "sessionId": "ext-v1",
+            "update": {
+                "sessionUpdate": "agent_thought",
+                "content": [{"type": "text", "text": "第一步分析日志"}],
+            },
+        }
+    )
+    await agent._update(
+        {
+            "sessionId": "ext-v1",
+            "update": {
+                "sessionUpdate": "usage_update",
+                "usage": {"inputTokens": 300, "outputTokens": 120, "totalTokens": 420},
+            },
+        }
+    )
+    await agent._update(
+        {
+            "sessionId": "ext-v1",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-huge",
+                "title": "read_file",
+                "status": "completed",
+                "rawOutput": {"text": "X" * 30000},
+            },
+        }
+    )
+    await agent._update(
+        {
+            "sessionId": "ext-v1",
+            "update": {
+                "sessionUpdate": "plan_update",
+                "plan": {
+                    "type": "items",
+                    "entries": [
+                        {"content": "收集日志", "status": "completed"},
+                        {"content": "定位根因", "status": "in_progress"},
+                    ],
+                },
+            },
+        }
+    )
+
+    snap = agent.tracker.snapshot(
+        inbox=[],
+        scope_resolver=lambda x: x,
+        chat_name_resolver=lambda cid: cid,
+    )
+    sess = snap["sessions"][0]
+    assert sess["last_thought"] == "第一步分析日志"
+    assert sess["usage"] == {"total_tokens": 420, "input_tokens": 300, "output_tokens": 120}
+    assert len(sess["plan"]) == 2
+    tool_entry = [e for e in agent.history.events(0) if e["items"][0].get("display_kind") == "tool_result"][-1]
+    assert "[truncated " in tool_entry["items"][0]["output"]
+    assert len(tool_entry["items"][0]["output"]) < 17000
+
+    await agent._update({"sessionId": "ext-v1", "update": {"sessionUpdate": "plan_removed", "planId": "p1"}})
+    snap2 = agent.tracker.snapshot(inbox=[], scope_resolver=lambda x: x, chat_name_resolver=lambda cid: cid)
+    assert snap2["sessions"][0]["plan"] == []

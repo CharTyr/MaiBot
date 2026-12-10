@@ -760,7 +760,16 @@
       "scopePerChat": "채팅별 세션 분리",
       "scopeShared": "공유 세션",
       "concurrencyBadge": "동시 실행 {{active}}/{{max}}",
-      "planTitle": "실행 계획"
+      "planTitle": "실행 계획",
+      "tokensBadge": "{{count}} 토큰",
+      "permissionRequests": "승인 대기 중인 권한",
+      "permissionTitle": "도구 권한 승인",
+      "allowOnce": "이번만 허용",
+      "allowAlways": "이 세션에서 항상 허용",
+      "rejectOnce": "거부",
+      "outsideWorkspace": "워크스페이스 외부",
+      "sessionMode": "모드",
+      "sessionControls": "세션 설정"
     }
   },
   "layout": {

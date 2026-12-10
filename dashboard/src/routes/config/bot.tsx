@@ -379,6 +379,8 @@ function BotConfigPageContent() {
       ['agent.acp_model', AgentACPField, 'wrapper'],
       ['agent.acp_timeout', AgentACPField, 'wrapper'],
       ['agent.acp_turn_timeout', AgentACPField, 'wrapper'],
+      ['agent.acp_idle_timeout', AgentACPField, 'wrapper'],
+  ['agent.acp_permission_policy', AgentACPField, 'wrapper'],
       ['agent.session_scope', AgentACPField, 'wrapper'],
       ['agent.max_chat_sessions', AgentACPField, 'wrapper'],
       ['agent.max_concurrent_turns', AgentACPField, 'wrapper'],

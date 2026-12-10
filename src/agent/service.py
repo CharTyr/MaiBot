@@ -1,8 +1,8 @@
-"""外接 Agent 接口：多会话并发任务调度、常驻 MCP 监听、执行记录与双向传话。"""
+"""外接 Agent 接口：多会话并发任务调度、执行记录、任务追踪与双向传话。"""
 
 from contextlib import AsyncExitStack, suppress
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Union
 
 import asyncio
 import json
@@ -20,6 +20,7 @@ from src.config.config import config_manager, global_config
 from .acp_agent import AcpAgent, AgentTurnError
 from .config import AgentConfig
 from .mcp_server import ToolMCPServer, read_mcp_bearer
+from .policy import PermissionDecision
 from .tracker import DIRECT_SCOPE_KEY, SHARED_SCOPE_KEY
 
 logger = get_logger("agent")
@@ -144,6 +145,7 @@ class AgentService:
             state = await asyncio.to_thread(self._load_runtime_state)
             if state is not None:
                 self.paused, self.error = state["paused"], state["error"]
+                # 旧格式只有 paused/error；保留旧故障暂停，收到新请求时才继续。
                 self._manual_pause = state.get("manual_pause", self.paused and not self.error)
             agent = AcpAgent(self)
             await agent.load()
@@ -197,6 +199,7 @@ class AgentService:
     async def stop(self) -> None:
         self._closing = True
         try:
+            # 按依赖逆序清理；前一步失败时仍执行后续清理，异常继续向上传播。
             async with AsyncExitStack() as cleanup:
                 if self.agent is not None:
                     cleanup.push_async_callback(self.persist)
@@ -226,8 +229,11 @@ class AgentService:
             raise PermissionError("跨聊天读取由独立 Agent 执行；普通聊天请使用 agent_talk。")
 
     async def context(self) -> str:
+        """仅提供任务所需的目录信息；能力由接入说明声明，运行状态通过工具按需查询。"""
+
         def render() -> str:
             lines = load_prompt("agent_acp_environment").splitlines()
+            # 本机连接只显示一次目录；远程连接必须保留麦麦侧附图路径的边界。
             if not self.config.acp_remote_cwd:
                 lines = [line for line in lines if "{maibot_workspace}" not in line]
             return (
@@ -246,6 +252,7 @@ class AgentService:
             self.error = ""
             await self.persist()
         except asyncio.CancelledError:
+            # 单会话主动取消或全局暂停均已由 run_batch 发送 session/cancel 并完成收口。
             if scope_key not in self._cancelled_scopes and not self.paused and not self._closing:
                 raise
             await self.persist()
@@ -259,6 +266,7 @@ class AgentService:
                 try:
                     await report_failure(self, target, task_ids, self.error)
                 except Exception:
+                    # 通知失败必须可诊断，但不能覆盖原始执行错误或阻止其他来源收到通知。
                     logger.exception("Agent 失败通知未送达：target=%s tasks=%s", target, task_ids)
         except Exception as exc:
             self.error, self.paused = str(exc), True
@@ -300,6 +308,7 @@ class AgentService:
                 await self.persist()
 
     async def resume_after_error(self) -> None:
+        """新用户输入可重新尝试故障连接，系统输入不能解除暂停。"""
         if self.paused and self.error and not self._manual_pause:
             self.paused = False
             await self.persist()
@@ -326,6 +335,7 @@ class AgentService:
         scope_key: str = "",
         caller_chat_id: Optional[str] = None,
     ) -> Dict[str, Any]:
+        """取消单个排队任务或正在执行中的指定会话回合，不暂停全局 Agent 队列。"""
         agent = self.require_agent()
         cleaned_task_id = task_id.strip()
         cleaned_scope = scope_key.strip()
@@ -363,6 +373,7 @@ class AgentService:
         if turn_task is None:
             raise ValueError("目标会话当前没有运行中的任务。")
 
+        # 在全局共享会话模式下，普通聊天仅可取消由自己发起的在途任务。
         if caller_chat_id is not None and not agent.uses_per_chat_sessions:
             pending_entry = agent.pending_turns.get(target_scope)
             if pending_entry is None or pending_entry.get("chat_id") != caller_chat_id:
@@ -386,6 +397,7 @@ class AgentService:
         *,
         caller_chat_id: Optional[str] = None,
     ) -> Dict[str, Any]:
+        """重置指定聊天流的外部 ACP 会话（若正在运行则先中止本轮），下次请求重新建会话。"""
         agent = self.require_agent()
         cleaned_scope = scope_key.strip()
         if caller_chat_id is not None:
@@ -407,6 +419,42 @@ class AgentService:
 
         result = await agent.reset_scope(resolved_scope)
         result["chat_name"] = self.resolve_chat_name(result["chat_id"])
+        return result
+
+    async def respond_permission(
+        self,
+        request_id: str,
+        decision: PermissionDecision,
+    ) -> Dict[str, Any]:
+        """响应一条挂起的 ACP 工具权限审批请求。"""
+        agent = self.require_agent()
+        result = agent.resolve_permission(request_id, decision)
+        result["chat_name"] = self.resolve_chat_name(result.get("chat_id", ""))
+        return result
+
+    async def set_session_mode(
+        self,
+        scope_key: str,
+        mode_id: str,
+    ) -> Dict[str, Any]:
+        """动态切换指定会话的外部 ACP 模式（session/set_mode）。"""
+        agent = self.require_agent()
+        resolved_scope = scope_key.strip() or (DIRECT_SCOPE_KEY if agent.uses_per_chat_sessions else SHARED_SCOPE_KEY)
+        result = await agent.set_session_mode(resolved_scope, mode_id)
+        result["chat_name"] = self.resolve_chat_name(result.get("chat_id", ""))
+        return result
+
+    async def set_session_config(
+        self,
+        scope_key: str,
+        config_id: str,
+        value: Union[str, bool],
+    ) -> Dict[str, Any]:
+        """动态修改指定会话的外部 ACP 配置选项（session/set_config_option）。"""
+        agent = self.require_agent()
+        resolved_scope = scope_key.strip() or (DIRECT_SCOPE_KEY if agent.uses_per_chat_sessions else SHARED_SCOPE_KEY)
+        result = await agent.set_session_config(resolved_scope, config_id, value)
+        result["chat_name"] = self.resolve_chat_name(result.get("chat_id", ""))
         return result
 
     def status(self, *, chat_id: Optional[str] = None) -> Dict[str, Any]:
@@ -433,7 +481,7 @@ class AgentService:
             "total_queued_count": len(agent.inbox) if agent is not None else 0,
         }
         if agent is None:
-            base.update(active_tasks=[], queued_tasks=[], recent_tasks=[], sessions=[])
+            base.update(active_tasks=[], queued_tasks=[], recent_tasks=[], sessions=[], pending_permissions=[])
             return base
         tracked = agent.tracker.snapshot(
             inbox=agent.inbox,

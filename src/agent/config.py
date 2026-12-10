@@ -12,11 +12,15 @@ class AgentConfig(ConfigBase):
     enabled: bool = Field(default=False, json_schema_extra={"label": {"zh_CN": "启用 Agent连接"}})
     """启用与普通聊天并行的外接 Agent 接口，通过 ACP 连接 dsh 等外部程序。"""
 
-    allow_users: List[str] = Field(default_factory=list, json_schema_extra={"label": {"zh_CN": "允许指挥 Agent 的私聊用户"}})
+    allow_users: List[str] = Field(
+        default_factory=list, json_schema_extra={"label": {"zh_CN": "允许指挥 Agent 的私聊用户"}}
+    )
     """私聊白名单，格式为 platform:user_id，例如 qq:123456。群聊无法按成员区分，请使用 allow_groups。
     两个白名单均为空时不限制；填写任意一项后仅放行命中的聊天。"""
 
-    allow_groups: List[str] = Field(default_factory=list, json_schema_extra={"label": {"zh_CN": "允许指挥 Agent 的群聊"}})
+    allow_groups: List[str] = Field(
+        default_factory=list, json_schema_extra={"label": {"zh_CN": "允许指挥 Agent 的群聊"}}
+    )
     """群聊白名单，格式为 platform:group_id，例如 qq:123456。放行群内所有成员。
     两个白名单均为空时不限制；填写任意一项后仅放行命中的聊天，空白项不会解除限制。"""
 
@@ -94,18 +98,13 @@ class AgentConfig(ConfigBase):
             "label": {"zh_CN": "连接方式"},
             "x-widget": "select",
             "options": ["dsh", "dsh_desktop", "custom"],
-            "x-option-labels": {
-                "dsh": "dsh CLI",
-                "dsh_desktop": "dsh Desktop",
-                "custom": "自定义 ACP",
-            },
+            "x-option-labels": {"dsh": "dsh CLI", "dsh_desktop": "dsh Desktop", "custom": "自定义 ACP"},
         },
     )
     """dsh CLI 自动使用 --profile acp；dsh Desktop 连接正在运行的桌面应用，在界面中显示同一会话；自定义用于其他 ACP 程序。模型与凭据使用外部 Agent 自身配置。"""
 
     desktop_manifest: str = Field(
-        default="",
-        json_schema_extra={"label": {"zh_CN": "Desktop 桥接文件"}, "advanced": True},
+        default="", json_schema_extra={"label": {"zh_CN": "Desktop 桥接文件"}, "advanced": True}
     )
     """dsh Desktop 模式使用，留空读取 ~/.dsh/maibot-desktop.json。先在 Desktop 安装 dsh-maibot-bridge 插件；不启动第二个 dsh 进程，不关闭 Desktop 应用。"""
 
@@ -159,21 +158,15 @@ class AgentConfig(ConfigBase):
     """常驻端口必填。文件只允许所属用户读写，内容为一行高熵 Bearer 令牌。相对路径以 Agent 数据目录为基准。"""
 
     acp_env: Dict[str, str] = Field(
-        default_factory=dict,
-        json_schema_extra={"label": {"zh_CN": "ACP 环境变量"}, "advanced": True},
+        default_factory=dict, json_schema_extra={"label": {"zh_CN": "ACP 环境变量"}, "advanced": True}
     )
     """追加或覆盖外部进程环境变量，例如 DSH_HOME；模型凭据建议保存在 dsh 自身配置中。"""
 
-    acp_model: str = Field(
-        default="",
-        json_schema_extra={"label": {"zh_CN": "ACP 模型选项"}, "advanced": True},
-    )
+    acp_model: str = Field(default="", json_schema_extra={"label": {"zh_CN": "ACP 模型选项"}, "advanced": True})
     """留空使用外部 Agent 自身模型配置；填写时必须是其 model 配置选项公布的值，不使用本体 planner 回退。"""
 
     acp_timeout: float = Field(
-        default=60,
-        gt=0,
-        json_schema_extra={"label": {"zh_CN": "ACP 连接与关停超时（秒）"}, "advanced": True},
+        default=60, gt=0, json_schema_extra={"label": {"zh_CN": "ACP 连接与关停超时（秒）"}, "advanced": True}
     )
     """握手、会话恢复和取消确认的等待时间，不限制任务执行时长。"""
 
@@ -183,3 +176,27 @@ class AgentConfig(ConfigBase):
         json_schema_extra={"label": {"zh_CN": "ACP 单轮执行超时（秒）"}, "advanced": True},
     )
     """单轮 session/prompt 的最长执行时间，超时后发送 session/cancel 中止该会话本轮任务并回报原聊天；0 表示不限制。"""
+
+    acp_idle_timeout: float = Field(
+        default=0,
+        ge=0,
+        json_schema_extra={"label": {"zh_CN": "ACP 单轮无进展超时（秒）"}, "advanced": True},
+    )
+    """单轮执行期间允许连续无真实进展（正文、思考、工具调用、计划变更）的最长静音时间；0 表示关闭静音看门狗。"""
+
+    acp_permission_policy: Literal["allow", "ask", "read_only", "deny"] = Field(
+        default="allow",
+        json_schema_extra={
+            "label": {"zh_CN": "ACP 工具权限策略"},
+            "x-widget": "select",
+            "options": ["allow", "ask", "read_only", "deny"],
+            "x-option-labels": {
+                "allow": "自动放行（默认）",
+                "ask": "写/执行前需审批",
+                "read_only": "仅放行只读",
+                "deny": "全部拒绝",
+            },
+            "advanced": True,
+        },
+    )
+    """控制外部 Agent 请求 session/request_permission 时的审批策略：allow 自动放行单次授权；ask 对只读自动放行，对写/删/执行在 WebUI 弹出实时审批卡片；read_only 仅放行只读工具并拒绝其余请求；deny 拒绝所有权限请求。"""
