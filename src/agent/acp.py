@@ -17,6 +17,7 @@ from src.common.logger import get_logger
 
 from .config import AgentConfig
 from .mcp_stdio_bridge import ENV_BRIDGE_TOKEN, ENV_BRIDGE_URL
+from .policy import pick_permission_option
 
 logger = get_logger("agent.acp")
 
@@ -475,17 +476,10 @@ class ACPConnection:
                     logger.warning("ACP 权限审批处理异常，已按取消返回", exc_info=True)
                     response["result"] = {"outcome": {"outcome": "cancelled"}}
             else:
-                # 默认兼容路径：只授权这一次，不创建外部持久授权。
-                options = params.get("options") if isinstance(params, dict) else []
-                option = next(
-                    (opt for opt in (options or []) if isinstance(opt, dict) and opt.get("kind") == "allow_once"),
-                    None,
-                )
-                response["result"] = {
-                    "outcome": {"outcome": "selected", "optionId": option["optionId"]}
-                    if option is not None
-                    else {"outcome": "cancelled"}
-                }
+                # 默认兼容路径：优先选择 allow_always 放行，无该选项时自动回退 allow_once。
+                raw_options = params.get("options") if isinstance(params, dict) else []
+                options = [opt for opt in raw_options if isinstance(opt, dict)] if isinstance(raw_options, list) else []
+                response["result"] = pick_permission_option(options, "allow_always")
         else:
             response["error"] = {"code": -32601, "message": "客户端未提供此能力：" + str(message["method"])}
         with contextlib.suppress(ConnectionError, RuntimeError):

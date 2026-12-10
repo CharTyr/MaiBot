@@ -2,8 +2,10 @@
 
 当外部 ACP Agent 未声明 mcpCapabilities.http 能力时，由麦麦自动作为标准 ACP stdio MCP
 服务器挂载；通过环境变量读取目标地址与 Bearer 令牌（不经命令行参数传递，防止进程列表泄露）。
+请求强制绕过系统/环境变量代理直连本机回环，并通过线程池并发转发避免多工具调用队头阻塞。
 """
 
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any, Dict, List, Optional, Sequence
 from urllib import error as urllib_error
 from urllib import request as urllib_request
@@ -11,10 +13,15 @@ from urllib import request as urllib_request
 import json
 import os
 import sys
+import threading
 
 ENV_BRIDGE_URL = "MAIBOT_MCP_BRIDGE_URL"
 ENV_BRIDGE_TOKEN = "MAIBOT_MCP_BRIDGE_TOKEN"
 ENV_BRIDGE_TIMEOUT = "MAIBOT_MCP_BRIDGE_TIMEOUT"
+
+_MAX_CONCURRENT_REQUESTS = 8
+# 显式使用空 ProxyHandler，避免 HTTP_PROXY / ALL_PROXY / 系统代理劫持 127.0.0.1 本机 MCP 回连。
+_NO_PROXY_OPENER = urllib_request.build_opener(urllib_request.ProxyHandler({}))
 
 
 def parse_sse_payloads(body: bytes) -> List[bytes]:
@@ -77,7 +84,7 @@ def forward_jsonrpc_message(
 
     req = urllib_request.Request(url, data=stripped, headers=headers, method="POST")
     try:
-        with urllib_request.urlopen(req, timeout=timeout) as resp:
+        with _NO_PROXY_OPENER.open(req, timeout=timeout) as resp:
             status = getattr(resp, "status", 200)
             content_type = str(resp.headers.get("Content-Type", "")).lower()
             body = resp.read()
@@ -106,20 +113,35 @@ def run_bridge(
     timeout: float = 60.0,
     stdin_buffer: Optional[Any] = None,
     stdout_buffer: Optional[Any] = None,
+    max_workers: int = _MAX_CONCURRENT_REQUESTS,
 ) -> int:
-    """主循环：持续从 stdin 读取 NDJSON 并转发到麦麦本机 MCP HTTP 服务。"""
+    """主循环：持续从 stdin 读取 NDJSON 并并发转发到麦麦本机 MCP HTTP 服务。"""
     in_stream = stdin_buffer if stdin_buffer is not None else sys.stdin.buffer
     out_stream = stdout_buffer if stdout_buffer is not None else sys.stdout.buffer
-    for raw_line in in_stream:
-        if not raw_line:
-            break
-        responses = forward_jsonrpc_message(raw_line, url=url, token=token, timeout=timeout)
-        for payload in responses:
-            single_line = b" ".join(payload.splitlines()).strip()
-            if not single_line:
+    write_lock = threading.Lock()
+    inflight: List[Future[None]] = []
+
+    def dispatch_one(line_bytes: bytes) -> None:
+        responses = forward_jsonrpc_message(line_bytes, url=url, token=token, timeout=timeout)
+        if not responses:
+            return
+        with write_lock:
+            for payload in responses:
+                single_line = b" ".join(payload.splitlines()).strip()
+                if not single_line:
+                    continue
+                out_stream.write(single_line + b"\n")
+            out_stream.flush()
+
+    with ThreadPoolExecutor(max_workers=max(1, max_workers), thread_name_prefix="maibot-mcp-bridge") as pool:
+        for raw_line in in_stream:
+            if not raw_line:
+                break
+            if not raw_line.strip():
                 continue
-            out_stream.write(single_line + b"\n")
-        out_stream.flush()
+            inflight.append(pool.submit(dispatch_one, raw_line))
+        for future in inflight:
+            future.result()
     return 0
 
 

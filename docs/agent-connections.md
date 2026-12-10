@@ -114,8 +114,9 @@ Desktop 重启后桥接端口和令牌可能改变，需要更新隧道和 manif
 
 独立 Agent 支持面向多款 ACP Agent 的权限治理与传输自适应：
 
-- `acp_permission_policy`：控制外部 Agent 发起 `session/request_permission` 时的策略（默认 `allow` 保持自动单次放行兼容）：
-  - `allow`：自动放行单次授权（`allow_once`）。
+- `acp_permission_policy`：控制外部 Agent 发起 `session/request_permission` 时的策略（默认 `always_allow`）：
+  - `always_allow`：自动放行并优先选择 `allow_always`（外部 Agent 未提供该选项时回退 `allow_once`），避免连续工具调用重复打断。
+  - `allow_once`：每次仅放行单次授权（`allow_once`），不创建外部持久授权。
   - `ask`：对 `read`/`search`/`think` 等只读工具自动放行，对写文件、删除、移动与命令执行在 WebUI 弹出实时审批卡片（支持「仅本次允许 / 本会话始终允许 / 拒绝」并通过 `POST /api/webui/agent/permissions/respond` 响应）；对文件修改同时进行基于 `realpath` 的工作区边界校验，超出工作区或路径不可校验时显式告警且不自动继承会话宽授权；审批等待期间暂停该会话的无进展静音超时。
   - `read_only`：仅自动放行只读工具，拒绝所有写入与执行请求。
   - `deny`：拒绝所有权限请求。

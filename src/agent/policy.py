@@ -6,7 +6,7 @@ from typing import Any, Dict, List, Literal, Optional, Sequence, Set, Tuple, Uni
 import os
 import re
 
-PermissionPolicyMode = Literal["allow", "ask", "read_only", "deny"]
+PermissionPolicyMode = Literal["always_allow", "allow_once", "ask", "read_only", "deny"]
 PermissionDisposition = Literal["allow", "ask", "deny"]
 PermissionDecision = Literal["allow_once", "allow_always", "reject_once", "reject_always"]
 ChangedPaths = Union[List[str], Literal["unknown"]]
@@ -230,7 +230,7 @@ def evaluate_permission_policy(
 
     if policy == "deny":
         return "deny", within_ws
-    if policy == "allow":
+    if policy in {"always_allow", "allow_once"}:
         return "allow", within_ws
 
     grant_key = permission_grant_key(tool_call, subject=subject)
@@ -271,3 +271,8 @@ def pick_permission_option(
             if opt.get("kind") == target_kind and isinstance(opt.get("optionId"), str) and opt["optionId"]:
                 return {"outcome": {"outcome": "selected", "optionId": opt["optionId"]}}
     return {"outcome": {"outcome": "cancelled"}}
+
+
+def auto_allow_decision(policy: PermissionPolicyMode) -> PermissionDecision:
+    """当策略自动放行时返回对应的 ACP 授权决策：always_allow 优先持久放行，其余策略默认单次放行。"""
+    return "allow_always" if policy == "always_allow" else "allow_once"

@@ -12,8 +12,6 @@ import {
   Play,
   RotateCcw,
   Send,
-  ShieldAlert,
-  SlidersHorizontal,
   Square,
   Wrench,
 } from 'lucide-react'
@@ -36,6 +34,9 @@ import {
   type AgentTaskSummary,
 } from '@/lib/agent-api'
 import { cn } from '@/lib/utils'
+
+import { AgentPermissionCards } from './AgentPermissionCards'
+import { AgentSessionControls } from './AgentSessionControls'
 
 const ALL_SCOPES = '__all__'
 const SHARED_SCOPE = '__shared__'
@@ -644,175 +645,27 @@ function AgentHistory({
         </div>
       )}
 
-      {selectedSession &&
-        ((selectedSession.modes && selectedSession.modes.available_modes.length > 1) ||
-          (selectedSession.config_options && selectedSession.config_options.length > 0)) && (
-          <div
-            role="region"
-            aria-label={t('chat.agent.sessionControls')}
-            className="bg-muted/5 flex flex-wrap items-center gap-3 border-b px-5 py-2 text-xs"
-          >
-            <SlidersHorizontal
-              aria-hidden="true"
-              className="text-muted-foreground size-3.5 shrink-0"
-            />
-            {selectedSession.modes && selectedSession.modes.available_modes.length > 1 && (
-              <label className="flex items-center gap-1.5">
-                <span className="text-muted-foreground">{t('chat.agent.sessionMode')}</span>
-                <select
-                  aria-label={t('chat.agent.sessionMode')}
-                  disabled={actionBusy}
-                  value={selectedSession.modes.current_mode_id}
-                  onChange={(event) =>
-                    void handleChangeSessionMode(selectedSession.scope_key, event.target.value)
-                  }
-                  className="bg-background border-input h-7 rounded-md border px-2 text-xs"
-                >
-                  {selectedSession.modes.available_modes.map((mode) => (
-                    <option key={mode.id} value={mode.id}>
-                      {mode.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            )}
-            {(selectedSession.config_options ?? []).map((option) =>
-              option.type === 'boolean' ? (
-                <Button
-                  key={option.id}
-                  type="button"
-                  size="sm"
-                  variant={option.current_value ? 'default' : 'outline'}
-                  disabled={actionBusy}
-                  aria-pressed={Boolean(option.current_value)}
-                  onClick={() =>
-                    void handleChangeSessionConfig(
-                      selectedSession.scope_key,
-                      option.id,
-                      !option.current_value
-                    )
-                  }
-                >
-                  {option.name}
-                </Button>
-              ) : (
-                option.options &&
-                option.options.length > 0 && (
-                  <label key={option.id} className="flex items-center gap-1.5">
-                    <span className="text-muted-foreground">{option.name}</span>
-                    <select
-                      aria-label={option.name}
-                      disabled={actionBusy}
-                      value={String(option.current_value)}
-                      onChange={(event) =>
-                        void handleChangeSessionConfig(
-                          selectedSession.scope_key,
-                          option.id,
-                          event.target.value
-                        )
-                      }
-                      className="bg-background border-input h-7 rounded-md border px-2 text-xs"
-                    >
-                      {option.options.map((choice) => (
-                        <option key={choice.value} value={choice.value}>
-                          {choice.name}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                )
-              )
-            )}
-          </div>
-        )}
+      {selectedSession && (
+        <AgentSessionControls
+          session={selectedSession}
+          disabled={actionBusy}
+          onChangeMode={(scopeKey, modeId) => void handleChangeSessionMode(scopeKey, modeId)}
+          onChangeConfig={(scopeKey, configId, value) =>
+            void handleChangeSessionConfig(scopeKey, configId, value)
+          }
+        />
+      )}
 
       {showLivePanel && (
         <div className="bg-muted/10 space-y-2 border-b px-5 py-3">
-          {scopedPermissions.length > 0 && (
-            <div
-              role="region"
-              aria-label={t('chat.agent.permissionRequests')}
-              className="space-y-2"
-            >
-              {scopedPermissions.map((perm) => {
-                const label = resolveScopeLabel(perm.scope_key, perm.chat_name, t)
-                return (
-                  <div
-                    key={perm.request_id}
-                    data-agent-permission={perm.request_id}
-                    className="rounded-lg border border-amber-500/40 bg-amber-500/5 px-3 py-2.5 text-xs"
-                  >
-                    <div className="flex flex-wrap items-center gap-2">
-                      <ShieldAlert
-                        aria-hidden="true"
-                        className="size-4 shrink-0 text-amber-500"
-                      />
-                      <span className="font-medium">{t('chat.agent.permissionTitle')}</span>
-                      <Badge variant="outline">{label}</Badge>
-                      <Badge variant="secondary" className="font-mono text-[11px]">
-                        {perm.tool_kind}
-                      </Badge>
-                      {(perm.within_workspace === false || perm.paths_unknown) && (
-                        <Badge variant="destructive" className="text-[11px]">
-                          {t('chat.agent.outsideWorkspace')}
-                        </Badge>
-                      )}
-                      <span className="min-w-0 flex-1 truncate font-medium">{perm.title}</span>
-                    </div>
-                    {perm.detail && (
-                      <p className="text-muted-foreground mt-1.5 break-all font-mono text-[11px]">
-                        {perm.detail}
-                      </p>
-                    )}
-                    {perm.changed_paths.length > 0 && (
-                      <p className="text-muted-foreground mt-1 truncate font-mono text-[11px]">
-                        {perm.changed_paths.slice(0, 4).join(', ')}
-                        {perm.changed_paths.length > 4
-                          ? ` (+${perm.changed_paths.length - 4})`
-                          : ''}
-                      </p>
-                    )}
-                    <div className="mt-2 flex flex-wrap items-center gap-2">
-                      <Button
-                        type="button"
-                        size="sm"
-                        disabled={actionBusy}
-                        onClick={() =>
-                          void handleRespondPermission(perm.request_id, 'allow_once')
-                        }
-                      >
-                        {t('chat.agent.allowOnce')}
-                      </Button>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        disabled={actionBusy}
-                        onClick={() =>
-                          void handleRespondPermission(perm.request_id, 'allow_always')
-                        }
-                      >
-                        {t('chat.agent.allowAlways')}
-                      </Button>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        disabled={actionBusy}
-                        onClick={() =>
-                          void handleRespondPermission(perm.request_id, 'reject_once')
-                        }
-                      >
-                        {t('chat.agent.rejectOnce')}
-                      </Button>
-                    </div>
-                  </div>
-                )
-              })}
-            </div>
-          )}
+          <AgentPermissionCards
+            permissions={scopedPermissions}
+            disabled={actionBusy}
+            resolveScopeLabel={(scopeKey, chatName) => resolveScopeLabel(scopeKey, chatName, t)}
+            onRespond={(requestId, decision) => void handleRespondPermission(requestId, decision)}
+          />
 
-          {scopedActiveTasks.length > 0 && (
+                    {scopedActiveTasks.length > 0 && (
             <ul className="space-y-1.5">
               {scopedActiveTasks.map((task) => {
                 const label = resolveScopeLabel(task.scope_key, task.chat_name, t)

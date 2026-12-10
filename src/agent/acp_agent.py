@@ -47,6 +47,7 @@ from .acp import (
 from .policy import (
     ChangedPaths,
     PermissionDecision,
+    auto_allow_decision,
     evaluate_permission_policy,
     extract_changed_paths,
     merge_changed_paths,
@@ -726,7 +727,7 @@ class AcpAgent:
             session_denials=self._session_permission_denials.get(session_id),
         )
         if disposition == "allow":
-            return pick_permission_option(options, "allow_once")
+            return pick_permission_option(options, auto_allow_decision(policy))
         if disposition == "deny":
             return pick_permission_option(options, "reject_once")
 

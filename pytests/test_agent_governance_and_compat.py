@@ -17,6 +17,7 @@ from src.agent.acp_agent import AcpAgent
 from src.agent.config import AgentConfig
 from src.agent.mcp_server import ToolMCPServer
 from src.agent.policy import (
+    auto_allow_decision,
     evaluate_permission_policy,
     extract_changed_paths,
     is_within_workspace,
@@ -239,6 +240,18 @@ def test_policy_workspace_containment_handles_symlinks_and_unknown_paths(tmp_pat
         "outcome": {"outcome": "selected", "optionId": "opt-reject"}
     }
     assert pick_permission_option([], "allow_once") == {"outcome": {"outcome": "cancelled"}}
+
+    # 默认策略必须为 always_allow，且优先选中 allow_always；allow_once 策略则优先选中 allow_once
+    assert AgentConfig().acp_permission_policy == "always_allow"
+    assert auto_allow_decision("always_allow") == "allow_always"
+    assert auto_allow_decision("allow_once") == "allow_once"
+    assert evaluate_permission_policy("always_allow", {"kind": "execute"})[0] == "allow"
+    assert pick_permission_option(options, auto_allow_decision("always_allow")) == {
+        "outcome": {"outcome": "selected", "optionId": "opt-always"}
+    }
+    assert pick_permission_option(options, auto_allow_decision("allow_once")) == {
+        "outcome": {"outcome": "selected", "optionId": "opt-allow"}
+    }
 
 
 @pytest.mark.asyncio
@@ -570,7 +583,10 @@ class _EchoToolProvider(ToolProvider):
                 description="Echo ping for MCP stdio bridge test",
                 parameters_schema={
                     "type": "object",
-                    "properties": {"text": {"type": "string"}},
+                    "properties": {
+                        "text": {"type": "string"},
+                        "delay": {"type": "number"},
+                    },
                     "required": ["text"],
                 },
             )
@@ -582,6 +598,9 @@ class _EchoToolProvider(ToolProvider):
         context: Optional[ToolExecutionContext] = None,
     ) -> ToolExecutionResult:
         _ = context
+        delay = float(invocation.arguments.get("delay") or 0)
+        if delay > 0:
+            await asyncio.sleep(delay)
         return ToolExecutionResult(
             tool_name=invocation.tool_name,
             success=True,
@@ -627,7 +646,14 @@ async def test_mcp_transport_auto_adaptation_and_live_stdio_http_bridge(tmp_path
             real_http_mount,
             python_executable=sys.executable,
         )
-        proc_env = {**os.environ, **{item["name"]: item["value"] for item in real_stdio_mount["env"]}}
+        proc_env = {
+            **os.environ,
+            # 注入无效代理环境变量，验证 stdio↔HTTP 桥接强制直连本机回环不被代理劫持
+            "HTTP_PROXY": "http://127.0.0.1:1",
+            "HTTPS_PROXY": "http://127.0.0.1:1",
+            "ALL_PROXY": "http://127.0.0.1:1",
+            **{item["name"]: item["value"] for item in real_stdio_mount["env"]},
+        }
         proc = await asyncio.create_subprocess_exec(
             real_stdio_mount["command"],
             *real_stdio_mount["args"],
@@ -679,6 +705,28 @@ async def test_mcp_transport_auto_adaptation_and_live_stdio_http_bridge(tmp_path
             )
             assert call_reply is not None
             assert call_reply["result"]["content"][0]["text"] == "pong:hello-acp"
+
+            # 并发发出先慢后快两条 tools/call，验证桥接线程池并发转发无队头阻塞（快请求应先返回）
+            slow_req = {
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {"name": "ping_bridge", "arguments": {"text": "slow", "delay": 0.25}},
+            }
+            fast_req = {
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {"name": "ping_bridge", "arguments": {"text": "fast", "delay": 0.0}},
+            }
+            proc.stdin.write((json.dumps(slow_req) + "\n" + json.dumps(fast_req) + "\n").encode("utf-8"))
+            await proc.stdin.drain()
+            first_line = json.loads((await asyncio.wait_for(proc.stdout.readline(), timeout=10.0)).decode("utf-8"))
+            second_line = json.loads((await asyncio.wait_for(proc.stdout.readline(), timeout=10.0)).decode("utf-8"))
+            assert first_line["id"] == 11
+            assert first_line["result"]["content"][0]["text"] == "pong:fast"
+            assert second_line["id"] == 10
+            assert second_line["result"]["content"][0]["text"] == "pong:slow"
         finally:
             if proc.stdin is not None:
                 proc.stdin.close()
