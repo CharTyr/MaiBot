@@ -1,6 +1,7 @@
 """独立 Agent 与 IM 共用的适配层：真实会话查询、传话和图片引用。"""
 
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from datetime import datetime
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence
 from uuid import uuid4
 
 import asyncio
@@ -9,10 +10,13 @@ import time
 
 from src.chat.message_receive.chat_manager import BotChatSession, chat_manager
 from src.common.data_models.message_component_data_model import ImageComponent
+from src.common.logger import get_logger
 from src.common.prompt_i18n import load_prompt
 
 if TYPE_CHECKING:
     from .service import AgentService
+
+logger = get_logger("agent.relay")
 
 
 def resolve_chat(session_id: str) -> BotChatSession:
@@ -70,6 +74,59 @@ async def source_images(caller: str) -> Dict[str, List[ImageComponent]]:
     return available
 
 
+async def _record_agent_relay_history(
+    agent: Any,
+    *,
+    target: str,
+    relay_id: str,
+    text: str,
+    attachments: Sequence[Dict[str, Any]] = (),
+) -> None:
+    """将 Agent 通过 agent_talk 主动回传的正文与附图摘要记录到历史流，方便在独立 Agent 页完整查看。"""
+    history: Any = getattr(agent, "history", None)
+    append: Any = getattr(history, "append", None)
+    if not callable(append):
+        return
+    try:
+        scope_resolver = getattr(agent, "scope_key_for", None)
+        scope_key = str(scope_resolver(target)) if callable(scope_resolver) else target
+        open_sessions = getattr(agent, "_open_sessions", None)
+        logical_turn_id = ""
+        if isinstance(open_sessions, dict):
+            raw_sid = open_sessions.get(scope_key)
+            if isinstance(raw_sid, str) and raw_sid:
+                logical_turn_id = raw_sid
+        if not logical_turn_id:
+            logical_turn_id = f"relay:{relay_id}"
+        target_name = chat_manager.get_session_name(target) or target
+        item: Dict[str, Any] = {
+            "item_type": "AssistantMessageItem",
+            "display_kind": "agent_relay",
+            "relay_id": relay_id,
+            "relay_target": target,
+            "relay_target_name": target_name,
+            "parts": [{"type": "text", "text": text}] if text else [],
+            "meta": {"logical_turn_id": logical_turn_id},
+        }
+        if attachments:
+            item["relay_images"] = [
+                {k: att[k] for k in ("name", "ref", "source", "mime_type", "size") if k in att}
+                for att in attachments
+                if isinstance(att, dict)
+            ]
+        record: Dict[str, Any] = {
+            "id": f"relay-{relay_id}",
+            "time": datetime.now().astimezone().isoformat(),
+            "kind": "step",
+            "scope_key": scope_key,
+            "chat_id": target,
+            "items": [item],
+        }
+        await history.append(record)
+    except Exception:  # noqa: BLE001
+        logger.warning("记录 agent_talk 历史事件失败: relay=%s target=%s", relay_id, target, exc_info=True)
+
+
 async def tell(
     service: "AgentService",
     caller: str,
@@ -106,6 +163,13 @@ async def tell(
             text=relay_text,
             reason=service.name + "传话",
             images=media,
+        )
+        await _record_agent_relay_history(
+            agent,
+            target=target,
+            relay_id=relay_id,
+            text=text,
+            attachments=attachments,
         )
     else:
         task_id = await agent.enqueue(relay_text, media, reply_to=caller)

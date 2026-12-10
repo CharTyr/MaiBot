@@ -778,7 +778,23 @@
       "policyAuto": "자동",
       "policyAutoDesc": "지원하는 제공자는 일반 작업을 자동 승인하며, 그 외에는 확인합니다.",
       "policyFullAccess": "전체 액세스",
-      "policyFullAccessDesc": "확인 없이 명령 실행 및 편집을 허용합니다."
+      "policyFullAccessDesc": "확인 없이 명령 실행 및 편집을 허용합니다.",
+      "searchSessions": "세션 검색...",
+      "noMatchingSessions": "일치하는 세션이 없습니다",
+      "sessions": "세션 목록",
+      "relayBadge": "전달",
+      "relayFrom": "{{name}}에서",
+      "relayTo": "{{name}}(으)로 전달됨",
+      "showRaw": "원문 보기",
+      "hideRaw": "원문 숨기기",
+      "copy": "복사",
+      "copied": "복사됨",
+      "scrollToBottom": "최신으로 이동",
+      "composerHint": "Enter 전송 · Shift+Enter 줄바꿈",
+      "sendTarget": "보낼 대상: {{name}}",
+      "attachmentsCount": "첨부 {{count}}개",
+      "imagesCount": "이미지 {{count}}개",
+      "failedAttachments": "일부 첨부파일 로드 실패"
     }
   },
   "layout": {

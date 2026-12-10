@@ -1570,7 +1570,7 @@ export function ChatPage() {
                 </Button>
               </div>
               <div className="min-h-0 flex-1">
-                <AgentPage />
+                <AgentPage embedded={!isDesktopChat} framed={false} />
               </div>
             </>
           ) : (

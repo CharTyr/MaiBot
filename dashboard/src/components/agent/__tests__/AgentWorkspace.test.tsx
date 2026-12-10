@@ -647,4 +647,183 @@ describe('AgentWorkspace', () => {
     })
     expect(screen.queryByLabelText('模型')).not.toBeInTheDocument()
   })
+
+  it('supports split-pane session search, embedded mode, relay envelope parsing, agent_relay cards, legacy scope inference, and IME-safe composer', async () => {
+    const snap: AgentEventsResponse = {
+      events: [
+        {
+          index: 0,
+          id: 'legacy-u-1',
+          time: '2026-12-10T10:00:00+08:00',
+          kind: 'user',
+          chat_id: 'chat_super',
+          items: [
+            {
+              item_type: 'UserMessageItem',
+              parts: [
+                {
+                  type: 'text',
+                  text:
+                    '[传话 15b9e7b4a0b64765bb9003ec98a79de9，来自 超级地球，回复目标 chat_super]\n帮我核对一下版本日志\n附件文件：[{"file_ref":"f1","name":"notes.txt"}]\n这是传话内容，可通过 agent_talk 回复；按需要回复，不必礼貌性来回传话。',
+                },
+              ],
+            },
+          ],
+        },
+        {
+          index: 1,
+          id: 'legacy-step-1',
+          time: '2026-12-10T10:00:05+08:00',
+          kind: 'step',
+          // 刻意不带 scope_key / chat_id，验证前端兜底按 external_session_id 归入 chat_super
+          items: [
+            {
+              item_type: 'AssistantMessageItem',
+              logical_turn_id: 'ext-super',
+              parts: [{ type: 'text', text: '已核对完毕，准备回传' }],
+            },
+          ],
+        },
+        {
+          index: 2,
+          id: 'relay-ev-1',
+          time: '2026-12-10T10:00:08+08:00',
+          kind: 'step',
+          scope_key: 'chat_super',
+          chat_id: 'chat_super',
+          chat_name: '超级地球',
+          items: [
+            {
+              item_type: 'AssistantMessageItem',
+              display_kind: 'agent_relay',
+              logical_turn_id: 'ext-super',
+              relay_id: 'abcdef1234567890',
+              relay_target: 'chat_super',
+              relay_target_name: '超级地球',
+              parts: [{ type: 'text', text: '### 最终结论\n\n已整理完毕' }],
+              relay_files: [{ file_ref: 'f-out', name: 'summary.md' }],
+              relay_images: [{ name: 'chart.png', ref: 'sandbox://workspace/chart.png' }],
+            },
+          ],
+        },
+      ],
+      queued: [],
+      state: 'idle',
+      error: '',
+      pending: false,
+      backend: 'acp',
+      session_scope: 'per_chat',
+      permission_policy: 'auto_accept_edits',
+      max_concurrent_turns: 2,
+      active_turns_count: 0,
+      sessions: [
+        {
+          scope_key: 'chat_super',
+          chat_id: 'chat_super',
+          chat_name: '超级地球',
+          external_session_id: 'ext-super',
+          state: 'idle',
+          active_task_ids: [],
+          queued_count: 0,
+          started_at: null,
+          elapsed_sec: null,
+          last_activity_at: 1000,
+          active_tool: null,
+          last_tool: null,
+          plan: [],
+          stop_reason: 'end_turn',
+          last_error: '',
+        },
+        {
+          scope_key: 'chat_other',
+          chat_id: 'chat_other',
+          chat_name: '咔之暗面',
+          external_session_id: 'ext-other',
+          state: 'idle',
+          active_task_ids: [],
+          queued_count: 0,
+          started_at: null,
+          elapsed_sec: null,
+          last_activity_at: 900,
+          active_tool: null,
+          last_tool: null,
+          plan: [],
+          stop_reason: 'end_turn',
+          last_error: '',
+        },
+      ],
+      active_tasks: [],
+      queued_tasks: [],
+      recent_tasks: [],
+      pending_permissions: [],
+    }
+
+    const api = makeMockApi()
+    api.events = vi.fn().mockResolvedValue(snap)
+    api.message = vi.fn().mockResolvedValue({
+      id: 'msg-enter-1',
+      backend: 'acp',
+      scope_key: 'chat_super',
+      chat_id: 'chat_super',
+      chat_name: '超级地球',
+    })
+
+    const { container, unmount } = render(
+      <AgentWorkspace api={api} titleKey="sidebar.menu.agent" />
+    )
+    await waitFor(() => {
+      expect(screen.getByRole('tab', { name: '超级地球' })).toBeInTheDocument()
+    })
+
+    // 1. 独立页默认渲染双栏布局，并支持左侧会话搜索
+    expect(container.querySelector('[data-agent-workspace-layout="split"]')).toBeInTheDocument()
+    const searchInput = screen.getByLabelText('chat.agent.searchSessions')
+    fireEvent.change(searchInput, { target: { value: '超级' } })
+    expect(screen.getByRole('tab', { name: '超级地球' })).toBeInTheDocument()
+    expect(screen.queryByRole('tab', { name: '咔之暗面' })).not.toBeInTheDocument()
+    fireEvent.change(searchInput, { target: { value: '' } })
+
+    // 2. 切到超级地球后，旧版无 scope_key 的 step 回复与 agent_relay 回传卡片均完整展示
+    fireEvent.click(screen.getByRole('tab', { name: '超级地球' }))
+    expect(screen.getByText('帮我核对一下版本日志')).toBeInTheDocument()
+    expect(screen.getByText('notes.txt')).toBeInTheDocument()
+    expect(screen.getByText('已核对完毕，准备回传')).toBeInTheDocument()
+    expect(container.querySelector('[data-agent-relay="true"]')).toBeInTheDocument()
+    expect(screen.getByRole('heading', { level: 3, name: '最终结论' })).toBeInTheDocument()
+    expect(screen.getByText('summary.md')).toBeInTheDocument()
+    expect(screen.getByText('chart.png')).toBeInTheDocument()
+
+    // 3. 传话消息支持切换查看原文
+    expect(screen.queryByText(/这是传话内容/)).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'chat.agent.showRaw' }))
+    expect(screen.getByText(/这是传话内容/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'chat.agent.hideRaw' }))
+    expect(screen.queryByText(/这是传话内容/)).not.toBeInTheDocument()
+
+    // 4. 多行输入框：IME 组合确认回车（keyCode 229）和 Shift+Enter 均不误发，普通 Enter 发送
+    const composer = screen.getByLabelText('chat.agent.message')
+    fireEvent.change(composer, { target: { value: '下一轮指令' } })
+    fireEvent.keyDown(composer, { key: 'Enter', shiftKey: true })
+    fireEvent.keyDown(composer, { key: 'Enter', keyCode: 229 })
+    expect(api.message).not.toHaveBeenCalled()
+
+    fireEvent.keyDown(composer, { key: 'Enter' })
+    await waitFor(() => {
+      expect(api.message).toHaveBeenCalledWith('下一轮指令', 'chat_super')
+    })
+
+    // 5. embedded 模式（用于 /chat 嵌入）不渲染左侧分栏，仅保留顶部会话条
+    unmount()
+    const embeddedRender = render(
+      <AgentWorkspace api={api} titleKey="sidebar.menu.agent" embedded />
+    )
+    await waitFor(() => {
+      expect(embeddedRender.getByRole('tab', { name: /超级地球/ })).toBeInTheDocument()
+    })
+    expect(
+      embeddedRender.container.querySelector('[data-agent-workspace-layout="embedded"]')
+    ).toBeInTheDocument()
+    expect(embeddedRender.queryByLabelText('chat.agent.searchSessions')).not.toBeInTheDocument()
+  })
+
 })

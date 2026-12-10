@@ -131,6 +131,23 @@ export interface AgentEvent {
     summary_parts?: string[]
     text_parts?: string[]
     plan_entries?: AgentPlanEntry[]
+    relay_id?: string
+    relay_target?: string
+    relay_target_name?: string
+    relay_images?: Array<{
+      name?: string
+      ref?: string
+      source?: string
+      mime_type?: string
+      size?: number
+    }>
+    relay_files?: Array<{
+      file_ref?: string
+      name?: string
+      mime_type?: string
+      size?: number
+    }>
+    relay_failed_files?: Array<{ ref?: string; error?: string }>
   }>
 }
 

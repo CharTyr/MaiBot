@@ -2,7 +2,7 @@
 
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 from uuid import uuid4
 
 import asyncio
@@ -60,6 +60,87 @@ class AgentHistory:
             self._record_ids = {record["id"] for record in loaded}
             self._base_index = 0
             self._generation = uuid4().hex
+
+    @staticmethod
+    def _extract_logical_turn_id(record: Dict[str, Any]) -> str:
+        for item in record.get("items") or ():
+            if not isinstance(item, dict):
+                continue
+            meta = item.get("meta")
+            if isinstance(meta, dict):
+                ltid = meta.get("logical_turn_id")
+                if isinstance(ltid, str) and ltid:
+                    return ltid
+            ltid_direct = item.get("logical_turn_id")
+            if isinstance(ltid_direct, str) and ltid_direct:
+                return ltid_direct
+        return ""
+
+    def backfill_scopes(
+        self,
+        *,
+        scope_resolver: Callable[[str], str],
+        session_to_scope: Optional[Dict[str, str]] = None,
+    ) -> int:
+        """为历史 rollout 中缺失 scope_key/chat_id 的旧记录做内存态归属回填，避免按会话查看时遗漏 Agent 回复。"""
+        special_scopes = {"__shared__", "__direct__"}
+        updated = 0
+        with self._state_lock:
+            turn_scope: Dict[str, Tuple[str, str]] = {}
+            if session_to_scope:
+                for ext_sid, sk in session_to_scope.items():
+                    if isinstance(ext_sid, str) and ext_sid and isinstance(sk, str) and sk:
+                        cid = "" if sk in special_scopes else sk
+                        turn_scope[ext_sid] = (sk, cid)
+
+            for rec in self.records:
+                sk = str(rec.get("scope_key") or "").strip()
+                if not sk:
+                    continue
+                cid = str(rec.get("chat_id") or rec.get("reply_to") or "").strip()
+                ltid = self._extract_logical_turn_id(rec)
+                if ltid and ltid not in turn_scope:
+                    turn_scope[ltid] = (sk, cid)
+
+            last_user_scope: Optional[Tuple[str, str]] = None
+            for rec in self.records:
+                sk = str(rec.get("scope_key") or "").strip()
+                cid = str(rec.get("chat_id") or rec.get("reply_to") or "").strip()
+                if rec.get("kind") == "user":
+                    if not sk:
+                        resolved = scope_resolver(cid)
+                        if resolved:
+                            rec["scope_key"] = resolved
+                            sk = resolved
+                            updated += 1
+                    if cid and not rec.get("chat_id"):
+                        rec["chat_id"] = cid
+                    if sk:
+                        last_user_scope = (sk, cid)
+                    continue
+
+                ltid = self._extract_logical_turn_id(rec)
+                if sk:
+                    if cid and not rec.get("chat_id"):
+                        rec["chat_id"] = cid
+                    if ltid:
+                        turn_scope[ltid] = (sk, cid)
+                    continue
+
+                mapped = turn_scope.get(ltid) if ltid else None
+                if mapped is None and cid:
+                    mapped = (scope_resolver(cid), cid)
+                if mapped is None and last_user_scope is not None:
+                    mapped = last_user_scope
+                if mapped is not None and mapped[0]:
+                    rec_sk, rec_cid = mapped
+                    rec["scope_key"] = rec_sk
+                    if rec_cid and not rec.get("chat_id"):
+                        rec["chat_id"] = rec_cid
+                    if ltid:
+                        turn_scope[ltid] = (rec_sk, rec_cid)
+                    updated += 1
+        return updated
 
     @staticmethod
     def _tail_lines(path: Path, limit: int) -> List[str]:
@@ -163,7 +244,7 @@ class AgentHistory:
             target["items"] = left_items
             return
         left, right = left_items[0], right_items[0]
-        if left.get("item_type") != right.get("item_type"):
+        if left.get("item_type") != right.get("item_type") or left.get("display_kind") or right.get("display_kind"):
             left_items.append(right)
             return
         left_text = left.get("text_parts")
