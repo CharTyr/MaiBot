@@ -550,6 +550,7 @@ export function AgentWorkspace({
   const [pending, setPending] = useState(false)
   const [actionBusy, setActionBusy] = useState(false)
   const [busyPermissionIds, setBusyPermissionIds] = useState<ReadonlySet<string>>(() => new Set())
+  const [permissionErrors, setPermissionErrors] = useState<Record<string, string>>({})
   const [staleDraftTarget, setStaleDraftTarget] = useState<{
     scopeKey: string
     label: string
@@ -564,6 +565,7 @@ export function AgentWorkspace({
   const textRef = useRef(text)
   const sessionsRef = useRef(sessions)
   const selectedScopeRef = useRef(selectedScope)
+  const cancelledTaskIdsRef = useRef<Set<string>>(new Set())
   useEffect(() => {
     textRef.current = text
     sessionsRef.current = sessions
@@ -640,7 +642,19 @@ export function AgentWorkspace({
           if (result.sessions) handleSessionsChange(result.sessions)
           if (result.active_tasks) setActiveTasks(result.active_tasks)
           if (result.queued_tasks) setQueuedTasks(result.queued_tasks)
-          if (result.pending_permissions) setPendingPermissions(result.pending_permissions)
+          if (result.pending_permissions) {
+            setPendingPermissions(result.pending_permissions)
+            const activeIds = new Set(result.pending_permissions.map((item) => item.request_id))
+            setPermissionErrors((current) => {
+              const keys = Object.keys(current)
+              if (keys.every((id) => activeIds.has(id))) return current
+              const next: Record<string, string> = {}
+              for (const id of keys) {
+                if (activeIds.has(id)) next[id] = current[id]
+              }
+              return next
+            })
+          }
           if (result.session_scope) setSessionScope(result.session_scope)
           if (
             result.permission_policy &&
@@ -914,6 +928,12 @@ export function AgentWorkspace({
     try {
       const res = await api.cancel({ taskId, scopeKey })
       if (taskId) {
+        const cancelled = cancelledTaskIdsRef.current
+        cancelled.add(taskId)
+        if (cancelled.size > 128) {
+          const oldest = cancelled.values().next().value
+          if (oldest !== undefined) cancelled.delete(oldest)
+        }
         setSubmitted((current) => current.filter((item) => item.id !== taskId))
       }
       if (res.session_detached) {
@@ -963,10 +983,15 @@ export function AgentWorkspace({
       setPendingPermissions((current) =>
         current.filter((item) => item.request_id !== requestId)
       )
-      setActionNotice('')
+      setPermissionErrors((current) => {
+        if (!(requestId in current)) return current
+        const next = { ...current }
+        delete next[requestId]
+        return next
+      })
       setPollError('')
     } catch (cause) {
-      setActionNotice(String(cause))
+      setPermissionErrors((current) => ({ ...current, [requestId]: String(cause) }))
     } finally {
       setBusyPermissionIds((current) => {
         const next = new Set(current)
@@ -1049,20 +1074,22 @@ export function AgentWorkspace({
     setSendError('')
     try {
       const sent = await api.message(text, targetScopeForSend)
-      setSubmitted((current) => [
-        ...current,
-        {
-          id: sent.id,
-          backend: sent.backend,
-          scope_key: sent.scope_key,
-          chat_id: sent.chat_id,
-          chat_name: sent.chat_name,
-          index: -1,
-          time: new Date().toISOString(),
-          kind: 'user',
-          items: [{ item_type: 'UserMessageItem', parts: [{ type: 'text', text }] }],
-        },
-      ])
+      if (!cancelledTaskIdsRef.current.delete(sent.id)) {
+        setSubmitted((current) => [
+          ...current,
+          {
+            id: sent.id,
+            backend: sent.backend,
+            scope_key: sent.scope_key,
+            chat_id: sent.chat_id,
+            chat_name: sent.chat_name,
+            index: -1,
+            time: new Date().toISOString(),
+            kind: 'user',
+            items: [{ item_type: 'UserMessageItem', parts: [{ type: 'text', text }] }],
+          },
+        ])
+      }
       textRef.current = ''
       setText('')
       setStaleDraftTarget(null)
@@ -1314,6 +1341,32 @@ export function AgentWorkspace({
           </Button>
         </div>
       )}
+
+      {Object.entries(permissionErrors).map(([reqId, msg]) => (
+        <div
+          key={reqId}
+          role="status"
+          data-permission-error={reqId}
+          className="bg-amber-500/10 text-amber-700 dark:text-amber-300 flex items-center justify-between gap-2 border-b px-5 py-2 text-xs"
+        >
+          <span>{msg}</span>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            className="h-6 px-2 text-xs"
+            onClick={() =>
+              setPermissionErrors((current) => {
+                const next = { ...current }
+                delete next[reqId]
+                return next
+              })
+            }
+          >
+            ×
+          </Button>
+        </div>
+      ))}
 
       {showLivePanel && (
         <div className="bg-muted/10 space-y-2 border-b px-5 py-3">
