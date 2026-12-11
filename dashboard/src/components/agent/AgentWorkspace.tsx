@@ -21,7 +21,6 @@ import {
   RotateCcw,
   Search,
   Send,
-  ShieldCheck,
   ShieldOff,
   Square,
   Wrench,
@@ -127,7 +126,6 @@ function formatElapsed(seconds: number | null): string {
 const VALID_PERMISSION_POLICIES = new Set<AgentPermissionPolicy>([
   'approval_required',
   'auto_accept_edits',
-  'auto',
   'full_access',
 ])
 
@@ -144,13 +142,6 @@ function permissionPolicyMeta(policy: AgentPermissionPolicy, t: (key: string) =>
       Icon: PenLine,
       label: t('chat.agent.policyAutoAcceptEdits'),
       description: t('chat.agent.policyAutoAcceptEditsDesc'),
-    }
-  }
-  if (policy === 'auto') {
-    return {
-      Icon: ShieldCheck,
-      label: t('chat.agent.policyAuto'),
-      description: t('chat.agent.policyAutoDesc'),
     }
   }
   return {
@@ -551,6 +542,9 @@ export function AgentWorkspace({
   const [actionBusy, setActionBusy] = useState(false)
   const [busyPermissionIds, setBusyPermissionIds] = useState<ReadonlySet<string>>(() => new Set())
   const [permissionErrors, setPermissionErrors] = useState<Record<string, string>>({})
+  const [legacySharedSessionPresent, setLegacySharedSessionPresent] = useState(false)
+  const [legacyNoticeDismissed, setLegacyNoticeDismissed] = useState(false)
+  const [replyToChat, setReplyToChat] = useState(false)
   const [staleDraftTarget, setStaleDraftTarget] = useState<{
     scopeKey: string
     label: string
@@ -596,6 +590,7 @@ export function AgentWorkspace({
         markDraftStaleIfNeeded(currentScope)
         selectedScopeRef.current = ALL_SCOPES
         setSelectedScope(ALL_SCOPES)
+        setReplyToChat(false)
       }
       sessionsRef.current = nextSessions
       setSessions(nextSessions)
@@ -656,6 +651,9 @@ export function AgentWorkspace({
             })
           }
           if (result.session_scope) setSessionScope(result.session_scope)
+          if (typeof result.legacy_shared_session_present === 'boolean') {
+            setLegacySharedSessionPresent(result.legacy_shared_session_present)
+          }
           if (
             result.permission_policy &&
             VALID_PERMISSION_POLICIES.has(result.permission_policy)
@@ -876,6 +874,7 @@ export function AgentWorkspace({
     }
     selectedScopeRef.current = scopeKey
     setSelectedScope(scopeKey)
+    setReplyToChat(false)
     setStaleDraftTarget(null)
     setSendError('')
     followRef.current = true
@@ -960,6 +959,7 @@ export function AgentWorkspace({
         markDraftStaleIfNeeded(scopeKey)
         selectedScopeRef.current = ALL_SCOPES
         setSelectedScope(ALL_SCOPES)
+        setReplyToChat(false)
       }
     } catch (cause) {
       setPollError(String(cause))
@@ -1067,13 +1067,17 @@ export function AgentWorkspace({
     }
   }
 
+  const willReplyToChat = Boolean(targetScopeForSend && replyToChat)
+
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     if (!text.trim() || busy || staleDraftTarget !== null) return
     setBusy(true)
     setSendError('')
     try {
-      const sent = await api.message(text, targetScopeForSend)
+      const sent = willReplyToChat
+        ? await api.message(text, targetScopeForSend, true)
+        : await api.message(text, targetScopeForSend)
       if (!cancelledTaskIdsRef.current.delete(sent.id)) {
         setSubmitted((current) => [
           ...current,
@@ -1322,6 +1326,28 @@ export function AgentWorkspace({
             void handleChangeSessionConfig(scopeKey, configId, value)
           }
         />
+      )}
+
+      {legacySharedSessionPresent && !legacyNoticeDismissed && (
+        <div
+          role="status"
+          data-legacy-shared-session-notice="true"
+          className="flex items-center justify-between gap-2 border-b border-blue-500/30 bg-blue-500/10 px-5 py-2 text-xs text-blue-900 dark:text-blue-200"
+        >
+          <span>
+            检测到旧版本留下的共享会话（session_id），当前配置为按聊天隔离（per_chat），旧共享上下文不会自动加载。如需继续沿用原共享会话，请在设置中将 agent.session_scope 切回 shared。
+          </span>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            aria-label="关闭旧共享会话提示"
+            className="h-6 shrink-0 px-2 text-xs"
+            onClick={() => setLegacyNoticeDismissed(true)}
+          >
+            关闭
+          </Button>
+        </div>
       )}
 
       {actionNotice && (
@@ -1672,6 +1698,52 @@ export function AgentWorkspace({
           </Button>
         </div>
       )}
+      <div
+        data-composer-target-bar="true"
+        data-target-scope={
+          targetScopeForSend || (sessionScope === 'shared' ? SHARED_SCOPE : DIRECT_SCOPE)
+        }
+        data-reply-to-chat={willReplyToChat ? 'true' : 'false'}
+        className={cn(
+          'flex flex-wrap items-center justify-between gap-2 border-t px-4 py-2 text-xs',
+          willReplyToChat
+            ? 'bg-amber-500/10 text-amber-800 dark:text-amber-200'
+            : 'bg-muted/20 text-muted-foreground'
+        )}
+      >
+        <span className="min-w-0 truncate">
+          {targetScopeForSend ? (
+            willReplyToChat ? (
+              <>
+                目标会话：<strong className="font-medium text-foreground">{sendTargetLabel}</strong>
+                （已开启回传：回复将发回原聊天）
+              </>
+            ) : (
+              <>
+                目标会话：<strong className="font-medium text-foreground">{sendTargetLabel}</strong>
+                （仅在 WebUI 显示，不发回原聊天）
+              </>
+            )
+          ) : (
+            <>
+              当前发往：<strong className="font-medium text-foreground">{sendTargetLabel}</strong>
+              （仅在 WebUI 显示）
+            </>
+          )}
+        </span>
+        {targetScopeForSend && (
+          <label className="flex shrink-0 cursor-pointer items-center gap-1.5 select-none">
+            <input
+              type="checkbox"
+              checked={replyToChat}
+              disabled={busy}
+              onChange={(event) => setReplyToChat(event.target.checked)}
+              className="accent-primary size-3.5 rounded"
+            />
+            <span>允许将回复发回原聊天</span>
+          </label>
+        )}
+      </div>
       <div className="border-t px-4 py-3">
         <form ref={formRef} onSubmit={(event) => void handleSubmit(event)}>
           <MessageComposerFrame
