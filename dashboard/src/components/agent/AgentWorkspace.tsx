@@ -117,9 +117,10 @@ function mergeTextEvents(events: AgentEvent[]): AgentEvent[] {
 
 function formatElapsed(seconds: number | null): string {
   if (seconds === null || Number.isNaN(seconds)) return ''
-  if (seconds < 60) return `${Math.round(seconds)}s`
-  const mins = Math.floor(seconds / 60)
-  const rem = Math.round(seconds % 60)
+  const total = Math.round(seconds)
+  if (total < 60) return `${total}s`
+  const mins = Math.floor(total / 60)
+  const rem = total % 60
   return `${mins}m${rem}s`
 }
 
@@ -548,6 +549,11 @@ export function AgentWorkspace({
   const [state, setState] = useState('idle')
   const [pending, setPending] = useState(false)
   const [actionBusy, setActionBusy] = useState(false)
+  const [busyPermissionIds, setBusyPermissionIds] = useState<ReadonlySet<string>>(() => new Set())
+  const [staleDraftTarget, setStaleDraftTarget] = useState<{
+    scopeKey: string
+    label: string
+  } | null>(null)
   const [showScrollToBottom, setShowScrollToBottom] = useState(false)
 
   const scrollRef = useRef<HTMLDivElement>(null)
@@ -555,15 +561,45 @@ export function AgentWorkspace({
   const formRef = useRef<HTMLFormElement>(null)
   const followRef = useRef(true)
   const tabRefs = useRef<Record<string, HTMLButtonElement | null>>({})
+  const textRef = useRef(text)
+  const sessionsRef = useRef(sessions)
+  const selectedScopeRef = useRef(selectedScope)
+  useEffect(() => {
+    textRef.current = text
+    sessionsRef.current = sessions
+    selectedScopeRef.current = selectedScope
+  }, [text, sessions, selectedScope])
 
-  const handleSessionsChange = useCallback((nextSessions: AgentSessionSummary[]) => {
-    setSessions(nextSessions)
-    setSelectedScope((current) =>
-      current === ALL_SCOPES || nextSessions.some((session) => session.scope_key === current)
-        ? current
-        : ALL_SCOPES
-    )
+  const markDraftStaleIfNeeded = useCallback((lostScope: string) => {
+    if (
+      lostScope === ALL_SCOPES ||
+      lostScope === SHARED_SCOPE ||
+      lostScope === DIRECT_SCOPE ||
+      !textRef.current.trim()
+    ) {
+      return
+    }
+    const prevSession = sessionsRef.current.find((session) => session.scope_key === lostScope)
+    const label = prevSession?.chat_name || lostScope
+    setStaleDraftTarget({ scopeKey: lostScope, label })
   }, [])
+
+  const handleSessionsChange = useCallback(
+    (nextSessions: AgentSessionSummary[]) => {
+      const currentScope = selectedScopeRef.current
+      if (
+        currentScope !== ALL_SCOPES &&
+        !nextSessions.some((session) => session.scope_key === currentScope)
+      ) {
+        markDraftStaleIfNeeded(currentScope)
+        selectedScopeRef.current = ALL_SCOPES
+        setSelectedScope(ALL_SCOPES)
+      }
+      sessionsRef.current = nextSessions
+      setSessions(nextSessions)
+    },
+    [markDraftStaleIfNeeded]
+  )
 
   useEffect(() => {
     const abort = new AbortController()
@@ -820,7 +856,14 @@ export function AgentWorkspace({
   }, [showScrollToBottom])
 
   const handleSelectScope = (scopeKey: string) => {
+    if (scopeKey === selectedScopeRef.current) {
+      setMobileListOpen(false)
+      return
+    }
+    selectedScopeRef.current = scopeKey
     setSelectedScope(scopeKey)
+    setStaleDraftTarget(null)
+    setSendError('')
     followRef.current = true
     setMobileListOpen(false)
   }
@@ -870,6 +913,9 @@ export function AgentWorkspace({
     setActionBusy(true)
     try {
       const res = await api.cancel({ taskId, scopeKey })
+      if (taskId) {
+        setSubmitted((current) => current.filter((item) => item.id !== taskId))
+      }
       if (res.session_detached) {
         setActionNotice('取消请求未获外部 Agent 确认，已摘除原会话绑定，后续将开启新会话。')
       } else if (res.acknowledged === false) {
@@ -890,7 +936,9 @@ export function AgentWorkspace({
     try {
       await api.resetSession(scopeKey)
       setPollError('')
-      if (effectiveScope === scopeKey) {
+      if (selectedScopeRef.current === scopeKey) {
+        markDraftStaleIfNeeded(scopeKey)
+        selectedScopeRef.current = ALL_SCOPES
         setSelectedScope(ALL_SCOPES)
       }
     } catch (cause) {
@@ -905,7 +953,11 @@ export function AgentWorkspace({
     decision: AgentPermissionDecision,
     optionId?: string
   ) => {
-    setActionBusy(true)
+    setBusyPermissionIds((current) => {
+      const next = new Set(current)
+      next.add(requestId)
+      return next
+    })
     try {
       await api.respondPermission(requestId, decision, optionId ?? '')
       setPendingPermissions((current) =>
@@ -916,7 +968,11 @@ export function AgentWorkspace({
     } catch (cause) {
       setActionNotice(String(cause))
     } finally {
-      setActionBusy(false)
+      setBusyPermissionIds((current) => {
+        const next = new Set(current)
+        next.delete(requestId)
+        return next
+      })
     }
   }
 
@@ -988,7 +1044,7 @@ export function AgentWorkspace({
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
-    if (!text.trim() || busy) return
+    if (!text.trim() || busy || staleDraftTarget !== null) return
     setBusy(true)
     setSendError('')
     try {
@@ -1007,7 +1063,9 @@ export function AgentWorkspace({
           items: [{ item_type: 'UserMessageItem', parts: [{ type: 'text', text }] }],
         },
       ])
+      textRef.current = ''
       setText('')
+      setStaleDraftTarget(null)
       followRef.current = true
     } catch (cause) {
       setSendError(String(cause))
@@ -1023,7 +1081,7 @@ export function AgentWorkspace({
       if (event.nativeEvent.isComposing || event.keyCode === 229) {
         return
       }
-      if (!text.trim() || busy) return
+      if (!text.trim() || busy || staleDraftTarget !== null) return
       formRef.current?.requestSubmit()
     }
   }
@@ -1261,7 +1319,7 @@ export function AgentWorkspace({
         <div className="bg-muted/10 space-y-2 border-b px-5 py-3">
           <AgentPermissionCards
             permissions={scopedPermissions}
-            disabled={actionBusy}
+            busyRequestIds={busyPermissionIds}
             resolveScopeLabel={(scopeKey, chatName) => resolveScopeLabel(scopeKey, chatName, t)}
             onRespond={(requestId, decision, optionId) =>
               void handleRespondPermission(requestId, decision, optionId)
@@ -1514,15 +1572,16 @@ export function AgentWorkspace({
               )
             })}
 
-            {pending && state !== 'paused' && (
-              <div className="text-muted-foreground flex items-center gap-2 pl-2 text-sm sm:pl-11">
-                <span
-                  aria-hidden="true"
-                  className="bg-primary size-1.5 animate-pulse rounded-full"
-                />
-                {t('chat.agent.running')}
-              </div>
-            )}
+            {(effectiveScope === ALL_SCOPES ? pending : scopedActiveTasks.length > 0) &&
+              state !== 'paused' && (
+                <div className="text-muted-foreground flex items-center gap-2 pl-2 text-sm sm:pl-11">
+                  <span
+                    aria-hidden="true"
+                    className="bg-primary size-1.5 animate-pulse rounded-full"
+                  />
+                  {t('chat.agent.running')}
+                </div>
+              )}
           </div>
         </div>
 
@@ -1541,6 +1600,25 @@ export function AgentWorkspace({
         )}
       </div>
 
+      {staleDraftTarget && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center gap-2 border-t border-amber-500/30 bg-amber-500/5 px-4 py-2 text-xs text-amber-700 dark:text-amber-300"
+        >
+          <span className="min-w-0 flex-1">
+            原目标会话（{staleDraftTarget.label}）已消失，草稿已保留。请重新选择目标会话，或确认改发至当前目标。
+          </span>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="h-6 px-2 text-xs"
+            onClick={() => setStaleDraftTarget(null)}
+          >
+            确认改发至当前目标
+          </Button>
+        </div>
+      )}
       <div className="border-t px-4 py-3">
         <form ref={formRef} onSubmit={(event) => void handleSubmit(event)}>
           <MessageComposerFrame
@@ -1551,7 +1629,11 @@ export function AgentWorkspace({
             }
             hint={t('chat.agent.composerHint')}
             submit={
-              <Button type="submit" size="sm" disabled={busy || !text.trim()}>
+              <Button
+                type="submit"
+                size="sm"
+                disabled={busy || !text.trim() || staleDraftTarget !== null}
+              >
                 <Send aria-hidden="true" className="mr-1.5 size-3.5" />
                 {t('chat.agent.send')}
               </Button>
@@ -1559,7 +1641,14 @@ export function AgentWorkspace({
           >
             <textarea
               value={text}
-              onChange={(event) => setText(event.target.value)}
+              onChange={(event) => {
+                const nextText = event.target.value
+                textRef.current = nextText
+                setText(nextText)
+                if (!nextText.trim()) {
+                  setStaleDraftTarget(null)
+                }
+              }}
               onKeyDown={handleComposerKeyDown}
               disabled={busy}
               rows={2}
