@@ -189,6 +189,10 @@ function BotConfigPageContent() {
   }, [configSchema, hasUnsavedChanges, routeSearch])
 
   const [sectionValues, setSectionValues] = useState<Record<string, ConfigSectionData | null>>({})
+  const sectionValuesRef = useRef<Record<string, ConfigSectionData | null>>({})
+  useEffect(() => {
+    sectionValuesRef.current = sectionValues
+  }, [sectionValues])
 
   // 用于标记初始加载和配置缓存
   const initialLoadRef = useRef(true)
@@ -655,12 +659,22 @@ function BotConfigPageContent() {
   }, [searchFieldPath])
 
   const setSectionValue = useCallback(
-    (sectionName: string, value: ConfigSectionData) => {
+    (
+      sectionName: string,
+      valueOrUpdater: ConfigSectionData | ((prev: ConfigSectionData) => ConfigSectionData)
+    ) => {
+      const prevSection = sectionValuesRef.current[sectionName] ?? {}
+      const nextValue =
+        typeof valueOrUpdater === 'function' ? valueOrUpdater(prevSection) : valueOrUpdater
+      sectionValuesRef.current = {
+        ...sectionValuesRef.current,
+        [sectionName]: nextValue,
+      }
       setSectionValues((current) => ({
         ...current,
-        [sectionName]: value,
+        [sectionName]: nextValue,
       }))
-      triggerAutoSave(sectionName, value)
+      triggerAutoSave(sectionName, nextValue)
     },
     [triggerAutoSave]
   )
@@ -1093,7 +1107,10 @@ interface DynamicConfigTabsProps {
   configSchema: ConfigSchema | null
   tabGroups: TabGroup[]
   sectionValues: Record<string, ConfigSectionData | null>
-  setSectionValue: (sectionName: string, value: ConfigSectionData) => void
+  setSectionValue: (
+    sectionName: string,
+    valueOrUpdater: ConfigSectionData | ((prev: ConfigSectionData) => ConfigSectionData)
+  ) => void
   setHasUnsavedChanges: (v: boolean) => void
   searchFieldPath: string
 }
@@ -1245,13 +1262,11 @@ function DynamicConfigTabs(props: DynamicConfigTabsProps) {
   }
 
   const updateSectionValueByPath = (sectionName: string, restPath: string[], value: unknown) => {
-    const currentSectionValue = sectionValues[sectionName] ?? {}
-    const nextSectionValue =
+    setSectionValue(sectionName, (currentSectionValue) =>
       restPath.length === 0
         ? (value as ConfigSectionData)
         : updateNestedValue(currentSectionValue, restPath, value)
-
-    setSectionValue(sectionName, nextSectionValue)
+    )
     setHasUnsavedChanges(true)
   }
 

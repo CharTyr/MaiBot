@@ -173,9 +173,51 @@ export interface AgentEventsResponse {
   pending_permissions?: AgentPendingPermission[]
 }
 
+export type AgentDetectionStatus = 'ready' | 'needs_adapter' | 'not_installed'
+
+export type AgentLaunchMode =
+  | 'preset'
+  | 'desktop_bridge'
+  | 'native_cli'
+  | 'native_adapter'
+  | 'npx_adapter'
+  | 'none'
+
+export interface DetectedLocalAgent {
+  id: string
+  name: string
+  vendor: string
+  description: string
+  status: AgentDetectionStatus
+  launch_mode: AgentLaunchMode
+  connection: 'dsh' | 'dsh_desktop' | 'custom'
+  acp_command: string
+  acp_args: string[]
+  desktop_manifest: string
+  cli_path: string
+  adapter_path: string
+  version: string
+  auth_ready: boolean | null
+  auth_hint: string
+  install_command: string
+  docs_url: string
+  notes: string
+}
+
+export interface AgentDetectResponse {
+  detected_at: number
+  platform: string
+  ready_count: number
+  installed_count: number
+  package_runners: string[]
+  agents: DetectedLocalAgent[]
+}
+
 const root = '/api/webui/agent'
 
 export const agentApi = {
+  detectLocalAgents: (signal?: AbortSignal) =>
+    backendApi.get<AgentDetectResponse>(`${root}/detect`, { signal }),
   events: (after: number, signal: AbortSignal, generation?: string) =>
     backendApi.get<AgentEventsResponse>(`${root}/events`, {
       query: generation ? { after, generation } : { after },
@@ -283,3 +325,33 @@ export const agentApi = {
 }
 
 export type AgentApi = typeof agentApi
+
+export function isDetectedAgentActive(
+  agent: DetectedLocalAgent,
+  parentValues?: Record<string, unknown>
+): boolean {
+  if (agent.status !== 'ready') return false
+  const currentConnection = String(parentValues?.connection ?? 'dsh')
+  if (currentConnection !== agent.connection) return false
+
+  if (agent.connection === 'dsh_desktop') {
+    const currentManifest = String(parentValues?.desktop_manifest ?? '').trim()
+    return currentManifest === agent.desktop_manifest
+  }
+
+  const currentCommand = String(parentValues?.acp_command ?? '').trim()
+  if (agent.connection === 'dsh') {
+    return (
+      currentCommand === agent.acp_command ||
+      (agent.acp_command === 'dsh' && (currentCommand === '' || currentCommand === 'dsh'))
+    )
+  }
+
+  const rawArgs = parentValues?.acp_args
+  const currentArgs = Array.isArray(rawArgs) ? rawArgs.map((item) => String(item)) : []
+  return (
+    currentCommand === agent.acp_command &&
+    currentArgs.length === agent.acp_args.length &&
+    currentArgs.every((arg, index) => arg === agent.acp_args[index])
+  )
+}

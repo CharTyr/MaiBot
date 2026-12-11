@@ -8,6 +8,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from src.agent.acp import ACPWriteTimeoutError
+from src.agent.discovery import detect_local_acp_agents
 from src.agent.service import agent_service
 from src.agent.tracker import DIRECT_SCOPE_KEY, SHARED_SCOPE_KEY
 from src.chat.message_receive.chat_manager import chat_manager
@@ -71,6 +72,16 @@ async def status() -> Dict[str, Any]:
         return agent_service.status()
 
     return await run_on_main_loop(snapshot())
+
+
+@router.get("/detect")
+async def detect_agents() -> Dict[str, Any]:
+    desktop_manifest = ""
+    try:
+        desktop_manifest = str(agent_service.config.desktop_manifest or "")
+    except Exception:
+        desktop_manifest = ""
+    return await detect_local_acp_agents(configured_desktop_manifest=desktop_manifest)
 
 
 @router.post("/control")

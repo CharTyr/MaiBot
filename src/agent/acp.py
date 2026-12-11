@@ -1266,6 +1266,13 @@ class ACPConnection:
         executable = await asyncio.to_thread(shutil.which, command, path=process_env.get("PATH"))
         if executable is None:
             raise FileNotFoundError(f"找不到 ACP 启动程序：{command}")
+        exec_dir = os.path.dirname(executable)
+        current_path = process_env.get("PATH", "")
+        path_entries = [p for p in current_path.split(os.pathsep) if p]
+        if exec_dir and os.path.normcase(os.path.normpath(exec_dir)) not in {
+            os.path.normcase(os.path.normpath(p)) for p in path_entries
+        }:
+            process_env["PATH"] = f"{exec_dir}{os.pathsep}{current_path}" if current_path else exec_dir
         if os.name == "nt":
             win_job: Optional[_WindowsProcessJob] = None
             creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(

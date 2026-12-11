@@ -184,6 +184,7 @@ function buildSnapshot(): AgentEventsResponse {
 function makeMockApi(): AgentApi {
   const snapshot = buildSnapshot()
   return {
+    detectLocalAgents: vi.fn(),
     events: vi.fn().mockResolvedValue(snapshot),
     message: vi.fn().mockResolvedValue({
       id: 'new-msg',
